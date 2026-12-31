@@ -14,6 +14,7 @@ struct BotsView: View {
         hosts.isEmpty ? loadedHosts : hosts
     }
     @State private var loading = false
+    @State private var loadGeneration = 0
     @State private var error: String?
     @State private var creatingOnHost: Host?
     @State private var selectedBot: BotSelection?
@@ -114,8 +115,10 @@ struct BotsView: View {
                             selectedBot = entry
                         } label: {
                             HStack {
-                                Image(systemName: "cpu")
-                                    .foregroundStyle(.secondary)
+                                BotAvatarCircle(
+                                    seed: entry.host.id + "/" + entry.bot.id,
+                                    avatar: entry.bot.avatar,
+                                    fallback: entry.bot.displayName)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.bot.displayName)
                                         .foregroundStyle(.primary)
@@ -199,8 +202,32 @@ struct BotsView: View {
                                   onOpenPane(paneId)
                               },
                               onDeleted: {
+                                  // Retire locally first so the
+                                  // row (and any room roster
+                                  // bound to it) cannot linger
+                                  // behind a slow reload; the
+                                  // reload then confirms.
+                                  if var catalog = catalogs[selection.host.id] {
+                                      catalog.bots.removeAll {
+                                          $0.id == selection.bot.id
+                                      }
+                                      catalogs[selection.host.id] = catalog
+                                  }
+                                  loadGeneration += 1
                                   selectedBot = nil
                                   Task { await load() }
+                              },
+                              onAvatarChanged: { avatar in
+                                  // Keep the list row in sync
+                                  // without a reload; only the
+                                  // exact host/bot this sheet
+                                  // was opened for.
+                                  guard var catalog = catalogs[selection.host.id],
+                                        let idx = catalog.bots.firstIndex(
+                                            where: { $0.id == selection.bot.id })
+                                  else { return }
+                                  catalog.bots[idx].avatar = avatar
+                                  catalogs[selection.host.id] = catalog
                               })
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -255,14 +282,21 @@ struct BotsView: View {
     }
 
     private func load() async {
+        // Generation guard (Web 0.231.5 bot-deleted): a GET
+        // begun before a deletion must not repopulate the
+        // catalog with the deleted Bot.
+        loadGeneration += 1
+        let generation = loadGeneration
         loading = true
-        defer { loading = false }
+        defer { if generation == loadGeneration { loading = false } }
         // External bots load independently: a failure here
         // must not blank the per-host bot list (and the
         // settings entry, hosts: [], must not go white).
-        if let response = try? await api.extBots() {
+        if let response = try? await api.extBots(),
+           generation == loadGeneration {
             extBots = response.bots ?? []
         }
+        guard generation == loadGeneration else { return }
         extBotsLoaded = true
         // Settings passes hosts: [] — fetch them here instead
         // of rendering an empty (white) list.
@@ -277,12 +311,193 @@ struct BotsView: View {
         var failures: [String] = []
         for host in effectiveHosts {
             do {
-                catalogs[host.id] = try await api.hostAgents(host: host.id)
+                let catalog = try await api.hostAgents(host: host.id)
+                guard generation == loadGeneration else { return }
+                catalogs[host.id] = catalog
             } catch {
                 failures.append("\(host.displayName)：\(error.localizedDescription)")
             }
         }
         error = failures.isEmpty ? nil : failures.joined(separator: "\n")
+    }
+}
+
+/// Bot avatar circle: preset emoji when one is set, else the
+/// display-name initial, on the hue derived from the
+/// host/botId seed (same hash as the sidebar bot avatar).
+private struct BotAvatarCircle: View {
+    let seed: String
+    let avatar: String?
+    let fallback: String
+    var size: CGFloat = 36
+
+    var body: some View {
+        let hue = seed.unicodeScalars.reduce(0) {
+            ($0 * 31 + Int($1.value)) % 360
+        }
+        let isPreset = RoomLogic.avatarPresets.contains {
+            $0.id == avatar
+        }
+        return Text(RoomLogic.avatarIcon(avatar, fallbackName: fallback))
+            .font(isPreset
+                  ? .system(size: size * 0.55)
+                  : .subheadline.weight(.medium))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(Color(hue: Double(hue) / 360,
+                              saturation: 0.26, brightness: 0.78),
+                        in: Circle())
+    }
+}
+
+/// Shared avatar preset picker (bot detail, chatroom member
+/// settings): a sheet with the 16 RoomLogic presets plus
+/// 默认 (empty id = reset to the initial). onPick performs
+/// the save; throwing keeps the sheet up with the error,
+/// success dismisses. Present it directly in a .sheet — it
+/// carries its own NavigationStack, cancel button and
+/// detents.
+///
+///     AvatarPickerView(title: "选择头像", current: bot.avatar) { picked in
+///         try await api.setBotAvatar(host: hostId, botId: botId,
+///                                    avatar: picked)
+///     }
+struct AvatarPickerView: View {
+    let title: String
+    let current: String?
+    var onPick: (String) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    /// Id being saved ("" is the default/reset cell); nil
+    /// when idle. All cells disable while a save runs.
+    @State private var busyId: String?
+    @State private var error: String?
+
+    /// Unknown/empty current renders as the default initial,
+    /// so 默认 carries the check in that case too.
+    private var effectiveCurrent: String {
+        guard let current,
+              RoomLogic.avatarPresets.contains(
+                where: { $0.id == current })
+        else { return "" }
+        return current
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    if let error {
+                        Text(error)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                    }
+                    LazyVGrid(
+                        columns: Array(
+                            repeating: GridItem(.flexible(),
+                                                spacing: 10),
+                            count: 4),
+                        spacing: 10) {
+                        defaultCell
+                        ForEach(RoomLogic.avatarPresets.indices,
+                                id: \.self) { idx in
+                            presetCell(RoomLogic.avatarPresets[idx])
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                        .disabled(busyId != nil)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(busyId != nil)
+    }
+
+    private var defaultCell: some View {
+        cell(id: "") {
+            VStack(spacing: 4) {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.secondary)
+                Text("默认")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityLabel("默认头像")
+    }
+
+    private func presetCell(
+        _ preset: RoomLogic.AvatarPreset
+    ) -> some View {
+        cell(id: preset.id) {
+            Text(preset.emoji)
+                .font(.system(size: 32))
+        }
+        .accessibilityLabel("头像 \(preset.id)")
+    }
+
+    private func cell<Content: View>(
+        id: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        let selected = effectiveCurrent == id
+        return Button {
+            pick(id)
+        } label: {
+            content()
+                .frame(maxWidth: .infinity)
+                .frame(height: 68)
+                .background(
+                    selected
+                        ? Color.accentColor.opacity(0.15)
+                        : Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(
+                            selected ? Color.accentColor
+                                     : Color(.separator),
+                            lineWidth: selected ? 2 : 0.5)
+                }
+                .overlay(alignment: .topTrailing) {
+                    if busyId == id {
+                        ProgressView()
+                            .padding(6)
+                    } else if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .padding(6)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busyId != nil)
+    }
+
+    private func pick(_ id: String) {
+        guard busyId == nil else { return }
+        busyId = id
+        error = nil
+        Task {
+            do {
+                try await onPick(id)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                busyId = nil
+            }
+        }
     }
 }
 
@@ -370,7 +585,12 @@ private struct BotDetailView: View {
     let bot: BotInfo
     var onOpenPane: (String) -> Void
     var onDeleted: () -> Void
+    var onAvatarChanged: (String?) -> Void = { _ in }
 
+    /// BotInfo is a let snapshot; the avatar edits land here
+    /// (and in the parent's catalog via onAvatarChanged).
+    @State private var avatar: String?
+    @State private var showAvatarPicker = false
     @State private var inheritSkills: Bool
     @State private var inheritMcp: Bool
     @State private var chatName = ""
@@ -384,12 +604,15 @@ private struct BotDetailView: View {
 
     init(api: APIClient, host: Host, bot: BotInfo,
          onOpenPane: @escaping (String) -> Void,
-         onDeleted: @escaping () -> Void) {
+         onDeleted: @escaping () -> Void,
+         onAvatarChanged: @escaping (String?) -> Void = { _ in }) {
         self.api = api
         self.host = host
         self.bot = bot
         self.onOpenPane = onOpenPane
         self.onDeleted = onDeleted
+        self.onAvatarChanged = onAvatarChanged
+        _avatar = State(initialValue: bot.avatar)
         _inheritSkills = State(initialValue: bot.inheritSkills ?? true)
         _inheritMcp = State(initialValue: bot.inheritMcp ?? true)
     }
@@ -403,6 +626,32 @@ private struct BotDetailView: View {
                 Section { Text(notice).font(.callout) }
             }
             Section("信息") {
+                Button {
+                    showAvatarPicker = true
+                } label: {
+                    HStack(spacing: 10) {
+                        BotAvatarCircle(
+                            seed: host.id + "/" + bot.id,
+                            avatar: avatar,
+                            fallback: bot.displayName)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("头像").foregroundStyle(.primary)
+                            Text(RoomLogic.avatarPresets.contains(
+                                    where: { $0.id == avatar })
+                                 ? "已选预设头像" : "默认（名称首字）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("更换")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .disabled(busy)
                 LabeledContent("名称", value: bot.displayName)
                 if let agent = bot.agent {
                     LabeledContent("Agent", value: agent)
@@ -468,6 +717,11 @@ private struct BotDetailView: View {
         }
         .navigationTitle(bot.displayName)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showAvatarPicker) {
+            AvatarPickerView(title: "选择头像", current: avatar) { picked in
+                try await saveAvatar(picked)
+            }
+        }
         .confirmationDialog("删除 Bot「\(bot.displayName)」？",
                             isPresented: $showDeleteConfirm,
                             titleVisibility: .visible) {
@@ -496,6 +750,23 @@ private struct BotDetailView: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    /// Avatar save for the picker: throws so the picker keeps
+    /// the sheet up with the error; local state + parent
+    /// catalog + notice update only on success, and only if
+    /// this detail still shows the same host/bot the save
+    /// was started for.
+    private func saveAvatar(_ picked: String) async throws {
+        let hostId = host.id
+        let botId = bot.id
+        try await api.setBotAvatar(host: hostId, botId: botId,
+                                   avatar: picked)
+        guard host.id == hostId, bot.id == botId else { return }
+        avatar = picked.isEmpty ? nil : picked
+        onAvatarChanged(avatar)
+        notice = "头像已更新"
+        error = nil
     }
 
     private func saveTools() async {

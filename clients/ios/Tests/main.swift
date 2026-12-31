@@ -1387,8 +1387,377 @@ let decodedGrant = try! JSONDecoder().decode(
     RoomGrant.self, from: Data(grantJSON.utf8))
 check(decodedGrant.id == "g1"
       && decodedGrant.memberRef == "%2"
-      && decodedGrant.token == "tok",
-      "room: grant tolerant decode")
+      && !decodedGrant.managed && decodedGrant.isActive,
+      "room: grant tolerant decode, legacy token ignored")
+
+
+// Room alignment (Web 0.231.4): managed access first,
+// then attachments, translation mentions, avatars,
+// directory. Managed grants never carry a token in the
+// model; legacy manual grants only drive 替换授权.
+let alignMember = RoomMember(
+    memberRef: "%10", kind: "pane", displayName: "甲",
+    role: "member", state: "joined", provider: "codex",
+    avatar: "fox", hasReadGrant: true, observer: false)
+let alignObserver = RoomMember(
+    memberRef: "%11", displayName: "乙", role: "observer",
+    state: "joined")
+let alignFlagObserver = RoomMember(
+    memberRef: "%12", displayName: "丙", role: "member",
+    state: "joined", observer: true)
+let alignInvited = RoomMember(
+    memberRef: "%13", displayName: "丁", role: "member",
+    state: "invited")
+let alignCoordinator = RoomMember(
+    memberRef: "%14", displayName: "戊", role: "coordinator",
+    state: "joined")
+let alignOwner = RoomMember(
+    memberRef: "%15", displayName: "己", role: "owner",
+    state: "joined")
+check(alignMember.isOnline && !alignInvited.isOnline
+      && alignObserver.isObserver
+      && alignFlagObserver.isObserver
+      && alignInvited.isInvited
+      && alignCoordinator.isOwnerOrCoordinator
+      && alignOwner.isOwnerOrCoordinator
+      && !alignMember.isOwnerOrCoordinator,
+      "room align: joined online, invited not, observer/roles")
+check(RoomLogic.basicOps(for: alignMember)
+        == ["read", "join", "leave", "send"]
+      && RoomLogic.basicOps(for: alignObserver)
+        == ["read", "join", "leave"]
+      && RoomLogic.basicOps(for: alignFlagObserver)
+        == ["read", "join", "leave"],
+      "room align: basic ops exact order, observer no send")
+let alignCapsOps = ["send", "read", "invite", "create_room",
+                    "remove", "resolve", "create_harness",
+                    "join", "leave", "read"]
+check(RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                member: alignMember)
+        == ["send", "read", "create_room", "join", "leave"]
+      && RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                   member: alignObserver)
+        == ["read", "create_room", "join", "leave"]
+      && RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                   member: alignInvited)
+        == ["send", "read", "join", "leave"]
+      && RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                   member: alignCoordinator)
+        == ["send", "read", "invite", "create_room",
+            "remove", "resolve", "create_harness",
+            "join", "leave"],
+      "room align: grant choices filter privileged/send/create_room, caps order kept")
+check(RoomLogic.lockedGrantOps(for: alignMember) == ["read"]
+      && RoomLogic.lockedGrantOps(for: alignInvited)
+        == ["read", "join"]
+      && RoomLogic.lockedGrantOps(for: alignObserver) == ["read"],
+      "room align: locked ops read always, join when invited")
+// Access state: none -> 授权, manual -> 替换授权,
+// managed (even beside manual) -> 已授权; revoked grants
+// and other members' grants never count.
+let manualGrant = RoomGrant(
+    id: "g-manual", memberRef: "%10", state: "active",
+    ops: ["read", "send"], managed: false)
+let managedGrant = RoomGrant(
+    id: "g-managed", memberRef: "%10", state: "active",
+    ops: ["read", "join", "leave", "send"], managed: true)
+let revokedManaged = RoomGrant(
+    id: "g-old", memberRef: "%10", state: "revoked",
+    ops: ["read"], active: false, managed: true)
+check(RoomLogic.accessState(grants: [], memberRef: "%10") == .none
+      && RoomLogic.accessLabel(grants: [], memberRef: "%10")
+        == "授权"
+      && RoomLogic.accessState(grants: [manualGrant],
+                               memberRef: "%10") == .manual
+      && RoomLogic.accessLabel(grants: [manualGrant],
+                               memberRef: "%10") == "替换授权"
+      && RoomLogic.accessState(
+            grants: [manualGrant, managedGrant],
+            memberRef: "%10") == .managed
+      && RoomLogic.accessLabel(
+            grants: [manualGrant, managedGrant],
+            memberRef: "%10") == "已授权"
+      && RoomLogic.accessState(grants: [revokedManaged],
+                               memberRef: "%10") == .none
+      && RoomLogic.accessState(grants: [managedGrant],
+                               memberRef: "%99") == .none
+      && RoomLogic.activeGrants(
+            [manualGrant, revokedManaged, managedGrant],
+            memberRef: "%10").map(\.id)
+        == ["g-manual", "g-managed"],
+      "room align: manual-to-managed access state and labels")
+// Defaults: active union, else basicOps only — a
+// coordinator with no grant does not silently gain
+// privileged ops; stale ineligible ops drop from union.
+check(RoomLogic.defaultGrantOps(active: [],
+                                member: alignCoordinator)
+        == ["read", "join", "leave", "send"]
+      && RoomLogic.defaultGrantOps(active: [],
+                                   member: alignObserver)
+        == ["read", "join", "leave"]
+      && RoomLogic.defaultGrantOps(
+            active: [manualGrant,
+                     RoomGrant(id: "g2", memberRef: "%10",
+                               ops: ["send", "invite"])],
+            member: alignMember) == ["read", "send"]
+      && RoomLogic.defaultGrantOps(
+            active: [RoomGrant(id: "g3", memberRef: "%11",
+                               ops: ["read", "send", "invite"])],
+            member: alignObserver) == ["read"]
+      && RoomLogic.defaultGrantOps(
+            active: [revokedManaged], member: alignMember)
+        == ["read", "join", "leave", "send"],
+      "room align: default ops active union else basic only")
+check(RoomLogic.harnessName(provider: "codex") == "Codex"
+      && RoomLogic.harnessName(provider: "kimi") == "Kimi"
+      && RoomLogic.harnessName(provider: "kimi-code") == "Kimi"
+      && RoomLogic.harnessName(provider: "claude")
+        == "Claude Code"
+      && RoomLogic.harnessName(provider: "hermes") == "Hermes"
+      && RoomLogic.harnessName(provider: "agy") == "Antigravity"
+      && RoomLogic.harnessName(provider: "my-cli") == "my-cli"
+      && RoomLogic.harnessName(provider: "") == "未知工具"
+      && RoomLogic.harnessName(provider: nil) == "未知工具"
+      && RoomLogic.memberMeta(alignMember)
+        == "Codex · member · joined"
+      && RoomLogic.memberMeta(RoomMember(memberRef: "%x"))
+        == nil,
+      "room align: harness names and member meta")
+// Delivery explanations: exact Web wording per category,
+// exhausted before busy, unknown never echoes raw error.
+check(RoomLogic.deliveryExplanation(
+        "waiting for room read grant") == "等待聊天室读取授权"
+      && RoomLogic.deliveryExplanation(
+        "waiting for native conversation id")
+        == "未初始化，先在成员 Chat 开始对话"
+      && RoomLogic.deliveryExplanation(
+        "cannot verify bound conversation identity")
+        == "无法核对会话，请检查成员 Chat"
+      && RoomLogic.deliveryExplanation(
+        "busy; busy retry exhausted")
+        == "等待超时，请检查后重试"
+      && RoomLogic.deliveryExplanation("target busy") == "成员忙碌"
+      && RoomLogic.deliveryExplanation(
+        "permission decision required")
+        == "成员等待确认"
+      && RoomLogic.deliveryExplanation("ambiguous result")
+        == "无法确认成员是否空闲"
+      && RoomLogic.deliveryExplanation("binding changed")
+        == "会话已变更，请核对成员"
+      && RoomLogic.deliveryExplanation("something else")
+        == "暂未送达，请检查成员 Chat"
+      && RoomLogic.deliveryExplanation(nil) == nil
+      && RoomLogic.deliveryExplanation("  ") == nil,
+      "room align: delivery error explanations")
+// 已接单 counts only finite started_at > 0; pending is
+// waiting/unsettled, submitted stays terminal.
+let startedDelivery = RoomDelivery(
+    memberRef: "%10", state: "submitted",
+    startedAt: 1_700_000_000)
+check(RoomLogic.deliveryLabel([startedDelivery])
+        == "已提交 1/1 · 已接单 1"
+      && RoomLogic.deliveryLabel(
+            [RoomDelivery(memberRef: "%10",
+                          state: "submitted", startedAt: 0)])
+        == "已提交 1/1"
+      && RoomLogic.deliveryLabel(
+            [RoomDelivery(memberRef: "%10",
+                          state: "submitted", startedAt: -5)])
+        == "已提交 1/1"
+      && !RoomDelivery(memberRef: "%10",
+                       startedAt: .infinity).hasStarted
+      && !RoomDelivery(memberRef: "%10",
+                       startedAt: .nan).hasStarted
+      && RoomLogic.deliveryKind("pending") == .waiting
+      && RoomLogic.unsettledSeqs(
+            [RoomMessage(seq: 20, deliveries: [
+                RoomDelivery(memberRef: "%10",
+                             state: "pending")]),
+             RoomMessage(seq: 21, deliveries: [startedDelivery])])
+        == [20],
+      "room align: started_at receipt, pending unsettled")
+// Avatars: 16 presets in Web order; empty/unknown resets
+// to the initial-letter fallback.
+check(RoomLogic.avatarPresets.map(\.id)
+        == ["fox", "owl", "panda", "orca", "cat", "dog",
+            "frog", "bee", "octopus", "lion", "robot",
+            "alien", "rocket", "moon", "sun", "tree"]
+      && RoomLogic.avatarPresets.map(\.emoji)
+        == ["🦊", "🦉", "🐼", "🐳", "🐱", "🐶", "🐸", "🐝",
+            "🐙", "🦁", "🤖", "👽", "🚀", "🌙", "☀️", "🌲"]
+      && RoomLogic.avatarIcon("fox", fallbackName: "甲") == "🦊"
+      && RoomLogic.avatarIcon("", fallbackName: "甲") == "甲"
+      && RoomLogic.avatarIcon(nil, fallbackName: " Annie ")
+        == "A"
+      && RoomLogic.avatarIcon("unknown", fallbackName: "乙")
+        == "乙"
+      && RoomLogic.avatarIcon(nil, fallbackName: "") == "?",
+      "room align: avatar presets and reset fallback")
+// Upload limits/token + translation mention preservation.
+let freshUploadToken = RoomLogic.newUploadToken()
+check(RoomLogic.maxUploadFiles == 8
+      && RoomLogic.maxUploadBytes == 32 * 1024 * 1024
+      && RoomLogic.uploadChunkBytes == 4 * 1024 * 1024
+      && RoomLogic.isValidUploadToken(
+            String(repeating: "a", count: 24))
+      && RoomLogic.isValidUploadToken(
+            String(repeating: "0123456789abcdef", count: 2))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "a", count: 23))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "a", count: 33))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "A", count: 24))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "g", count: 24))
+      && freshUploadToken.count == 24
+      && RoomLogic.isValidUploadToken(freshUploadToken),
+      "room align: upload limits and token validation")
+check(RoomLogic.mentionsPreserved(before: ["%1", "%2"],
+                                  after: ["%1", "%2"])
+      && !RoomLogic.mentionsPreserved(before: ["%1", "%2"],
+                                      after: ["%2", "%1"])
+      && !RoomLogic.mentionsPreserved(before: ["%1"],
+                                      after: ["%1", "%2"])
+      && RoomLogic.mentionsPreserved(before: [], after: []),
+      "room align: translation preserves mentions exactly")
+// Unique mention tokens (Web uniqueToken): ambiguous
+// display names fall back to member_ref and stop being
+// wake tokens; the ref itself still wakes exactly one.
+let dupNameA = RoomMember(memberRef: "%21",
+                          displayName: "同名")
+let dupNameB = RoomMember(memberRef: "%22",
+                          displayName: "同名")
+let refNameClash = RoomMember(memberRef: "%23",
+                              displayName: "%24")
+let refOwner = RoomMember(memberRef: "%24",
+                          displayName: "丁")
+let allNamed = RoomMember(memberRef: "%25",
+                          displayName: "all")
+var emptyNamed = RoomMember(memberRef: "%26",
+                            displayName: "戊")
+emptyNamed.displayName = ""
+let uniqueRoster = [dupNameA, dupNameB, refNameClash,
+                    refOwner, allNamed, emptyNamed,
+                    alignMember]
+check(RoomLogic.uniqueMentionToken(alignMember,
+                                   members: uniqueRoster)
+        == "甲"
+      && RoomLogic.uniqueMentionToken(dupNameA,
+                                      members: uniqueRoster)
+        == "%21"
+      && RoomLogic.uniqueMentionToken(dupNameB,
+                                      members: uniqueRoster)
+        == "%22"
+      && RoomLogic.uniqueMentionToken(refNameClash,
+                                      members: uniqueRoster)
+        == "%23"
+      && RoomLogic.uniqueMentionToken(allNamed,
+                                      members: uniqueRoster)
+        == "%25"
+      && RoomLogic.uniqueMentionToken(emptyNamed,
+                                      members: uniqueRoster)
+        == "%26",
+      "room align: unique mention token fallbacks")
+check(RoomLogic.mentions(in: "@同名 看一下",
+                         members: uniqueRoster).isEmpty
+      && RoomLogic.mentions(in: "@%21 看一下",
+                            members: uniqueRoster) == ["%21"]
+      && RoomLogic.mentions(in: "@甲 看一下",
+                            members: uniqueRoster) == ["%10"],
+      "room align: duplicated name wakes nobody, ref wakes one")
+// Decode fixtures: directory/provider/has_read/avatar,
+// attachments, delivery error/started, managed grant with
+// a legacy token key that must be ignored, grant_id wins
+// over id.
+let alignRoom = try! JSONDecoder().decode(
+    Room.self, from: Data(
+        #"{"id":"r9","name":"群","directory":"/work/room"}"#.utf8))
+let alignDecodedMember = try! JSONDecoder().decode(
+    RoomMember.self, from: Data(#"""
+    {"member_ref":"%10","display_name":"甲","role":"member",
+     "state":"joined","provider":"kimi-code","avatar":"owl",
+     "has_read_grant":true,"observer":false}
+    """#.utf8))
+let alignResetMember = try! JSONDecoder().decode(
+    RoomMember.self, from: Data(
+        #"{"member_ref":"%11","display_name":"乙","avatar":""}"#.utf8))
+check(alignRoom.directory == "/work/room"
+      && alignDecodedMember.provider == "kimi-code"
+      && alignDecodedMember.avatar == "owl"
+      && alignDecodedMember.hasReadGrant == true
+      && alignDecodedMember.observer == false
+      && alignDecodedMember.isOnline
+      && alignResetMember.avatar == nil
+      && RoomLogic.avatarIcon(alignResetMember.avatar,
+                              fallbackName: "乙") == "乙",
+      "room align: directory/member decode, avatar reset")
+let alignMessage = try! JSONDecoder().decode(
+    RoomMessage.self, from: Data(#"""
+    {"seq":31,"body":"看附件","wake":true,
+     "attachments":[{"id":"a1","name":"note.txt","size":123,
+                      "sha256":"abc123"},
+                     {"id":2,"name":"big.bin","size":"33554432"}],
+     "deliveries":[{"member_ref":"%10","state":"pending",
+                     "error":"waiting room read grant",
+                     "attempts":2,"next_at":1700000100,
+                     "updated_at":"1700000050",
+                     "started_at":0},
+                    {"member_ref":"%11","state":"submitted",
+                     "started_at":1700000060.5}]}
+    """#.utf8))
+check(alignMessage.wake == true
+      && alignMessage.attachments.count == 2
+      && alignMessage.attachments[0]
+        == RoomAttachment(id: "a1", name: "note.txt",
+                          size: 123, sha256: "abc123")
+      && alignMessage.attachments[1].id == "2"
+      && alignMessage.attachments[1].size == 33_554_432
+      && alignMessage.deliveries[0].error
+        == "waiting room read grant"
+      && alignMessage.deliveries[0].attempts == 2
+      && alignMessage.deliveries[0].nextAt == 1_700_000_100
+      && alignMessage.deliveries[0].updatedAt == 1_700_000_050
+      && !alignMessage.deliveries[0].hasStarted
+      && alignMessage.deliveries[1].hasStarted
+      && RoomLogic.unsettledSeqs([alignMessage]) == [31],
+      "room align: attachment/delivery decode")
+let alignManaged = try! JSONDecoder().decode(
+    RoomGrant.self, from: Data(#"""
+    {"grant_id":"g-managed","id":"ignored","member_ref":"%10",
+     "state":"active","ops":["read","send"],"managed":true,
+     "token":"must-not-be-stored"}
+    """#.utf8))
+check(alignManaged.id == "g-managed" && alignManaged.managed
+      && alignManaged.ops == ["read", "send"]
+      && RoomLogic.accessLabel(grants: [alignManaged],
+                               memberRef: "%10") == "已授权",
+      "room align: managed grant decode ignores token key")
+
+// 0.231.5 roster: departed members retire from roster and
+// mentions, history keeps its sender, re-add is allowed.
+let rosterJoined = RoomMember(memberRef: "%1", kind: "pane",
+                              displayName: "甲", state: "joined")
+let rosterInvited = RoomMember(memberRef: "%2", kind: "pane",
+                               displayName: "乙", state: "invited")
+let rosterLeft = RoomMember(memberRef: "%3", kind: "pane",
+                            displayName: "丙", state: "left")
+let rosterRemoved = RoomMember(memberRef: "%4", kind: "pane",
+                               displayName: "丁", state: "REMOVED")
+let rosterAll = [rosterJoined, rosterInvited, rosterLeft,
+                 rosterRemoved]
+check(RoomLogic.roster(rosterAll).map(\.memberRef) == ["%1", "%2"]
+      && rosterLeft.isDeparted && rosterRemoved.isDeparted
+      && !rosterJoined.isDeparted && !rosterInvited.isDeparted,
+      "room roster: left/removed retire, joined/invited stay")
+check(RoomLogic.mentions(in: "@丙 @丁 @甲 看一下",
+                         members: rosterAll) == ["%1"],
+      "room roster: departed members cannot be mentioned")
+check(RoomLogic.roster([rosterLeft]).isEmpty
+      && RoomLogic.mentions(in: "@all", members: [rosterLeft])
+        == ["all"],
+      "room roster: empty live roster still allows @all token")
+
 
 
 // Relay timeline (#225 review): receipt validity, merge
@@ -1676,6 +2045,223 @@ check(TailSwitchLogic.mergedEarlierIds(
         olderIds: (0..<41).map { "x\($0)" },
         requestedLimit: 40) == nil,
       "tail: stale/empty/oversize page rejected")
+
+
+// #413 review items 2-4: account scope, send intent,
+// submitted-receipt tracking, attachment integrity.
+// A -> B with the same room id is a different scope; the
+// same server spelled with default port / trailing slash /
+// host case is the same scope.
+let scopeA = RoomLogic.roomScope(
+    profileId: "profile-a",
+    baseURL: URL(string: "https://Example.com:443/")!,
+    roomId: "room-1")
+check(scopeA == RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-b",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com:8443")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-2")
+      && RoomLogic.canonicalServer(
+        URL(string: "http://host:80/tw/")!)
+        == "http://host/tw",
+      "room scope: profile+canonical server+room isolation")
+// Delayed ACK: an attachment-only send (original draft
+// empty) must not clear a draft typed during the flight,
+// even when it reads exactly 附件； a newly selected reply
+// (revision moved, even same seq) survives too.
+let attachIntent = RoomLogic.SendIntent(
+    text: "附件", clientMsgId: "msg-1", replyToSeq: 9,
+    mentions: [], fileIds: ["0123456789abcdef0123456789abcdef"],
+    attachmentIds: [], originalDraft: "", replyRevision: 3)
+check(!attachIntent.shouldClearDraft(currentDraft: "附件")
+      && attachIntent.shouldClearDraft(currentDraft: "")
+      && !attachIntent.shouldClearDraft(currentDraft: "新草稿")
+      && attachIntent.shouldClearReply(currentSeq: 9,
+                                       currentRevision: 3)
+      && !attachIntent.shouldClearReply(currentSeq: 9,
+                                        currentRevision: 4)
+      && !attachIntent.shouldClearReply(currentSeq: 10,
+                                        currentRevision: 3)
+      && !attachIntent.shouldClearReply(currentSeq: nil,
+                                        currentRevision: 4),
+      "room intent: delayed ACK keeps new draft and reply")
+// Response-lost retry: identical fields reuse the same
+// client_msg_id; any change is a new intent.
+check(attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 9,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件2", mentions: [], replyToSeq: 9,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 10,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 9,
+        fileIds: []),
+      "room intent: same-key retry only for identical intent")
+// Upload attempts: disappear/reopen mints a new attempt; a
+// stale completion cannot finish/clear the newer attempt.
+var attemptGate = RoomLogic.UploadAttemptGate()
+let uploadId = UUID()
+let attempt1 = attemptGate.begin(uploadId)!
+check(attemptGate.begin(uploadId) == nil
+      && attemptGate.isCurrent(uploadId, attempt1),
+      "room upload: one attempt per attachment")
+attemptGate.cancelAll()
+let attempt2 = attemptGate.begin(uploadId)!
+check(attempt1 != attempt2
+      && !attemptGate.finish(uploadId, attempt1)
+      && attemptGate.isCurrent(uploadId, attempt2)
+      && attemptGate.finish(uploadId, attempt2)
+      && attemptGate.activeCount == 0,
+      "room upload: stale finish never clears newer attempt")
+// Poll coalescing: overlapping send/timer polls collapse
+// into one rerun; idle finish is fully idle.
+var coalescer = RoomLogic.PollCoalescer()
+check(coalescer.begin() && !coalescer.begin()
+      && !coalescer.begin() && coalescer.finish()
+      && !coalescer.finish() && coalescer.begin()
+      && !coalescer.finish(),
+      "room poll: overlapping polls coalesce to one rerun")
+check(RoomLogic.initialLoadBackoff(attempt: 0) == 3
+      && RoomLogic.initialLoadBackoff(attempt: 1) == 6
+      && RoomLogic.initialLoadBackoff(attempt: 2) == 12
+      && RoomLogic.initialLoadBackoff(attempt: 3) == 24
+      && RoomLogic.initialLoadBackoff(attempt: 9) == 30,
+      "room load: initial retry backoff capped")
+// Submitted -> started_at without a new message or reopen:
+// the tracker dues the seq, acceptance stops tracking, and
+// an idle (fully receipted) room dues nothing.
+func submittedRow(_ seq: Int, startedAt: Double? = nil,
+                  createdAt: String? = "1700000000")
+    -> RoomMessage {
+    RoomMessage(seq: seq, createdAt: createdAt, deliveries: [
+        RoomDelivery(memberRef: "%1", state: "submitted",
+                     startedAt: startedAt)])
+}
+var tracker = RoomLogic.SubmittedReceiptTracker()
+tracker.observe([submittedRow(41)], now: 1_700_000_010)
+check(tracker.trackedSeqs == [41]
+      && tracker.dueSeqs(now: 1_700_000_010).isEmpty
+      && tracker.dueSeqs(now: 1_700_000_014) == [41],
+      "room receipt: submitted tracked, due after backoff")
+tracker.markPolled([41], now: 1_700_000_014)
+check(tracker.dueSeqs(now: 1_700_000_016).isEmpty
+      && tracker.dueSeqs(now: 1_700_000_018) == [41],
+      "room receipt: refresh backs off between polls")
+let acceptedRow = submittedRow(41, startedAt: 1_700_000_020)
+tracker.observe([acceptedRow], now: 1_700_000_020)
+check(tracker.isEmpty
+      && tracker.dueSeqs(now: 1_700_100_000).isEmpty
+      && RoomLogic.deliveryLabel(acceptedRow.deliveries)
+        == "已提交 1/1 · 已接单 1",
+      "room receipt: started_at stops tracking, label接单")
+// Old submitted rows are bounded out, capacity evicts the
+// oldest, and rows absent from a page stay tracked.
+var oldTracker = RoomLogic.SubmittedReceiptTracker()
+oldTracker.observe([submittedRow(1)], now: 1_700_000_000 + 3 * 3600)
+check(oldTracker.isEmpty,
+      "room receipt: old submitted rows not tracked")
+var capTracker = RoomLogic.SubmittedReceiptTracker()
+capTracker.observe(
+    (1...60).map {
+        submittedRow($0, createdAt: "\(1_700_000_000 + $0)")
+    }, now: 1_700_000_100)
+check(capTracker.trackedSeqs.count
+        == RoomLogic.SubmittedReceiptTracker.capacity
+      && capTracker.trackedSeqs.first == 11,
+      "room receipt: tracker capacity evicts oldest")
+capTracker.observe([roomMsg(999)], now: 1_700_000_101)
+check(capTracker.trackedSeqs.count
+        == RoomLogic.SubmittedReceiptTracker.capacity,
+      "room receipt: absent rows stay tracked")
+// Attachment integrity: valid 32-hex id + exact size +
+// matching SHA-256 only; empty/oversized import gates.
+let goodReceipt = RoomAttachment(
+    id: "0123456789abcdef0123456789abcdef", name: "a.bin",
+    size: 3, sha256: "ABCDEF")
+check(RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 3,
+        expectedSHA256: "abcdef") == .ok
+      && RoomLogic.validateReceipt(
+        RoomAttachment(id: "", size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        RoomAttachment(id: "xyz", size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdefg",
+            size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 4,
+        expectedSHA256: "abcdef") == .sizeMismatch
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdef",
+            size: nil, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .sizeMismatch
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdef",
+            size: 3, sha256: nil),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .missingDigest
+      && RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 3,
+        expectedSHA256: "000000") == .digestMismatch,
+      "room attachment: receipt id/size/sha all required")
+check(RoomLogic.isValidRoomFileId(
+        "0123456789ABCDEF0123456789abcdef")
+      && !RoomLogic.isValidRoomFileId("")
+      && RoomLogic.sendableFileIds(
+        ["0123456789abcdef0123456789abcdef",
+         "0123456789abcdef0123456789abcdef"])
+        == ["0123456789abcdef0123456789abcdef"]
+      && RoomLogic.sendableFileIds(["bad-id"]) == nil
+      && RoomLogic.sendableFileIds([]) == [],
+      "room attachment: invalid ids never sent, dedupe kept")
+check(RoomLogic.downloadMatchesMetadata(
+        size: 3, sha256: "abcdef", byteCount: 3,
+        digest: "ABCDEF")
+      && !RoomLogic.downloadMatchesMetadata(
+        size: 3, sha256: "abcdef", byteCount: 4,
+        digest: "abcdef")
+      && !RoomLogic.downloadMatchesMetadata(
+        size: nil, sha256: "abcdef", byteCount: 3,
+        digest: nil)
+      && RoomLogic.downloadMatchesMetadata(
+        size: nil, sha256: nil, byteCount: 3, digest: nil),
+      "room attachment: download verified vs metadata")
+check(RoomLogic.importDecision(size: 0, existingCount: 0)
+        == .ok
+      && RoomLogic.importDecision(
+        size: RoomLogic.maxUploadBytes, existingCount: 7)
+        == .ok
+      && RoomLogic.importDecision(
+        size: RoomLogic.maxUploadBytes + 1, existingCount: 0)
+        == .oversized
+      && RoomLogic.importDecision(size: 1, existingCount: 8)
+        == .tooMany
+      && RoomLogic.maxConcurrentUploads == 2,
+      "room attachment: empty ok, oversized/count gated")
 
 // 15. Collaboration panel (#224 review): safe numbers,
 //     identity/generation gate with delayed responses,

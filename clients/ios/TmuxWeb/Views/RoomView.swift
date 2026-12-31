@@ -1,5 +1,7 @@
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // Chatroom （聊天室） group surface: same spliced-canvas slot
 // as pane Chat / structured Chat — the sidebar tap swaps it
@@ -20,10 +22,251 @@ import UIKit
 // @State only when RoomLogic.mergeMessages says something
 // actually changed.
 
-/// Unsent composer drafts, scoped per room id: room A's
-/// draft must never surface in room B. In-memory only.
+/// Unsent composer drafts, scoped by profile + canonical
+/// server + room (RoomLogic.roomScope): the same room id
+/// under another account must never surface this draft.
+/// In-memory only.
 enum RoomDraftStore {
     @MainActor static var drafts: [String: String] = [:]
+}
+
+/// One composer attachment. The bytes live in a temp copy
+/// (bounded: at most 8 items, 32 MiB each, enforced on add
+/// from file metadata before any bytes are read); `token`
+/// is stable across retries so the server can resume from
+/// its 409 offset, and `receipt` is the validated wrapped
+/// upload receipt consumed by the send's file_ids.
+struct RoomPendingAttachment: Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var fileURL: URL
+    var size: Int64
+    var token: String
+    var receipt: RoomAttachment?
+    var progress: Double = 0
+    var error: String?
+
+    var isReady: Bool {
+        receipt.map {
+            RoomLogic.isValidRoomFileId($0.id)
+        } ?? false
+    }
+    var isUploading: Bool { receipt == nil && error == nil }
+    var isImage: Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
+            .contains((name as NSString).pathExtension.lowercased())
+    }
+}
+
+/// Unsent attachments per scope, like drafts: switching
+/// rooms/accounts must not leak files across scopes, and
+/// returning resumes the same tokens instead of
+/// re-uploading from zero.
+enum RoomAttachmentDraftStore {
+    @MainActor static var byScope:
+        [String: [RoomPendingAttachment]] = [:]
+}
+
+/// Per-scope ownership for room surfaces (#413 item 2):
+/// claims retire a previous view instance's completions,
+/// epochs invalidate store writes after discard/logout,
+/// and the outstanding send intent (with its client_msg_id)
+/// survives navigation and ambiguous failures. Discard /
+/// logout / profile removal clear drafts, intents and
+/// attachment temp files for the affected scopes.
+enum RoomScopeStore {
+    struct IntentEntry: Equatable {
+        var intent: RoomLogic.SendIntent
+        var failed: Bool
+    }
+
+    @MainActor static var claims: [String: UUID] = [:]
+    @MainActor static var epochs: [String: Int] = [:]
+    @MainActor static var intents: [String: IntentEntry] = [:]
+
+    @MainActor static func claim(_ scope: String) -> UUID {
+        let token = UUID()
+        claims[scope] = token
+        return token
+    }
+
+    @MainActor static func retire(_ scope: String,
+                                  token: UUID?) {
+        guard let token, claims[scope] == token else { return }
+        claims.removeValue(forKey: scope)
+    }
+
+    @MainActor static func isClaimCurrent(
+        _ scope: String, token: UUID?
+    ) -> Bool {
+        token != nil && claims[scope] == token
+    }
+
+    @MainActor static func epoch(_ scope: String) -> Int {
+        epochs[scope] ?? 0
+    }
+
+    @MainActor static func isEpochCurrent(
+        _ scope: String, epoch: Int
+    ) -> Bool {
+        self.epoch(scope) == epoch
+    }
+
+    /// Drop one scope entirely (room archived/deleted):
+    /// draft, intent and attachment temp files go, the
+    /// epoch bump makes any in-flight completion a no-op.
+    @MainActor static func clearScope(_ scope: String) {
+        epochs[scope] = epoch(scope) + 1
+        claims.removeValue(forKey: scope)
+        RoomDraftStore.drafts.removeValue(forKey: scope)
+        intents.removeValue(forKey: scope)
+        let items = RoomAttachmentDraftStore.byScope
+            .removeValue(forKey: scope) ?? []
+        for item in items {
+            try? FileManager.default.removeItem(
+                at: item.fileURL)
+        }
+    }
+
+    @MainActor static func clearProfile(_ profileId: String) {
+        let prefix = profileId + "|"
+        let scopes = Set(RoomDraftStore.drafts.keys)
+            .union(RoomAttachmentDraftStore.byScope.keys)
+            .union(intents.keys)
+            .union(claims.keys)
+            .filter { $0.hasPrefix(prefix) }
+        for scope in scopes { clearScope(scope) }
+    }
+
+    @MainActor static func clearAll() {
+        let scopes = Set(RoomDraftStore.drafts.keys)
+            .union(RoomAttachmentDraftStore.byScope.keys)
+            .union(intents.keys)
+            .union(claims.keys)
+        for scope in scopes { clearScope(scope) }
+    }
+}
+
+/// Temp-file handling for room attachments. All functions
+/// are nonisolated: file copies and size checks run off the
+/// main actor, sizes are decided from metadata before any
+/// bytes move, and copies are verified byte-exact.
+enum RoomTempFiles {
+    struct Imported: Equatable, Sendable {
+        var name: String
+        var fileURL: URL
+        var size: Int64
+    }
+
+    enum ImportError: LocalizedError {
+        case oversized
+        case copyMismatch
+        var errorDescription: String? {
+            switch self {
+            case .oversized:
+                return "聊天室单个附件最多 32 MiB"
+            case .copyMismatch:
+                return "附件复制不完整，请重试"
+            }
+        }
+    }
+
+    static func makeURL(name: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmuxweb-room-uploads",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let base = (name as NSString).lastPathComponent
+        return dir.appendingPathComponent(
+            UUID().uuidString + "-" + (base.isEmpty ? "file" : base))
+    }
+
+    static func fileSize(_ url: URL) -> Int64? {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value
+    }
+
+    /// Copy one picked file into the room temp dir. The
+    /// size gate runs on metadata first, so an oversized
+    /// file is rejected without reading its bytes.
+    static func importFile(_ url: URL,
+                           name: String? = nil) throws
+        -> Imported {
+        guard let size = fileSize(url) else {
+            throw ImportError.copyMismatch
+        }
+        guard size <= RoomLogic.maxUploadBytes else {
+            throw ImportError.oversized
+        }
+        let displayName = name ?? url.lastPathComponent
+        let dest = try makeURL(name: displayName)
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
+        guard fileSize(dest) == size else {
+            try? FileManager.default.removeItem(at: dest)
+            throw ImportError.copyMismatch
+        }
+        let base = (displayName as NSString).lastPathComponent
+        return Imported(name: base.isEmpty ? "file" : base,
+                        fileURL: dest, size: size)
+    }
+
+    /// Sequential (bounded-concurrency) import of
+    /// security-scoped file-picker URLs, off the main actor.
+    static func importFiles(_ urls: [URL]) async
+        -> (imported: [Imported], error: String?) {
+        var imported: [Imported] = []
+        var firstError: String?
+        for url in urls {
+            if Task.isCancelled { break }
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            do {
+                imported.append(try importFile(url))
+            } catch {
+                if firstError == nil {
+                    firstError = error.localizedDescription
+                }
+            }
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        return (imported, firstError)
+    }
+}
+
+/// Photo/video picker payload as a file, never Data: the
+/// importing closure receives the picked file on disk,
+/// size-gates it from metadata and copies it into the room
+/// temp dir, so a huge video is rejected before its bytes
+/// are ever loaded into memory.
+private struct RoomPickedFile: Transferable, Sendable {
+    var imported: RoomTempFiles.Imported
+
+    static var transferRepresentation:
+        some TransferRepresentation {
+        FileRepresentation(contentType: .movie,
+                           exporting: { picked in
+            SentTransferredFile(picked.imported.fileURL)
+        }, importing: { received in
+            RoomPickedFile(imported: try RoomTempFiles
+                .importFile(received.file))
+        })
+        FileRepresentation(contentType: .image,
+                           exporting: { picked in
+            SentTransferredFile(picked.imported.fileURL)
+        }, importing: { received in
+            RoomPickedFile(imported: try RoomTempFiles
+                .importFile(received.file))
+        })
+    }
 }
 
 struct RoomChatView: View {
@@ -33,6 +276,8 @@ struct RoomChatView: View {
     /// Archive/delete landed: the shell clears currentRoom
     /// and slides back to the sidebar.
     var onRoomGone: (() -> Void)? = nil
+    /// Open a member's pane Chat (member_ref is the pane id).
+    var onOpenMemberChat: ((String) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
@@ -40,6 +285,7 @@ struct RoomChatView: View {
 
     @State private var room: Room
     @State private var members: [RoomMember] = []
+    @State private var detailRevision = 0
     @State private var messages: [RoomMessage] = []
     /// Contiguous read cursor: only advances across seqs
     /// actually present, independently of POST responses
@@ -51,10 +297,34 @@ struct RoomChatView: View {
     @State private var sending = false
     /// Failed send kept for retry with the SAME
     /// client_msg_id, so a lost response cannot double-post.
-    @State private var failedSend: (text: String, id: String,
-                                    replyTo: Int?)?
+    /// Mirrored in RoomScopeStore so it (and an in-flight
+    /// intent) survives navigation away and back.
+    @State private var failedSend: RoomLogic.SendIntent?
     @State private var replyTo: RoomMessage?
+    /// Bumped on every user reply selection/cancel, so a
+    /// send completion can tell its own reply from a newer
+    /// selection of even the same message.
+    @State private var replyRevision = 0
+    /// This appearance's claim on the scope; completions
+    /// from a retired appearance never write view state.
+    @State private var claimToken: UUID?
+    @State private var receiptTracker =
+        RoomLogic.SubmittedReceiptTracker()
+    @State private var pollCoalescer = RoomLogic.PollCoalescer()
+    @State private var intentWatcher: Task<Void, Never>?
     @State private var showMembers = false
+    @State private var membersFocusRef: String?
+    @State private var attachments: [RoomPendingAttachment] = []
+    @State private var uploadTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var uploadGate = RoomLogic.UploadAttemptGate()
+    @State private var uploadQueue: [UUID] = []
+    @State private var translatingDraft = false
+    /// Received-message translations by seq (inline bilingual,
+    /// original preserved). Bounded; scoped to this room view.
+    @State private var translations: [Int: String] = [:]
+    @State private var translationBusy: Set<Int> = []
+    @State private var translationHidden: Set<Int> = []
+    @StateObject private var translateStore: TranslationStore
     @State private var showSettings = false
     @State private var pauseBusy = false
     // Plain reference, not @StateObject: keystrokes must
@@ -62,12 +332,24 @@ struct RoomChatView: View {
     @State private var composer = ChatComposerModel()
 
     init(api: APIClient, room: Room, canvasEmbedded: Bool = false,
-         onRoomGone: (() -> Void)? = nil) {
+         onRoomGone: (() -> Void)? = nil,
+         onOpenMemberChat: ((String) -> Void)? = nil) {
         self.api = api
         self.initialRoom = room
         self.canvasEmbedded = canvasEmbedded
         self.onRoomGone = onRoomGone
+        self.onOpenMemberChat = onOpenMemberChat
         _room = State(initialValue: room)
+        _translateStore = StateObject(
+            wrappedValue: TranslationStore(api: api))
+    }
+
+    /// Scope key for delayed completions: a result minted for
+    /// another profile/server/room must never land here.
+    private var scopeKey: String {
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
     }
 
     var body: some View {
@@ -78,16 +360,30 @@ struct RoomChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     RoomRowsView(
+                        api: api, roomId: room.id,
+                        scopeKey: scopeKey,
                         messages: messages, members: members,
                         isOwner: isOwner,
+                        translations: translations,
+                        translationBusy: translationBusy,
+                        translationHidden: translationHidden,
                         onReply: { replyTo = $0
+                            replyRevision += 1
                             composer.requestFocus() },
                         onMention: { mention($0) },
                         onResolve: { message, ref, action in
                             resolveDelivery(message: message,
                                             memberRef: ref,
                                             action: action)
-                        })
+                        },
+                        onOpenMemberChat: { ref in
+                            onOpenMemberChat?(ref)
+                        },
+                        onAuthorize: { ref in
+                            membersFocusRef = ref
+                            showMembers = true
+                        },
+                        onTranslate: { translateMessage($0) })
                         .equatable()
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
@@ -109,6 +405,14 @@ struct RoomChatView: View {
                         .disabled(sending)
                     Spacer()
                     Button {
+                        // Discard: drop the retained intent
+                        // too, or it would resurface on return.
+                        if RoomScopeStore.intents[scopeKey]?
+                            .intent.clientMsgId
+                            == failedSend.clientMsgId {
+                            RoomScopeStore.intents
+                                .removeValue(forKey: scopeKey)
+                        }
                         self.failedSend = nil
                     } label: {
                         Image(systemName: "xmark")
@@ -134,7 +438,10 @@ struct RoomChatView: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
-                    Button { self.replyTo = nil } label: {
+                    Button {
+                        self.replyTo = nil
+                        replyRevision += 1
+                    } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.tertiary)
@@ -145,9 +452,18 @@ struct RoomChatView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
             }
-            RoomComposerView(model: composer, sending: sending,
-                             members: members, isOwner: isOwner,
-                             onSend: { send() })
+            RoomComposerView(
+                model: composer, sending: sending,
+                members: members, isOwner: isOwner,
+                attachments: attachments,
+                translating: translatingDraft,
+                onSend: { send() },
+                onTranslateDraft: { translateDraft() },
+                onAttachFiles: { addAttachmentFiles($0) },
+                onAttachImported: { addImportedAttachments($0) },
+                onImportError: { error = $0 },
+                onRetryAttachment: { retryAttachment($0) },
+                onRemoveAttachment: { removeAttachment($0) })
         }
         .background(Color.twSystemBackground)
         .navigationTitle(room.displayName)
@@ -166,7 +482,12 @@ struct RoomChatView: View {
         }
         .sheet(isPresented: $showMembers) {
             RoomMembersView(api: api, room: room,
-                            members: members) { fresh in
+                            members: members,
+                            focusRef: membersFocusRef,
+                            onOpenMemberChat: { ref in
+                                showMembers = false
+                                onOpenMemberChat?(ref)
+                            }) { fresh in
                 if fresh != members { members = fresh }
             }
             .presentationDetents([.large])
@@ -178,29 +499,153 @@ struct RoomChatView: View {
                              },
                              onArchived: {
                                  showSettings = false
+                                 // Discard this scope's draft,
+                                 // intent and temp files.
+                                 RoomScopeStore
+                                     .clearScope(scopeKey)
                                  onRoomGone?()
                              })
             .presentationDetents([.large])
         }
         .task { await runPoll() }
-        .onAppear {
-            if composer.draft.isEmpty,
-               let draft = RoomDraftStore.drafts[room.id] {
-                composer.draft = draft
-            }
-        }
-        .onDisappear {
-            if composer.draft.isEmpty {
-                RoomDraftStore.drafts.removeValue(forKey: room.id)
+        .onAppear { appear() }
+        .onDisappear { disappear() }
+        .onChange(of: attachments) { _, items in
+            // Only the claim owner mirrors into the store; a
+            // retired appearance must not overwrite the new
+            // owner's rows (or resurrect a cleared scope).
+            guard RoomScopeStore.isClaimCurrent(
+                scopeKey, token: claimToken) else { return }
+            if items.isEmpty {
+                RoomAttachmentDraftStore.byScope
+                    .removeValue(forKey: scopeKey)
             } else {
-                RoomDraftStore.drafts[room.id] = composer.draft
+                RoomAttachmentDraftStore.byScope[scopeKey] = items
             }
         }
         .onChange(of: composer.draft) { _, draft in
+            guard RoomScopeStore.isClaimCurrent(
+                scopeKey, token: claimToken) else { return }
             if draft.isEmpty {
-                RoomDraftStore.drafts.removeValue(forKey: room.id)
+                RoomDraftStore.drafts.removeValue(forKey: scopeKey)
             } else {
-                RoomDraftStore.drafts[room.id] = draft
+                RoomDraftStore.drafts[scopeKey] = draft
+            }
+        }
+    }
+
+    private func appear() {
+        let scope = scopeKey
+        claimToken = RoomScopeStore.claim(scope)
+        if composer.draft.isEmpty,
+           let draft = RoomDraftStore.drafts[scope] {
+            composer.draft = draft
+        }
+        if attachments.isEmpty,
+           let saved = RoomAttachmentDraftStore.byScope[scope] {
+            attachments = Array(saved.prefix(
+                RoomLogic.maxUploadFiles))
+        }
+        // Restart unfinished uploads on every return, even
+        // when this same view retained its rows across the
+        // disappear (tasks were cancelled there). Stable
+        // tokens resume from the server 409 offset.
+        for item in attachments where item.isUploading {
+            startUpload(item)
+        }
+        // Restore the outstanding send intent: a failed one
+        // shows its retry with the same client_msg_id; an
+        // in-flight one (sent before navigating away) blocks
+        // a second send until its completion lands in the
+        // store, watched here.
+        if let entry = RoomScopeStore.intents[scope] {
+            if entry.failed {
+                failedSend = entry.intent
+            } else {
+                // Even when this same view retained sending=true
+                // across the disappear, the watcher must re-arm
+                // under the new claim or completion (minted
+                // under the old claim) would never clear it.
+                sending = true
+                watchIntent(scope: scope,
+                            clientMsgId: entry.intent.clientMsgId,
+                            originalDraft: entry.intent.originalDraft)
+            }
+        }
+    }
+
+    private func disappear() {
+        let scope = scopeKey
+        let owner = RoomScopeStore.isClaimCurrent(
+            scope, token: claimToken)
+        if owner {
+            if composer.draft.isEmpty {
+                RoomDraftStore.drafts.removeValue(forKey: scope)
+            } else {
+                RoomDraftStore.drafts[scope] = composer.draft
+            }
+            if attachments.isEmpty {
+                RoomAttachmentDraftStore.byScope
+                    .removeValue(forKey: scope)
+            } else {
+                RoomAttachmentDraftStore.byScope[scope] = attachments
+            }
+        }
+        // Cancel upload work; rows stay isUploading and
+        // restart on return. The gate forgets attempts so a
+        // late stale completion cannot clear a newer task.
+        for task in uploadTasks.values { task.cancel() }
+        uploadTasks = [:]
+        uploadGate.cancelAll()
+        uploadQueue = []
+        intentWatcher?.cancel()
+        intentWatcher = nil
+        RoomScopeStore.retire(scope, token: claimToken)
+        claimToken = nil
+    }
+
+    /// While a send minted before navigation is still in
+    /// flight, watch the store for its completion: success
+    /// clears the intent (and the consumed draft/attachments
+    /// were settled in the store by the completion), failure
+    /// surfaces the retry. Bounded by this appearance.
+    private func watchIntent(scope: String,
+                             clientMsgId: String,
+                             originalDraft: String) {
+        intentWatcher?.cancel()
+        intentWatcher = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(400))
+                if Task.isCancelled { return }
+                guard RoomScopeStore.isClaimCurrent(
+                    scope, token: claimToken) else { return }
+                guard let entry = RoomScopeStore.intents[scope],
+                      entry.intent.clientMsgId == clientMsgId
+                else {
+                    sending = false
+                    // Settled elsewhere: re-sync composer and
+                    // attachments from the store, then poll
+                    // so the landed message renders.
+                    if let draft = RoomDraftStore.drafts[scope] {
+                        if composer.draft != draft {
+                            composer.draft = draft
+                        }
+                    } else if composer.draft == originalDraft {
+                        composer.draft = ""
+                    }
+                    let saved = RoomAttachmentDraftStore
+                        .byScope[scope] ?? []
+                    if saved != attachments {
+                        attachments = saved
+                    }
+                    await pollMessages()
+                    return
+                }
+                if entry.failed {
+                    failedSend = entry.intent
+                    sending = false
+                    return
+                }
             }
         }
     }
@@ -328,9 +773,23 @@ struct RoomChatView: View {
     /// this surface is on the canvas (.task cancels when
     /// another surface swaps in). Idle polls write nothing:
     /// mergeMessages returns nil and the roster refresh
-    /// compares before assigning.
+    /// compares before assigning. A failed initial load
+    /// retries the bounded latest page with foreground
+    /// backoff instead of leaving loaded=false forever —
+    /// never a walk from seq zero.
     private func runPoll() async {
-        await loadInitial()
+        var attempt = 0
+        while !loaded, !Task.isCancelled {
+            if scenePhase == .active {
+                if await loadInitial() { break }
+                attempt += 1
+                try? await Task.sleep(for: .seconds(
+                    RoomLogic.initialLoadBackoff(
+                        attempt: attempt - 1)))
+            } else {
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
         var tick = 0
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(3))
@@ -345,7 +804,8 @@ struct RoomChatView: View {
         }
     }
 
-    private func loadInitial() async {
+    @discardableResult
+    private func loadInitial() async -> Bool {
         await refreshDetail()
         do {
             // Bounded latest page first, never a walk from
@@ -366,13 +826,30 @@ struct RoomChatView: View {
             }
             loaded = true
             if error != nil { error = nil }
+            return true
         } catch {
             if !loaded { self.error = error.localizedDescription }
+            return loaded
         }
     }
 
+    /// Coalesced poll entry: timer ticks and send
+    /// completions overlapping an in-flight poll collapse
+    /// into one extra run, never stacked requests.
     private func pollMessages() async {
         guard loaded else { return }
+        guard pollCoalescer.begin() else { return }
+        while true {
+            await pollOnce()
+            if Task.isCancelled {
+                pollCoalescer.reset()
+                return
+            }
+            if !pollCoalescer.finish() { return }
+        }
+    }
+
+    private func pollOnce() async {
         do {
             // Tail: advance the contiguous cursor page by
             // page until the server has no more (concurrent
@@ -387,10 +864,19 @@ struct RoomChatView: View {
                 }
                 if cursor == before { break }
             }
-            // Delivery refresh by seq, independent of the
-            // cursor: old failed/uncertain rows settle in
-            // place without dragging the tail back.
-            let seqs = RoomLogic.unsettledSeqs(messages)
+            // Delivery/receipt refresh by seq, independent of
+            // the cursor: unsettled rows plus due submitted
+            // rows awaiting started_at settle in place
+            // without dragging the tail back. No due rows =
+            // no seq request (no idle full pulls).
+            let now = Date().timeIntervalSince1970
+            let due = receiptTracker.dueSeqs(now: now)
+            let seqs = Array(Set(
+                RoomLogic.unsettledSeqs(messages) + due))
+                .sorted()
+            if !due.isEmpty {
+                receiptTracker.markPolled(due, now: now)
+            }
             for chunkStart in stride(from: 0, to: seqs.count,
                                      by: 100) {
                 let chunk = Array(seqs[chunkStart
@@ -411,6 +897,17 @@ struct RoomChatView: View {
             current: messages, incoming: page.messages) {
             messages = merged
         }
+        // Track submitted rows until started_at lands;
+        // observe also stops tracking accepted/old rows.
+        // Only write state when the tracker actually changed.
+        if !page.messages.isEmpty || !receiptTracker.isEmpty {
+            var tracker = receiptTracker
+            tracker.observe(page.messages,
+                            now: Date().timeIntervalSince1970)
+            if tracker != receiptTracker {
+                receiptTracker = tracker
+            }
+        }
         if let lastSeq = page.lastSeq {
             lastSeqHint = max(lastSeqHint, lastSeq)
         }
@@ -421,72 +918,466 @@ struct RoomChatView: View {
     }
 
     private func refreshDetail() async {
-        guard let detail = try? await api.roomDetail(id: room.id)
-        else { return }
+        // Revision guard (Web 0.231.5 loadDetail): a slow
+        // detail reply must not resurrect a departed member
+        // over a newer roster.
+        detailRevision += 1
+        let revision = detailRevision
+        guard let detail = try? await api.roomDetail(id: room.id),
+              revision == detailRevision else { return }
         if let fresh = detail.room, fresh != room { room = fresh }
-        if detail.members != members { members = detail.members }
+        let roster = RoomLogic.roster(detail.members)
+        if roster != members { members = roster }
+    }
+
+    // MARK: - translation
+
+    /// Draft -> editable English (Web roomText). The exact
+    /// mention set must survive; otherwise the original draft
+    /// is kept untouched. A draft edited mid-flight discards
+    /// the result instead of overwriting newer typing.
+    private func translateDraft() {
+        let text = composer.draft
+        guard !text.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty,
+            !translatingDraft else { return }
+        let before = RoomLogic.mentions(in: text, members: members)
+        let scope = scopeKey
+        translatingDraft = true
+        Task {
+            defer { translatingDraft = false }
+            do {
+                let result = try await translateStore.translateRoom(
+                    text: text, target: "en", roomId: room.id)
+                guard scope == scopeKey,
+                      composer.draft == text else { return }
+                let after = RoomLogic.mentions(
+                    in: result, members: members)
+                guard RoomLogic.mentionsPreserved(
+                    before: before, after: after) else {
+                    error = "译文改变了提及对象，已保留原文"
+                    return
+                }
+                composer.draft = result
+                error = nil
+                composer.requestFocus()
+            } catch {
+                if scope == scopeKey {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Received message -> inline Chinese, original preserved
+    /// (tap again hides/shows the cached translation).
+    private func translateMessage(_ message: RoomMessage) {
+        if translations[message.seq] != nil {
+            if translationHidden.contains(message.seq) {
+                translationHidden.remove(message.seq)
+            } else {
+                translationHidden.insert(message.seq)
+            }
+            return
+        }
+        guard !message.body.isEmpty,
+              !translationBusy.contains(message.seq) else { return }
+        let scope = scopeKey
+        let seq = message.seq
+        let body = message.body
+        translationBusy.insert(seq)
+        Task {
+            defer { translationBusy.remove(seq) }
+            do {
+                let result = try await translateStore.translateRoom(
+                    text: body, target: "zh", roomId: room.id)
+                guard scope == scopeKey,
+                      messages.first(where: { $0.seq == seq })?.body
+                        == body else { return }
+                if translations.count >= 100,
+                   let oldest = translations.keys.min() {
+                    translations.removeValue(forKey: oldest)
+                    translationHidden.remove(oldest)
+                }
+                translations[seq] = result
+                translationHidden.remove(seq)
+            } catch {
+                if scope == scopeKey {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: - attachments
+
+    /// File-picker import: copies run off the main actor,
+    /// sequentially, size-gated from metadata before bytes
+    /// move. A retired appearance (account switch, logout,
+    /// room discarded) discards the copies instead of
+    /// resurrecting them into a cleared scope.
+    private func addAttachmentFiles(_ urls: [URL]) {
+        let scope = scopeKey
+        let claim = claimToken
+        let epoch = RoomScopeStore.epoch(scope)
+        Task {
+            let result = await RoomTempFiles.importFiles(urls)
+            guard RoomScopeStore.isClaimCurrent(
+                    scope, token: claim),
+                  RoomScopeStore.isEpochCurrent(
+                    scope, epoch: epoch) else {
+                for item in result.imported {
+                    try? FileManager.default
+                        .removeItem(at: item.fileURL)
+                }
+                return
+            }
+            if let importError = result.error {
+                error = "添加附件失败：" + importError
+            }
+            addImportedAttachments(result.imported)
+        }
+    }
+
+    /// Photo/video files already copied to temp by the
+    /// picker's file representation; same claim/count
+    /// discipline, excess temp files are deleted.
+    private func addImportedAttachments(
+        _ imported: [RoomTempFiles.Imported]
+    ) {
+        for item in imported {
+            switch RoomLogic.importDecision(
+                size: item.size,
+                existingCount: attachments.count) {
+            case .ok:
+                appendAttachment(item)
+            case .tooMany:
+                try? FileManager.default
+                    .removeItem(at: item.fileURL)
+                error = "每条消息最多 "
+                    + "\(RoomLogic.maxUploadFiles) 个附件"
+            case .oversized:
+                try? FileManager.default
+                    .removeItem(at: item.fileURL)
+                error = "聊天室单个附件最多 32 MiB"
+            }
+        }
+    }
+
+    private func appendAttachment(
+        _ imported: RoomTempFiles.Imported
+    ) {
+        let item = RoomPendingAttachment(
+            id: UUID(), name: imported.name,
+            fileURL: imported.fileURL, size: imported.size,
+            token: RoomLogic.newUploadToken())
+        attachments.append(item)
+        error = nil
+        startUpload(item)
+    }
+
+    /// Bounded-concurrency upload queue: at most
+    /// RoomLogic.maxConcurrentUploads run at once, the rest
+    /// wait their turn. Each run is an attempt in the gate;
+    /// a stale attempt's completion/progress/defer can never
+    /// clear or overwrite a newer attempt.
+    private func startUpload(_ item: RoomPendingAttachment) {
+        guard uploadTasks[item.id] == nil,
+              !uploadQueue.contains(item.id) else { return }
+        uploadQueue.append(item.id)
+        pumpUploadQueue()
+    }
+
+    private func pumpUploadQueue() {
+        while uploadGate.activeCount
+                < RoomLogic.maxConcurrentUploads,
+              !uploadQueue.isEmpty {
+            let id = uploadQueue.removeFirst()
+            guard let item = attachments.first(
+                    where: { $0.id == id }),
+                  item.isUploading,
+                  let attempt = uploadGate.begin(id)
+            else { continue }
+            runUpload(item, attempt: attempt)
+        }
+    }
+
+    private func runUpload(_ item: RoomPendingAttachment,
+                           attempt: UUID) {
+        let scope = scopeKey
+        let claim = claimToken
+        let epoch = RoomScopeStore.epoch(scope)
+        let roomId = room.id
+        uploadTasks[item.id] = Task {
+            defer {
+                // Only the current attempt unregisters itself
+                // and pumps the queue; a stale finish leaves
+                // the newer task's registration untouched.
+                if uploadGate.finish(item.id, attempt) {
+                    uploadTasks[item.id] = nil
+                    pumpUploadQueue()
+                }
+            }
+            do {
+                let receipt = try await api.uploadRoomFile(
+                    id: roomId, name: item.name,
+                    fileURL: item.fileURL,
+                    token: item.token) { progress in
+                    Task { @MainActor in
+                        guard uploadGate.isCurrent(
+                                item.id, attempt),
+                              RoomScopeStore.isClaimCurrent(
+                                scope, token: claim),
+                              let idx = attachments.firstIndex(
+                                where: { $0.id == item.id
+                                    && $0.token == item.token }),
+                              attachments[idx].receipt == nil,
+                              attachments[idx].progress != progress
+                        else { return }
+                        attachments[idx].progress = progress
+                    }
+                }
+                guard uploadGate.isCurrent(item.id, attempt),
+                      RoomScopeStore.isClaimCurrent(
+                        scope, token: claim),
+                      RoomScopeStore.isEpochCurrent(
+                        scope, epoch: epoch),
+                      let idx = attachments.firstIndex(
+                        where: { $0.id == item.id
+                            && $0.token == item.token })
+                else { return }
+                attachments[idx].receipt = receipt
+                attachments[idx].progress = 1
+                attachments[idx].error = nil
+            } catch {
+                // Cancellation (disappear/remove) is not an
+                // error row: it stays isUploading and restarts
+                // on return with the same token.
+                if error is CancellationError
+                    || Task.isCancelled {
+                    return
+                }
+                guard uploadGate.isCurrent(item.id, attempt),
+                      RoomScopeStore.isClaimCurrent(
+                        scope, token: claim),
+                      let idx = attachments.firstIndex(
+                        where: { $0.id == item.id
+                            && $0.token == item.token })
+                else { return }
+                attachments[idx].error =
+                    error.localizedDescription
+            }
+        }
+    }
+
+    private func retryAttachment(_ item: RoomPendingAttachment) {
+        guard let idx = attachments.firstIndex(
+            where: { $0.id == item.id }) else { return }
+        attachments[idx].error = nil
+        attachments[idx].progress = 0
+        startUpload(attachments[idx])
+    }
+
+    private func removeAttachment(_ item: RoomPendingAttachment) {
+        // Discard: cancel work, drop the queue slot and the
+        // temp file; the gate forgets the attempt so its
+        // late completion lands nowhere.
+        uploadTasks[item.id]?.cancel()
+        uploadTasks[item.id] = nil
+        uploadGate.cancel(item.id)
+        uploadQueue.removeAll { $0 == item.id }
+        attachments.removeAll { $0.id == item.id }
+        try? FileManager.default.removeItem(at: item.fileURL)
+        pumpUploadQueue()
     }
 
     // MARK: - sending
 
     private func send() {
-        let text = composer.draft
+        let typed = composer.draft
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending else { return }
-        // Same text as the failed attempt reuses its
-        // client_msg_id (server dedupes); new text mints one.
-        let clientMsgId = failedSend?.text == text
-            ? (failedSend?.id ?? UUID().uuidString)
-            : UUID().uuidString
-        deliver(text: text, clientMsgId: clientMsgId,
-                replyToSeq: replyTo?.seq)
-    }
-
-    private func retryFailed(
-        _ failed: (text: String, id: String, replyTo: Int?)
-    ) {
-        guard !sending else { return }
-        deliver(text: failed.text, clientMsgId: failed.id,
-                replyToSeq: failed.replyTo)
-    }
-
-    private func deliver(text: String, clientMsgId: String,
-                         replyToSeq: Int?) {
-        sending = true
+        guard !sending, !translatingDraft else { return }
+        if attachments.contains(where: { $0.isUploading }) {
+            error = "请等待上传完成，或重试失败的附件"
+            return
+        }
+        if attachments.contains(where: { $0.error != nil }) {
+            error = "请重试失败的附件，或移除后再发送"
+            return
+        }
+        let ready = attachments.filter(\.isReady)
+        let text = typed.isEmpty && !ready.isEmpty ? "附件" : typed
+        guard !text.isEmpty else { return }
         let mentions = RoomLogic.mentions(in: text,
                                           members: members)
+        let fileIds = ready.compactMap { $0.receipt?.id }
+        guard RoomLogic.sendableFileIds(fileIds) != nil else {
+            error = "附件回执无效，请移除后重新添加"
+            return
+        }
+        // One intent, one client_msg_id: reuse only when
+        // text, mentions, reply and file_ids are all
+        // unchanged from the retained failed intent.
+        let reuse = failedSend.flatMap { failed -> String? in
+            failed.matches(text: text, mentions: mentions,
+                           replyToSeq: replyTo?.seq,
+                           fileIds: fileIds)
+                ? failed.clientMsgId : nil
+        }
+        deliver(RoomLogic.SendIntent(
+            text: text,
+            clientMsgId: reuse ?? UUID().uuidString,
+            replyToSeq: replyTo?.seq, mentions: mentions,
+            fileIds: fileIds,
+            attachmentIds: ready.map(\.id),
+            originalDraft: composer.draft,
+            replyRevision: replyRevision))
+    }
+
+    private func retryFailed(_ failed: RoomLogic.SendIntent) {
+        guard !sending else { return }
+        // Same client_msg_id and content; the composer
+        // snapshot refreshes so edits made since the failure
+        // are never cleared by this retry's completion.
+        var intent = failed
+        intent.originalDraft = composer.draft
+        intent.replyRevision = replyRevision
+        if replyTo?.seq != intent.replyToSeq {
+            // A different reply is now selected: completion
+            // must not clear it (revision already differs
+            // after any reselection; this covers a reply
+            // restored without a bump).
+            intent.replyRevision = replyRevision - 1
+        }
+        deliver(intent)
+    }
+
+    private func deliver(_ intent: RoomLogic.SendIntent) {
+        let scope = scopeKey
+        let claim = claimToken
+        let epoch = RoomScopeStore.epoch(scope)
+        // Retain the outstanding intent before the request:
+        // navigation or a lost response keeps the same
+        // client_msg_id for the retry.
+        RoomScopeStore.intents[scope] =
+            RoomScopeStore.IntentEntry(intent: intent,
+                                       failed: false)
+        sending = true
         Task {
-            defer { sending = false }
+            defer {
+                if RoomScopeStore.isClaimCurrent(
+                    scope, token: claim) {
+                    sending = false
+                }
+            }
             do {
                 let message = try await api.sendRoomMessage(
-                    id: room.id, text: text, mentions: mentions,
-                    replyTo: replyToSeq,
-                    clientMsgId: clientMsgId)
-                failedSend = nil
-                if error != nil { error = nil }
-                replyTo = nil
-                // Clear only if the draft is still the sent
-                // text (the user may already be typing next).
-                if composer.draft.trimmingCharacters(
-                    in: .whitespacesAndNewlines) == text {
-                    composer.draft = ""
-                }
-                if let message {
-                    // Merge only; the tail poll advances the
-                    // contiguous cursor across any gap.
-                    apply(RoomMessagesResponse(
-                        messages: [message], lastSeq: message.seq),
-                        advance: false)
-                    await pollMessages()
-                } else {
-                    await pollMessages()
-                }
+                    id: room.id, text: intent.text,
+                    mentions: intent.mentions,
+                    replyTo: intent.replyToSeq,
+                    clientMsgId: intent.clientMsgId,
+                    fileIds: intent.fileIds)
+                settleSendSuccess(intent, scope: scope,
+                                  claim: claim, epoch: epoch,
+                                  message: message)
             } catch {
-                failedSend = (text: text, id: clientMsgId,
-                              replyTo: replyToSeq)
-                self.error = error.localizedDescription
+                settleSendFailure(intent, scope: scope,
+                                  claim: claim, epoch: epoch,
+                                  error: error)
             }
         }
+    }
+
+    /// Success settles the store first (even if this
+    /// appearance retired while in flight, as long as the
+    /// scope was not discarded/logged out), then the view
+    /// when this appearance still owns the claim. Draft and
+    /// reply clear only while they still match the intent's
+    /// snapshot — newer typing/selection survives.
+    private func settleSendSuccess(
+        _ intent: RoomLogic.SendIntent, scope: String,
+        claim: UUID?, epoch: Int, message: RoomMessage?
+    ) {
+        guard RoomScopeStore.isEpochCurrent(scope, epoch: epoch)
+        else { return }
+        if RoomScopeStore.intents[scope]?.intent.clientMsgId
+            == intent.clientMsgId {
+            RoomScopeStore.intents.removeValue(forKey: scope)
+        }
+        // Consume only the attachments this intent sent,
+        // from the store copy (covers a retired appearance).
+        if var saved = RoomAttachmentDraftStore.byScope[scope] {
+            let consumed = saved.filter {
+                intent.attachmentIds.contains($0.id)
+            }
+            saved.removeAll {
+                intent.attachmentIds.contains($0.id)
+            }
+            if saved.isEmpty {
+                RoomAttachmentDraftStore.byScope
+                    .removeValue(forKey: scope)
+            } else {
+                RoomAttachmentDraftStore.byScope[scope] = saved
+            }
+            for item in consumed {
+                try? FileManager.default
+                    .removeItem(at: item.fileURL)
+            }
+        }
+        if RoomDraftStore.drafts[scope] == intent.originalDraft {
+            RoomDraftStore.drafts.removeValue(forKey: scope)
+        }
+        guard RoomScopeStore.isClaimCurrent(scope, token: claim)
+        else { return }
+        failedSend = nil
+        if error != nil { error = nil }
+        if intent.shouldClearReply(
+            currentSeq: replyTo?.seq,
+            currentRevision: replyRevision) {
+            replyTo = nil
+        }
+        let consumedHere = attachments.filter {
+            intent.attachmentIds.contains($0.id)
+        }
+        attachments.removeAll {
+            intent.attachmentIds.contains($0.id)
+        }
+        for item in consumedHere {
+            try? FileManager.default.removeItem(at: item.fileURL)
+        }
+        if intent.shouldClearDraft(
+            currentDraft: composer.draft) {
+            composer.draft = ""
+        }
+        if let message {
+            // Merge only; the tail poll advances the
+            // contiguous cursor across any gap.
+            apply(RoomMessagesResponse(
+                messages: [message], lastSeq: message.seq),
+                advance: false)
+        }
+        Task { await pollMessages() }
+    }
+
+    private func settleSendFailure(
+        _ intent: RoomLogic.SendIntent, scope: String,
+        claim: UUID?, epoch: Int, error: Error
+    ) {
+        guard RoomScopeStore.isEpochCurrent(scope, epoch: epoch)
+        else { return }
+        // Ambiguous failure: retain the intent as failed so
+        // the retry (here or after returning) reuses the
+        // same client_msg_id.
+        if RoomScopeStore.intents[scope]?.intent.clientMsgId
+            == intent.clientMsgId {
+            RoomScopeStore.intents[scope] =
+                RoomScopeStore.IntentEntry(intent: intent,
+                                           failed: true)
+        }
+        guard RoomScopeStore.isClaimCurrent(scope, token: claim)
+        else { return }
+        failedSend = intent
+        self.error = error.localizedDescription
     }
 }
 
@@ -504,17 +1395,31 @@ extension RoomMessagesResponse {
 /// banner state does) skip row construction entirely.
 private struct RoomRowsView: View, Equatable {
     static func == (lhs: RoomRowsView, rhs: RoomRowsView) -> Bool {
-        lhs.messages == rhs.messages
+        lhs.roomId == rhs.roomId
+            && lhs.scopeKey == rhs.scopeKey
+            && lhs.messages == rhs.messages
             && lhs.members == rhs.members
             && lhs.isOwner == rhs.isOwner
+            && lhs.translations == rhs.translations
+            && lhs.translationBusy == rhs.translationBusy
+            && lhs.translationHidden == rhs.translationHidden
     }
 
+    let api: APIClient
+    let roomId: String
+    let scopeKey: String
     let messages: [RoomMessage]
     let members: [RoomMember]
     let isOwner: Bool
+    let translations: [Int: String]
+    let translationBusy: Set<Int>
+    let translationHidden: Set<Int>
     var onReply: (RoomMessage) -> Void
     var onMention: (RoomMessage) -> Void
     var onResolve: (RoomMessage, String, String) -> Void
+    var onOpenMemberChat: (String) -> Void
+    var onAuthorize: (String) -> Void
+    var onTranslate: (RoomMessage) -> Void
 
     var body: some View {
         PerfProbe.body("room-rows")
@@ -529,14 +1434,23 @@ private struct RoomRowsView: View, Equatable {
             }
             ForEach(messages) { message in
                 RoomMessageRow(
+                    api: api, roomId: roomId, scopeKey: scopeKey,
                     message: message,
                     quoted: message.replyTo.flatMap { bySeq[$0] },
                     members: members, isOwner: isOwner,
+                    translation: translations[message.seq],
+                    translationBusy:
+                        translationBusy.contains(message.seq),
+                    translationHidden:
+                        translationHidden.contains(message.seq),
                     onReply: { onReply(message) },
                     onMention: { onMention(message) },
                     onResolve: { ref, action in
                         onResolve(message, ref, action)
-                    })
+                    },
+                    onOpenMemberChat: onOpenMemberChat,
+                    onAuthorize: onAuthorize,
+                    onTranslate: { onTranslate(message) })
                     .equatable()
                     .id(message.seq)
             }
@@ -550,22 +1464,42 @@ private struct RoomRowsView: View, Equatable {
 /// their sender name (members perceive each other by name).
 private struct RoomMessageRow: View, Equatable {
     static func == (lhs: RoomMessageRow, rhs: RoomMessageRow) -> Bool {
-        lhs.message == rhs.message && lhs.quoted == rhs.quoted
+        lhs.roomId == rhs.roomId
+            && lhs.scopeKey == rhs.scopeKey
+            && lhs.message == rhs.message && lhs.quoted == rhs.quoted
             && lhs.members == rhs.members
             && lhs.isOwner == rhs.isOwner
+            && lhs.translation == rhs.translation
+            && lhs.translationBusy == rhs.translationBusy
+            && lhs.translationHidden == rhs.translationHidden
     }
 
+    let api: APIClient
+    let roomId: String
+    let scopeKey: String
     let message: RoomMessage
     var quoted: RoomMessage?
     let members: [RoomMember]
     let isOwner: Bool
+    var translation: String?
+    var translationBusy = false
+    var translationHidden = false
     var onReply: () -> Void
     var onMention: () -> Void
     var onResolve: (String, String) -> Void
+    var onOpenMemberChat: (String) -> Void
+    var onAuthorize: (String) -> Void
+    var onTranslate: () -> Void
 
     private var isOwn: Bool {
         ["user", "human", "owner"].contains(
             (message.kind ?? "").lowercased())
+            || message.senderRef == "human:owner"
+            || message.senderRef == "me"
+    }
+
+    private var senderMember: RoomMember? {
+        members.first { $0.memberRef == message.senderRef }
     }
 
     var body: some View {
@@ -583,24 +1517,23 @@ private struct RoomMessageRow: View, Equatable {
                     Spacer(minLength: 48)
                     VStack(alignment: .trailing, spacing: 2) {
                         quoteLine
-                        Text(message.body)
-                            .font(.system(size: 15.5))
-                            .foregroundStyle(.white)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.accentColor,
-                                        in: RoundedRectangle(
-                                            cornerRadius: 18))
+                        bubble(own: true)
+                        attachmentCards
+                        translationLine(own: true)
                         timeLine
                         deliveryLine
                     }
                 }
             } else {
                 HStack(alignment: .top, spacing: 8) {
-                    RoomAvatar(name: message.displaySender,
-                               seed: message.senderRef
-                                   ?? message.displaySender)
+                    RoomAvatar(
+                        name: message.displaySender,
+                        seed: message.senderRef
+                            ?? message.displaySender,
+                        avatar: senderMember?.avatar,
+                        memberIndex: members.firstIndex {
+                            $0.memberRef == message.senderRef
+                        })
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(message.displaySender)
@@ -608,18 +1541,26 @@ private struct RoomMessageRow: View, Equatable {
                                 .foregroundStyle(
                                     RoomAvatar.color(
                                         seed: message.senderRef
-                                            ?? message.displaySender))
+                                            ?? message.displaySender,
+                                        memberIndex: members
+                                            .firstIndex {
+                                                $0.memberRef
+                                                    == message.senderRef
+                                            }))
                                 .lineLimit(1)
+                            if let provider = senderMember?.provider,
+                               !provider.isEmpty {
+                                Text(RoomLogic.harnessName(provider: provider))
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
                             timeText
                         }
                         quoteLine
-                        MarkdownView(text: message.body)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.twSecondaryBackground,
-                                        in: RoundedRectangle(
-                                            cornerRadius: 18))
+                        bubble(own: false)
+                        attachmentCards
+                        translationLine(own: false)
                         deliveryLine
                     }
                     Spacer(minLength: 32)
@@ -635,6 +1576,11 @@ private struct RoomMessageRow: View, Equatable {
                     Label("@\(message.displaySender)",
                           systemImage: "at")
                 }
+                if !message.body.isEmpty {
+                    Button { onTranslate() } label: {
+                        Label("翻译", systemImage: "character.bubble")
+                    }
+                }
             }
             Button {
                 UIPasteboard.general.string = message.body
@@ -644,37 +1590,154 @@ private struct RoomMessageRow: View, Equatable {
         }
     }
 
-    /// Aggregated delivery state under the bubble, with
-    /// owner retry/skip for uncertain/failed members.
+    @ViewBuilder
+    private func bubble(own: Bool) -> some View {
+        if own {
+            Text(message.body)
+                .font(.system(size: 15.5))
+                .foregroundStyle(.white)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.accentColor,
+                            in: RoundedRectangle(cornerRadius: 18))
+        } else {
+            MarkdownView(text: message.body)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.twSecondaryBackground,
+                            in: RoundedRectangle(cornerRadius: 18))
+        }
+    }
+
+    @ViewBuilder
+    private var attachmentCards: some View {
+        ForEach(message.attachments) { file in
+            RoomAttachmentChip(api: api, roomId: roomId,
+                               scopeKey: scopeKey, file: file)
+        }
+    }
+
+    /// Inline bilingual translation: original stays in the
+    /// bubble above; the button toggles the cached译文.
+    @ViewBuilder
+    private func translationLine(own: Bool) -> some View {
+        if !message.body.isEmpty {
+            HStack(spacing: 6) {
+                if translationBusy {
+                    ProgressView().controlSize(.small)
+                    Text("翻译中…").font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button(translation == nil ? "翻译"
+                           : translationHidden ? "显示译文" : "隐藏译文") {
+                        onTranslate()
+                    }
+                    .font(.caption2)
+                    .accessibilityLabel("翻译成中文")
+                }
+            }
+        }
+        if let translation, !translationHidden {
+            Text(translation)
+                .font(.system(size: 14.5))
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.twTertiaryFill,
+                            in: RoundedRectangle(cornerRadius: 14))
+                .frame(maxWidth: .infinity,
+                       alignment: own ? .trailing : .leading)
+        }
+    }
+
+    /// Aggregated delivery state under the bubble, blocker
+    /// reasons with 打开 Chat / 去授权 / 重新检查, and owner
+    /// retry/skip for uncertain/failed members. Only a
+    /// started_at receipt counts as接单 (in the label);
+    /// submitted alone never does.
     @ViewBuilder
     private var deliveryLine: some View {
+        if message.deliveries.isEmpty, message.wake == false,
+           !message.isSystem {
+            Text("仅记录 · 未唤醒").font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
         if let label = RoomLogic.deliveryLabel(
             message.deliveries) {
             Text(label).font(.caption2)
                 .foregroundStyle(.tertiary)
         }
         if isOwner {
-            ForEach(message.deliveries.filter {
-                [.uncertain, .failed].contains(
-                    RoomLogic.deliveryKind($0.state))
-            }, id: \.memberRef) { delivery in
-                HStack(spacing: 6) {
-                    Text(memberLabel(delivery.memberRef)
-                         + (RoomLogic.deliveryKind(delivery.state)
-                                == .uncertain
-                            ? " 投递不确定" : " 投递失败"))
-                        .font(.caption2).foregroundStyle(.orange)
-                    Button("重试投递") {
-                        onResolve(delivery.memberRef, "retry")
+            ForEach(message.deliveries, id: \.memberRef) { delivery in
+                blockerLine(delivery)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func blockerLine(_ delivery: RoomDelivery) -> some View {
+        let kind = RoomLogic.deliveryKind(delivery.state)
+        let reason = RoomLogic.deliveryExplanation(delivery.error) ?? ""
+        let member = members.first {
+            $0.memberRef == delivery.memberRef
+        }
+        if !reason.isEmpty,
+           delivery.state == "pending" || kind == .failed {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(blockerText(delivery, member: member,
+                                 reason: reason))
+                    .font(.caption2).foregroundStyle(.orange)
+                HStack(spacing: 8) {
+                    if member?.kind == "pane" {
+                        Button("打开 Chat") {
+                            onOpenMemberChat(delivery.memberRef)
+                        }
+                        .font(.caption2)
+                        if member?.hasReadGrant == false {
+                            Button("去授权") {
+                                onAuthorize(delivery.memberRef)
+                            }
+                            .font(.caption2)
+                        }
                     }
-                    .font(.caption2)
-                    Button("跳过") {
-                        onResolve(delivery.memberRef, "skip")
+                    if delivery.state == "pending" {
+                        Button("重新检查") {
+                            onResolve(delivery.memberRef, "recheck")
+                        }
+                        .font(.caption2)
                     }
-                    .font(.caption2)
                 }
             }
         }
+        if kind == .uncertain || kind == .failed {
+            HStack(spacing: 6) {
+                Text(memberLabel(delivery.memberRef)
+                     + (kind == .uncertain
+                        ? " 投递不确定" : " 投递失败"))
+                    .font(.caption2).foregroundStyle(.orange)
+                Button("重试投递") {
+                    onResolve(delivery.memberRef, "retry")
+                }
+                .font(.caption2)
+                Button("跳过") {
+                    onResolve(delivery.memberRef, "skip")
+                }
+                .font(.caption2)
+            }
+        }
+    }
+
+    private func blockerText(_ delivery: RoomDelivery,
+                             member: RoomMember?,
+                             reason: String) -> String {
+        var parts = [memberLabel(delivery.memberRef), reason]
+        if member?.hasReadGrant == false,
+           !(delivery.error ?? "").contains("room read grant") {
+            parts.append("需授权读取")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func memberLabel(_ ref: String) -> String {
@@ -720,30 +1783,191 @@ private struct RoomMessageRow: View, Equatable {
     }
 }
 
-/// Initial-letter avatar, hue from a stable seed — same
-/// language as the sidebar bot avatar.
+/// Room attachment card: tap opens the shared
+/// FilePreviewView fed by the authenticated room file
+/// endpoint (never a local host path); long-press shares
+/// the ?download=1 bytes. Image thumbs are bounded by a
+/// small shared cache keyed by profile/server/room/file.
+private struct RoomAttachmentChip: View {
+    let api: APIClient
+    let roomId: String
+    let scopeKey: String
+    let file: RoomAttachment
+
+    @State private var thumb: UIImage?
+    @State private var sheetItem: SheetItem?
+    @State private var error: String?
+
+    private enum SheetItem: Identifiable {
+        case preview
+        case share(URL)
+        var id: String {
+            switch self {
+            case .preview: return "preview"
+            case .share(let url): return "share:" + url.path
+            }
+        }
+    }
+
+    private static let thumbCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 32
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
+    private var isImage: Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
+            .contains((file.name as NSString)
+                .pathExtension.lowercased())
+    }
+
+    var body: some View {
+        Button {
+            sheetItem = .preview
+        } label: {
+            HStack(spacing: 6) {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    Image(systemName: isImage ? "photo" : "doc")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(file.name).font(.caption).lineLimit(1)
+                    Text(sizeText.isEmpty
+                         ? "点击预览" : sizeText + " · 点击预览")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.quaternary,
+                        in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("附件 \(file.name)，点击预览")
+        .contextMenu {
+            Button {
+                Task { await share() }
+            } label: {
+                Label("下载 / 分享",
+                      systemImage: "square.and.arrow.up")
+            }
+        }
+        .task(id: scopeKey + "|" + file.id) {
+            guard isImage, thumb == nil else { return }
+            let key = (scopeKey + "|" + file.id) as NSString
+            if let cached = Self.thumbCache.object(forKey: key) {
+                thumb = cached
+                return
+            }
+            // Bound thumb fetches: huge images preview on tap
+            // instead of downloading for a 44pt chip.
+            if let size = file.size,
+               size > 8 * 1024 * 1024 { return }
+            guard let data = try? await api.roomFileData(
+                id: roomId, fileId: file.id, expected: file),
+                  let image = ImageDecode.downsampled(
+                    data, maxPixel: 256)
+            else { return }
+            Self.thumbCache.setObject(
+                image, forKey: key, cost: data.count)
+            thumb = image
+        }
+        .sheet(item: $sheetItem) { item in
+            switch item {
+            case .preview:
+                FilePreviewView(
+                    client: api,
+                    entry: FileEntry(name: file.name, path: file.name),
+                    dataLoader: {
+                        try await api.roomFileData(
+                            id: roomId, fileId: file.id,
+                            expected: file)
+                    },
+                    downloadLoader: {
+                        try await api.downloadRoomFile(
+                            id: roomId, attachment: file)
+                    })
+            case .share(let url):
+                RoomShareSheet(url: url)
+                    .presentationDetents([.large])
+            }
+        }
+        .alert("无法打开", isPresented: Binding(
+            get: { error != nil },
+            set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private var sizeText: String {
+        guard let size = file.size, size > 0 else { return "" }
+        return SharedFormat.byteCount.string(fromByteCount: size)
+    }
+
+    private func share() async {
+        do {
+            sheetItem = .share(try await api.downloadRoomFile(
+                id: roomId, attachment: file))
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct RoomShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(
+        context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url],
+                                 applicationActivities: nil)
+    }
+    func updateUIViewController(
+        _ vc: UIActivityViewController, context: Context) {}
+}
+
+/// Preset emoji avatar when set, else initial-letter on a
+/// hue from the member index (Web 212 + index*137) or a
+/// stable seed — same language as the sidebar bot avatar.
 struct RoomAvatar: View {
     let name: String
     let seed: String
+    var avatar: String? = nil
+    var memberIndex: Int? = nil
     var size: CGFloat = 30
 
-    static func color(seed: String) -> Color {
-        let hue = seed.unicodeScalars.reduce(0) {
-            ($0 * 31 + Int($1.value)) % 360
+    static func color(seed: String,
+                      memberIndex: Int? = nil) -> Color {
+        let hue: Int
+        if let memberIndex {
+            hue = (212 + max(memberIndex, 0) * 137) % 360
+        } else {
+            hue = seed.unicodeScalars.reduce(0) {
+                ($0 * 31 + Int($1.value)) % 360
+            }
         }
         return Color(hue: Double(hue) / 360, saturation: 0.45,
                      brightness: 0.72)
     }
 
     var body: some View {
-        Text(String(name.prefix(1)))
+        Text(RoomLogic.avatarIcon(avatar, fallbackName: name))
             .font(.system(size: size * 0.42, weight: .medium))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
             .background(
-                Color(hue: Double(seed.unicodeScalars.reduce(0) {
-                    ($0 * 31 + Int($1.value)) % 360
-                }) / 360, saturation: 0.26, brightness: 0.78),
+                Self.color(seed: seed, memberIndex: memberIndex)
+                    .opacity(0.55),
                 in: Circle())
     }
 }
@@ -760,7 +1984,19 @@ private struct RoomComposerView: View {
     let sending: Bool
     let members: [RoomMember]
     let isOwner: Bool
+    let attachments: [RoomPendingAttachment]
+    let translating: Bool
     var onSend: () -> Void
+    var onTranslateDraft: () -> Void
+    var onAttachFiles: ([URL]) -> Void
+    var onAttachImported: ([RoomTempFiles.Imported]) -> Void
+    var onImportError: (String) -> Void
+    var onRetryAttachment: (RoomPendingAttachment) -> Void
+    var onRemoveAttachment: (RoomPendingAttachment) -> Void
+
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
+    @State private var photoItems: [PhotosPickerItem] = []
 
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var scenePhase
@@ -768,8 +2004,17 @@ private struct RoomComposerView: View {
     @State private var restored = false
 
     private var canSend: Bool {
-        !model.draft.trimmingCharacters(
+        let hasText = !model.draft.trimmingCharacters(
             in: .whitespacesAndNewlines).isEmpty
+        let blocked = attachments.contains {
+            $0.isUploading || $0.error != nil
+        }
+        return !blocked && !translating
+            && (hasText || attachments.contains(where: \.isReady))
+    }
+
+    private var canAttach: Bool {
+        attachments.count < RoomLogic.maxUploadFiles
     }
 
     @discardableResult
@@ -805,6 +2050,15 @@ private struct RoomComposerView: View {
             }
             return "将唤醒 " + names.joined(separator: "、")
         }
+        if attachments.contains(where: { $0.isUploading }) {
+            return "附件上传中…"
+        }
+        if attachments.contains(where: { $0.error != nil }) {
+            return "附件上传失败，可重试"
+        }
+        if !attachments.isEmpty {
+            return "聊天室 · \(attachments.count) 个附件 · @成员唤醒"
+        }
         return "聊天室 · @成员唤醒，无 @ 为静默记录"
     }
 
@@ -831,7 +2085,19 @@ private struct RoomComposerView: View {
         rows += members.filter {
             !["user", "human"].contains(
                 ($0.kind ?? "").lowercased())
-        }.map { ("@" + $0.displayName, "@" + $0.displayName) }
+        }.map { member in
+            let token = RoomLogic.uniqueMentionToken(
+                member, members: members)
+            var label = "@" + member.displayName
+            if let provider = member.provider, !provider.isEmpty {
+                let harness = RoomLogic.harnessName(provider: provider)
+                if !label.lowercased()
+                    .contains(harness.lowercased()) {
+                    label += " · " + harness
+                }
+            }
+            return (label, "@" + token)
+        }
         return rows.filter {
             query.isEmpty
                 || $0.0.lowercased().contains(query.lowercased())
@@ -841,6 +2107,9 @@ private struct RoomComposerView: View {
     var body: some View {
         PerfProbe.body("room-composer")
         return VStack(spacing: 0) {
+            if !attachments.isEmpty {
+                attachmentStrip
+            }
             if !mentionCandidates.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -861,6 +2130,119 @@ private struct RoomComposerView: View {
             }
             composerShell
         }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $photoItems,
+                      maxSelectionCount: max(
+                        1, RoomLogic.maxUploadFiles
+                            - attachments.count),
+                      matching: .any(of: [.images, .videos]))
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            Task {
+                // File-based, sequential: each pick lands on
+                // disk and is size-gated from metadata inside
+                // RoomPickedFile's importing closure — photo/
+                // video bytes are never loaded as Data, and
+                // an oversized video is rejected before any
+                // copy. Failures surface instead of vanishing.
+                var imported: [RoomTempFiles.Imported] = []
+                var firstError: String?
+                for item in items {
+                    if Task.isCancelled { break }
+                    do {
+                        guard let picked = try await item
+                            .loadTransferable(
+                                type: RoomPickedFile.self)
+                        else { continue }
+                        var file = picked.imported
+                        let ext = (file.name as NSString)
+                            .pathExtension
+                        let stamp = Int(
+                            Date().timeIntervalSince1970)
+                        file.name = "photo-\(stamp)"
+                            + (ext.isEmpty ? ".jpg" : ".\(ext)")
+                        imported.append(file)
+                    } catch {
+                        if firstError == nil {
+                            firstError =
+                                error.localizedDescription
+                        }
+                    }
+                }
+                if let firstError {
+                    onImportError("添加附件失败：" + firstError)
+                }
+                if !imported.isEmpty {
+                    onAttachImported(imported)
+                }
+            }
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                onAttachFiles(urls)
+            }
+        }
+    }
+
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attachments) { item in
+                    HStack(spacing: 6) {
+                        Image(systemName: item.isImage
+                              ? "photo" : "doc")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(item.name).font(.caption)
+                                .lineLimit(1)
+                            Text(attachmentStatus(item))
+                                .font(.caption2)
+                                .foregroundStyle(
+                                    item.error == nil
+                                        ? Color.secondary : Color.red)
+                                .lineLimit(1)
+                        }
+                        if item.isUploading {
+                            ProgressView(value: item.progress)
+                                .frame(width: 36)
+                        }
+                        if item.error != nil {
+                            Button("重试") {
+                                onRetryAttachment(item)
+                            }
+                            .font(.caption2)
+                        }
+                        Button {
+                            onRemoveAttachment(item)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除附件 \(item.name)")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.quaternary,
+                                in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func attachmentStatus(
+        _ item: RoomPendingAttachment) -> String {
+        if let error = item.error { return error }
+        if item.isReady {
+            return SharedFormat.byteCount
+                .string(fromByteCount: item.size)
+        }
+        return "上传中 \(Int(item.progress * 100))%"
     }
 
     private func insertMention(_ insert: String) {
@@ -876,6 +2258,24 @@ private struct RoomComposerView: View {
             status: ComposerStatus(label: statusLabel),
             onTap: { refocusComposer() }) {
             HStack(alignment: .bottom, spacing: 4) {
+                Menu {
+                    Button {
+                        showPhotoPicker = true
+                    } label: {
+                        Label("照片 / 视频", systemImage: "photo")
+                    }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("文件", systemImage: "doc")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(!canAttach || sending)
+                .accessibilityLabel("添加附件")
                 TextField("@成员唤醒，无 @ 为静默记录", text: $model.draft,
                           axis: .vertical)
                     .lineLimit(1...5)
@@ -894,6 +2294,22 @@ private struct RoomComposerView: View {
                         }
                         return .ignored
                     }
+                Button {
+                    onTranslateDraft()
+                } label: {
+                    if translating {
+                        ProgressView().controlSize(.small)
+                            .frame(width: 32, height: 32)
+                    } else {
+                        Text("译")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                    }
+                }
+                .disabled(translating || sending
+                          || model.draft.trimmingCharacters(
+                            in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("翻译成英文后编辑")
                 Button {
                     onSend()
                     refocusComposer()
@@ -1003,88 +2419,128 @@ private struct RoomComposerView: View {
 /// Roster management: who is in the room (and perceives the
 /// others), manual add of an existing live pane (Bot chats
 /// included), create a new harness straight into the room,
-/// removal, and owner grant issue/list/revoke. Roster state
+/// removal, avatars, and managed member access (Web
+/// 0.231.4): one-tap 授权 installs server-side, 权限 adjusts
+/// ops, manual grants show 替换授权 and are replaced only
+/// after explicit confirmation with the exact active grant
+/// ids. No token ever reaches this UI, storage, or logs;
+/// legacy hosts get no manual-grant fallback. Roster state
 /// is local to the sheet; every mutation re-reads the detail
 /// and hands the fresh roster back to the chat surface.
+/// Delayed completions are scoped by profile/server/room/
+/// member and dropped when stale.
 struct RoomMembersView: View {
     let api: APIClient
     let room: Room
+    var focusRef: String? = nil
+    var onOpenMemberChat: ((String) -> Void)? = nil
     var onRosterChange: ([RoomMember]) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var members: [RoomMember]
     @State private var error: String?
+    @State private var notice: String?
     @State private var busyRefs: Set<String> = []
     @State private var showAdd = false
     @State private var showCreateHarness = false
     @State private var removing: RoomMember?
     @State private var grants: [RoomGrant] = []
     @State private var grantsError: String?
-    @State private var issuingRef: String?
-    /// Member whose grant ops are being chosen (explicit
-    /// ops, create_room/create_harness opt-in).
-    @State private var grantTarget: RoomMember?
-    @State private var grantOps: Set<String> = []
-    /// One-time token from the last issue; cleared when its
-    /// sheet closes, never persisted.
-    @State private var issuedToken: String?
+    @State private var accessReady = false
+    @State private var accessBusyRef: String?
+    @State private var accessGeneration = 0
+    @State private var reloadRevision = 0
+    /// Member whose access ops are being chosen in the
+    /// advanced sheet, with the exact active grant ids the
+    /// replace must name.
+    @State private var accessTarget: RoomMember?
+    @State private var accessOps: Set<String> = []
+    @State private var replacingIds: [String] = []
     @State private var revokingId: String?
     @State private var roleBusyRef: String?
+    @State private var avatarTarget: RoomMember?
 
     init(api: APIClient, room: Room, members: [RoomMember],
+         focusRef: String? = nil,
+         onOpenMemberChat: ((String) -> Void)? = nil,
          onRosterChange: @escaping ([RoomMember]) -> Void) {
         self.api = api
         self.room = room
+        self.focusRef = focusRef
+        self.onOpenMemberChat = onOpenMemberChat
         self.onRosterChange = onRosterChange
-        _members = State(initialValue: members)
+        _members = State(initialValue: RoomLogic.roster(members))
+    }
+
+    private var scopeKey: String {
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
     }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    Button {
-                        showAdd = true
-                    } label: {
-                        Label("添加成员（窗格 / Bot Chat）",
-                              systemImage: "person.badge.plus")
-                    }
-                    Button {
-                        showCreateHarness = true
-                    } label: {
-                        Label("新建 harness 加入",
-                              systemImage: "plus.circle")
-                    }
-                }
-                Section("成员（\(members.count)）") {
-                    if members.isEmpty {
-                        Text("暂无成员").foregroundStyle(.secondary)
-                    }
-                    ForEach(members) { member in
-                        memberRow(member)
-                    }
-                }
-                if room.caps.canIssueGrants {
+            ScrollViewReader { proxy in
+                List {
                     Section {
-                        if let grantsError {
-                            Text("Grant 列表读取失败：\(grantsError)")
-                                .foregroundStyle(.red)
+                        Button {
+                            showAdd = true
+                        } label: {
+                            Label("添加成员（窗格 / Bot Chat）",
+                                  systemImage: "person.badge.plus")
                         }
-                        if grants.isEmpty && grantsError == nil {
-                            Text("暂无 grant，在成员行点「签发 grant」。")
-                                .foregroundStyle(.secondary)
+                        Button {
+                            showCreateHarness = true
+                        } label: {
+                            Label("新建 harness 加入",
+                                  systemImage: "plus.circle")
                         }
-                        ForEach(grants) { grant in
-                            grantRow(grant)
+                    }
+                    Section("成员（\(members.count)）") {
+                        if members.isEmpty {
+                            Text("暂无成员").foregroundStyle(.secondary)
                         }
-                    } header: {
-                        Text("成员 Grant")
-                    } footer: {
-                        Text("签发后把 token 配置到该成员 harness 的 MCP 环境变量 TMUXWEB_ROOM_GRANT 并重连 MCP；不要把 token 粘进聊天。token 只显示一次。")
+                        ForEach(members) { member in
+                            memberRow(member)
+                                .id(member.memberRef)
+                                .listRowBackground(
+                                    member.memberRef == focusRef
+                                        ? Color.accentColor.opacity(0.12)
+                                        : nil)
+                        }
+                    }
+                    if room.caps.canIssueGrants {
+                        Section {
+                            if let grantsError {
+                                Text("授权状态读取失败：\(grantsError)")
+                                    .foregroundStyle(.red)
+                            } else if !accessReady {
+                                Text("正在读取授权状态…")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } header: {
+                            Text("成员授权")
+                        } footer: {
+                            Text("点「授权」即可，服务端自动安装读取权限，无需复制凭证。旧手动授权点「替换授权」并确认后，旧凭证失效。")
+                        }
+                    }
+                    if let notice {
+                        Section {
+                            Text(notice).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let error {
+                        Section { Text(error).foregroundStyle(.red) }
                     }
                 }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
+                .onAppear {
+                    if let focusRef {
+                        DispatchQueue.main.async {
+                            withAnimation {
+                                proxy.scrollTo(focusRef, anchor: .center)
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("成员管理")
@@ -1118,15 +2574,16 @@ struct RoomMembersView: View {
                 }
                 Button("取消", role: .cancel) { removing = nil }
             }
-            .sheet(isPresented: Binding(
-                get: { issuedToken != nil },
-                set: { if !$0 { issuedToken = nil } })) {
-                tokenSheet
-                    .presentationDetents([.medium])
-            }
-            .sheet(item: $grantTarget) { member in
-                grantOpsSheet(member)
+            .sheet(item: $accessTarget) { member in
+                accessSheet(member)
                     .presentationDetents([.medium, .large])
+            }
+            .sheet(item: $avatarTarget) { member in
+                AvatarPickerView(
+                    title: member.displayName,
+                    current: member.avatar) { picked in
+                    try await saveAvatar(member, avatar: picked)
+                }
             }
             .task { await reload(); await loadGrants() }
         }
@@ -1136,249 +2593,322 @@ struct RoomMembersView: View {
         RoomLogic.humanIsOwner(room: room, members: members)
     }
 
-    private var tokenSheet: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("把 token 配置到该成员 harness 的 MCP 环境变量 TMUXWEB_ROOM_GRANT，并重连 MCP。不要把 token 粘进聊天；关闭后不再显示。")
-                    .font(.callout)
-                Text(issuedToken ?? "")
-                    .font(.footnote.monospaced())
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.twTertiaryFill,
-                                in: RoundedRectangle(cornerRadius: 10))
-                Button("复制 token") {
-                    UIPasteboard.general.string = issuedToken
-                }
-                .buttonStyle(.borderedProminent)
-                Spacer()
-            }
-            .padding(16)
-            .navigationTitle("Grant token（仅显示一次）")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭（清除）") { issuedToken = nil }
-                }
-            }
-            .onDisappear { issuedToken = nil }
-        }
-    }
+    // MARK: - managed access
 
-    private func grantRow(_ grant: RoomGrant) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(members.first {
-                    $0.memberRef == grant.memberRef
-                }?.displayName ?? grant.memberRef ?? "成员")
-                    .font(.system(size: 15))
-                    .lineLimit(1)
-                Text([grant.id, grant.state,
-                      grant.ops.joined(separator: " ")]
-                    .compactMap { $0 }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer()
-            if revokingId == grant.id {
-                ProgressView().controlSize(.small)
-            } else if !grant.isRevoked
-                        && room.caps.canRevokeGrants {
-                Button("吊销", role: .destructive) {
-                    revoke(grant)
-                }
-                .font(.caption)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
+    private func activeGrants(
+        _ member: RoomMember) -> [RoomGrant] {
+        RoomLogic.activeGrants(grants, memberRef: member.memberRef)
     }
 
     private func loadGrants() async {
-        guard room.caps.canIssueGrants else { return }
+        guard room.caps.canIssueGrants else {
+            accessReady = false
+            return
+        }
+        accessGeneration += 1
+        let generation = accessGeneration
+        let scope = scopeKey
         do {
-            grants = try await api.roomGrants(id: room.id)
+            let fresh = try await api.roomGrants(
+                id: room.id, activeOnly: true)
+            guard generation == accessGeneration,
+                  scope == scopeKey else { return }
+            if fresh != grants { grants = fresh }
             grantsError = nil
+            accessReady = true
         } catch {
-            // Endpoint may not be ready server-side yet:
-            // surface it, never crash the roster.
-            grants = []
+            guard generation == accessGeneration,
+                  scope == scopeKey else { return }
+            accessReady = false
             grantsError = error.localizedDescription
         }
     }
 
-    private func selectGrantTarget(_ member: RoomMember) {
-        let privileged = ["owner", "coordinator"]
-            .contains(member.role ?? "")
-        grantOps = Set(["read", "join", "leave"]
-            + (member.role == "observer" ? [] : ["send"])
-            + (privileged
-               ? ["invite", "remove", "resolve"] : []))
-        grantTarget = member
+    /// One-tap: no active grant -> basic ops, replace [].
+    /// Any active grant -> advanced sheet (managed shows
+    /// 已授权, manual shows 替换授权; both confirm there).
+    private func grantAccess(_ member: RoomMember) {
+        guard accessReady, accessBusyRef == nil else { return }
+        if !activeGrants(member).isEmpty {
+            selectAccessTarget(member)
+            return
+        }
+        updateAccess(member, ops: RoomLogic.basicOps(for: member),
+                     replace: [])
     }
 
-    private func grantOpsSheet(
-        _ member: RoomMember
-    ) -> some View {
-        let privileged = ["owner", "coordinator"]
-            .contains(member.role ?? "")
+    private func selectAccessTarget(_ member: RoomMember) {
+        guard accessReady, accessBusyRef == nil else { return }
+        let active = activeGrants(member)
+        replacingIds = active.map(\.id)
+        accessOps = Set(RoomLogic.defaultGrantOps(
+            active: active, member: member))
+        accessTarget = member
+    }
+
+    private func accessSheet(_ member: RoomMember) -> some View {
         let labels = [
-            "read": "read 读取", "send": "send 发言",
-            "join": "join 加入", "leave": "leave 离开",
-            "invite": "invite 邀请", "remove": "remove 移出",
-            "resolve": "resolve 处理投递",
-            "create_room": "create_room 建房",
-            "create_harness": "create_harness 建 harness",
+            "read": "读取", "send": "发言", "join": "加入",
+            "leave": "退出", "invite": "邀请", "remove": "移出",
+            "resolve": "处理投递", "create_room": "创建聊天室",
+            "create_harness": "新建会话",
         ]
+        let active = activeGrants(member)
+        let choices = RoomLogic.grantOpsChoices(
+            capsOps: room.caps.grantOps, member: member)
+        let locked = RoomLogic.lockedGrantOps(for: member)
         return NavigationStack {
             List {
                 Section {
-                    ForEach(room.caps.grantOps, id: \.self) { op in
-                        let needsRole = ["invite", "remove",
-                                         "resolve",
-                                         "create_harness"]
-                            .contains(op) && !privileged
+                    ForEach(choices, id: \.self) { op in
                         Toggle(isOn: Binding(
-                            get: { grantOps.contains(op) },
+                            get: { locked.contains(op)
+                                || accessOps.contains(op) },
                             set: { on in
-                                if on { grantOps.insert(op) }
-                                else { grantOps.remove(op) }
+                                if on { accessOps.insert(op) }
+                                else { accessOps.remove(op) }
                             })) {
-                            Text((labels[op] ?? op)
-                                 + (needsRole
-                                    ? "（需 coordinator）" : ""))
+                            Text(labels[op] ?? op)
                         }
-                        .disabled(needsRole)
+                        .disabled(locked.contains(op))
                     }
                 } header: {
-                    Text("为 \(member.displayName) 签发 grant")
+                    Text("\(member.displayName) · 本房间权限")
                 } footer: {
-                    Text("create_room / create_harness 必须显式勾选；token 只显示一次，配置到该成员的 TMUXWEB_ROOM_GRANT 并重连 MCP。")
+                    Text(active.isEmpty
+                         ? "保存后服务端自动安装，无需复制凭证。"
+                         : "应用并替换后，旧凭证失效；安装失败会保留原授权。")
                 }
-            }
-            .navigationTitle("选择 grant ops")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { grantTarget = nil }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("确认签发") {
-                        grantTarget = nil
-                        issue(member, ops: Array(grantOps)
-                            .sorted())
-                    }
-                    .disabled(grantOps.isEmpty)
-                }
-            }
-        }
-    }
-
-    private func issue(_ member: RoomMember, ops: [String]) {
-        issuingRef = member.memberRef
-        Task {
-            defer { issuingRef = nil }
-            do {
-                let grant = try await api.issueRoomGrant(
-                    id: room.id, memberRef: member.memberRef,
-                    ops: ops)
-                error = nil
-                if let token = grant?.token, !token.isEmpty {
-                    issuedToken = token
-                } else {
-                    error = "grant 已签发，但响应里没有 token，请看 grant 列表。"
-                }
-                await loadGrants()
-            } catch {
-                self.error = "签发 grant 失败："
-                    + error.localizedDescription
-            }
-        }
-    }
-
-    private func revoke(_ grant: RoomGrant) {
-        revokingId = grant.id
-        Task {
-            defer { revokingId = nil }
-            do {
-                try await api.revokeRoomGrant(
-                    id: room.id, grantId: grant.id)
-                error = nil
-                await loadGrants()
-            } catch {
-                self.error = "吊销 grant 失败："
-                    + error.localizedDescription
-            }
-        }
-    }
-
-    private func memberRow(_ member: RoomMember) -> some View {
-        HStack(spacing: 10) {
-            RoomAvatar(name: member.displayName,
-                       seed: member.memberRef, size: 34)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(member.displayName)
-                    .font(.system(size: 15, weight: .medium))
-                    .lineLimit(1)
-                Text(memberMeta(member))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            Circle()
-                .fill(member.isOnline
-                      ? Color.green.opacity(0.7)
-                      : Color.gray.opacity(0.45))
-                .frame(width: 7, height: 7)
-                .accessibilityLabel(member.isOnline ? "在线" : "离线")
-            if room.caps.canSetRoles && !isHuman(member)
-                && member.role != "owner" {
-                if roleBusyRef == member.memberRef {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Menu(member.role ?? "member") {
-                        ForEach(room.caps.roles, id: \.self) {
-                            role in
-                            Button(role) {
-                                setRole(member, role: role)
+                if !active.isEmpty {
+                    Section("当前授权") {
+                        ForEach(active) { grant in
+                            HStack {
+                                Text(grant.managed
+                                     ? "自动管理"
+                                     : "手动授权 · 替换后旧凭证失效")
+                                    .font(.callout)
+                                Spacer()
+                                if revokingId == grant.id {
+                                    ProgressView().controlSize(.small)
+                                } else if room.caps.canRevokeGrants {
+                                    Button("撤销", role: .destructive) {
+                                        revoke(grant, member: member)
+                                    }
+                                    .font(.caption)
+                                    .disabled(accessBusyRef != nil)
+                                }
                             }
                         }
                     }
-                    .font(.caption)
-                    .accessibilityLabel(
-                        "设置 \(member.displayName) 的角色")
                 }
             }
-            if issuingRef == member.memberRef {
+            .navigationTitle("权限设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { accessTarget = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(active.isEmpty ? "保存授权" : "应用并替换") {
+                        let ops = choices.filter {
+                            locked.contains($0)
+                                || accessOps.contains($0)
+                        }
+                        let replace = replacingIds
+                        accessTarget = nil
+                        updateAccess(member, ops: ops,
+                                     replace: replace)
+                    }
+                    .disabled(accessBusyRef != nil)
+                }
+            }
+        }
+    }
+
+    private func updateAccess(_ member: RoomMember,
+                              ops: [String],
+                              replace: [String]) {
+        guard accessReady, accessBusyRef == nil else { return }
+        accessBusyRef = member.memberRef
+        error = nil
+        notice = nil
+        let scope = scopeKey
+        Task {
+            defer { accessBusyRef = nil }
+            do {
+                _ = try await api.updateRoomAccess(
+                    id: room.id, memberRef: member.memberRef,
+                    ops: ops, replace: replace)
+                guard scope == scopeKey else { return }
+                notice = member.displayName + " · 已授权"
+            } catch {
+                guard scope == scopeKey else { return }
+                // 409 (grant set moved) and install failures
+                // keep the old access server-side; refresh so
+                // the next confirm names the exact current ids.
+                self.error = "授权失败：" + error.localizedDescription
+            }
+            guard scope == scopeKey else { return }
+            await loadGrants()
+            await reload()
+        }
+    }
+
+    private func revoke(_ grant: RoomGrant,
+                        member: RoomMember) {
+        guard accessBusyRef == nil else { return }
+        revokingId = grant.id
+        accessBusyRef = member.memberRef
+        let scope = scopeKey
+        Task {
+            defer {
+                revokingId = nil
+                accessBusyRef = nil
+            }
+            do {
+                try await api.revokeRoomGrant(
+                    id: room.id, grantId: grant.id)
+                guard scope == scopeKey else { return }
+                notice = member.displayName + " · 已撤销"
+                error = nil
+            } catch {
+                guard scope == scopeKey else { return }
+                self.error = "撤销失败：" + error.localizedDescription
+            }
+            guard scope == scopeKey else { return }
+            await loadGrants()
+            await reload()
+        }
+    }
+
+    private func saveAvatar(_ member: RoomMember,
+                            avatar: String) async throws {
+        let scope = scopeKey
+        try await api.setRoomAvatar(
+            id: room.id, memberRef: member.memberRef,
+            avatar: avatar)
+        guard scope == scopeKey else { return }
+        await reload()
+    }
+
+    // MARK: - member rows
+
+    private func memberRow(_ member: RoomMember) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button {
+                    avatarTarget = member
+                } label: {
+                    RoomAvatar(name: member.displayName,
+                               seed: member.memberRef,
+                               avatar: member.avatar,
+                               memberIndex: members.firstIndex {
+                                   $0.memberRef == member.memberRef
+                               },
+                               size: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "更换头像 \(member.displayName)")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(member.displayName)
+                        .font(.system(size: 15, weight: .medium))
+                        .lineLimit(1)
+                    Text(memberMeta(member))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Circle()
+                    .fill(member.isOnline
+                          ? Color.green.opacity(0.7)
+                          : Color.gray.opacity(0.45))
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel(
+                        member.isOnline ? "在线" : "离线")
+                if room.caps.canSetRoles && !isHuman(member)
+                    && member.role != "owner" {
+                    if roleBusyRef == member.memberRef {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Menu(member.role ?? "member") {
+                            ForEach(room.caps.roles, id: \.self) {
+                                role in
+                                Button(role) {
+                                    setRole(member, role: role)
+                                }
+                            }
+                        }
+                        .font(.caption)
+                        .accessibilityLabel(
+                            "设置 \(member.displayName) 的角色")
+                    }
+                }
+            }
+            if !isHuman(member) {
+                HStack(spacing: 8) {
+                    if member.kind == "pane",
+                       onOpenMemberChat != nil {
+                        Button("打开 Chat") {
+                            onOpenMemberChat?(member.memberRef)
+                        }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    if room.caps.canIssueGrants {
+                        accessButtons(member)
+                    }
+                    Spacer()
+                    if busyRefs.contains(member.memberRef) {
+                        ProgressView().controlSize(.small)
+                    } else if member.role != "owner" {
+                        Button(role: .destructive) {
+                            removing = member
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            "移出 \(member.displayName)")
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func accessButtons(_ member: RoomMember) -> some View {
+        let active = activeGrants(member)
+        let managed = active.contains(where: \.managed)
+        if accessBusyRef == member.memberRef {
+            HStack(spacing: 4) {
                 ProgressView().controlSize(.small)
-            } else if room.caps.canIssueGrants
-                        && !isHuman(member) {
-                // Creator/owner pane included: the human
-                // issues its grant in agent-created rooms.
-                Button("签发 grant") {
-                    selectGrantTarget(member)
+                Text("处理中…").font(.caption)
+            }
+        } else {
+            Button(RoomLogic.accessLabel(grants: grants, memberRef: member.memberRef)) {
+                grantAccess(member)
+            }
+            .font(.caption)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!accessReady || accessBusyRef != nil)
+            .accessibilityLabel(
+                RoomLogic.accessLabel(grants: grants, memberRef: member.memberRef)
+                    + " " + member.displayName)
+            if !managed {
+                Button("权限") {
+                    selectAccessTarget(member)
                 }
                 .font(.caption)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(!accessReady || accessBusyRef != nil)
                 .accessibilityLabel(
-                    "为 \(member.displayName) 签发 grant")
-            }
-            if busyRefs.contains(member.memberRef) {
-                ProgressView().controlSize(.small)
-            } else if !isHuman(member)
-                        && member.role != "owner" {
-                Button(role: .destructive) {
-                    removing = member
-                } label: {
-                    Image(systemName: "minus.circle")
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("移出 \(member.displayName)")
+                    "权限设置 \(member.displayName)")
             }
         }
     }
@@ -1391,15 +2921,18 @@ struct RoomMembersView: View {
 
     private func setRole(_ member: RoomMember, role: String) {
         roleBusyRef = member.memberRef
+        let scope = scopeKey
         Task {
             defer { roleBusyRef = nil }
             do {
                 try await api.setRoomMemberRole(
                     id: room.id, target: member.memberRef,
                     role: role)
+                guard scope == scopeKey else { return }
                 error = nil
                 await reload()
             } catch {
+                guard scope == scopeKey else { return }
                 self.error = "设置角色失败："
                     + error.localizedDescription
             }
@@ -1408,29 +2941,43 @@ struct RoomMembersView: View {
 
     private func memberMeta(_ member: RoomMember) -> String {
         var parts: [String] = []
-        if let kind = member.kind, !kind.isEmpty { parts.append(kind) }
-        if let role = member.role, !role.isEmpty { parts.append(role) }
-        if let state = member.state, !state.isEmpty {
-            parts.append(state)
+        if let provider = member.provider, !provider.isEmpty {
+            parts.append(RoomLogic.harnessName(provider: provider))
         }
-        return parts.isEmpty ? member.memberRef
-            : parts.joined(separator: " · ")
+        if isHuman(member) {
+            parts.append("房主")
+        } else if let role = member.role, !role.isEmpty {
+            parts.append(role)
+        }
+        if !isHuman(member) {
+            parts.append(member.memberRef)
+        }
+        if member.hasReadGrant == false {
+            parts.append("未授权读取")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func adopt(_ fresh: [RoomMember]) {
-        if fresh != members { members = fresh }
-        onRosterChange(fresh)
+        let roster = RoomLogic.roster(fresh)
+        if roster != members { members = roster }
+        onRosterChange(roster)
     }
 
     private func reload() async {
-        if let detail = try? await api.roomDetail(id: room.id) {
-            adopt(detail.members)
-        }
+        let scope = scopeKey
+        reloadRevision += 1
+        let revision = reloadRevision
+        guard let detail = try? await api.roomDetail(id: room.id),
+              scope == scopeKey,
+              revision == reloadRevision else { return }
+        adopt(detail.members)
     }
 
     private func remove(_ member: RoomMember) {
         removing = nil
         busyRefs.insert(member.memberRef)
+        let scope = scopeKey
         Task {
             defer { busyRefs.remove(member.memberRef) }
             do {
@@ -1438,9 +2985,12 @@ struct RoomMembersView: View {
                 // verbatim — never a locally built target.
                 try await api.removeRoomMember(
                     id: room.id, target: member.memberRef)
+                guard scope == scopeKey else { return }
                 error = nil
                 await reload()
+                await loadGrants()
             } catch {
+                guard scope == scopeKey else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -1508,6 +3058,8 @@ struct RoomAddMemberView: View {
                 }
             }
             .searchable(text: $search,
+                        placement: .navigationBarDrawer(
+                            displayMode: .always),
                         prompt: "搜索窗格 / Bot Chat")
             .navigationTitle("添加成员")
             .navigationBarTitleDisplayMode(.inline)
@@ -1550,7 +3102,9 @@ struct RoomAddMemberView: View {
     /// Already-member heuristic: the server's member_ref
     /// equals our add target, or embeds the pane id.
     private func isMember(_ target: String) -> Bool {
-        members.contains {
+        // Departed members retired from the roster, so their
+        // pane is a candidate again (0.231.5 re-add).
+        RoomLogic.roster(members).contains {
             $0.memberRef == target
                 || $0.memberRef.hasSuffix(":" + target)
                 || $0.memberRef.hasSuffix("/" + target)
@@ -1626,7 +3180,7 @@ struct RoomAddMemberView: View {
                 error = nil
                 if let detail = try? await api.roomDetail(
                     id: room.id) {
-                    onRosterChange(detail.members)
+                    onRosterChange(RoomLogic.roster(detail.members))
                 }
             } catch {
                 self.error = error.localizedDescription
@@ -1773,7 +3327,7 @@ struct RoomCreateHarnessView: View {
                     idempotencyKey: key)
                 if let detail = try? await api.roomDetail(
                     id: room.id) {
-                    onRosterChange(detail.members)
+                    onRosterChange(RoomLogic.roster(detail.members))
                 }
                 dismiss()
             } catch {
@@ -1804,6 +3358,7 @@ struct RoomSettingsView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var confirmArchive = false
+    @State private var directory: String?
 
     init(api: APIClient, room: Room,
          onSaved: @escaping (Room) -> Void,
@@ -1828,6 +3383,16 @@ struct RoomSettingsView: View {
                     if let project = room.projectName,
                        !project.isEmpty {
                         LabeledContent("项目", value: project)
+                    }
+                }
+                if let directory, !directory.isEmpty {
+                    Section("聊天室附件目录") {
+                        Text(directory)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Button("复制目录") {
+                            UIPasteboard.general.string = directory
+                        }
                     }
                 }
                 Section {
@@ -1870,6 +3435,19 @@ struct RoomSettingsView: View {
                     Button(busy ? "保存中…" : "保存") { save() }
                         .disabled(busy || name.trimmingCharacters(
                             in: .whitespaces).isEmpty)
+                }
+            }
+            .task {
+                // Directory rides the detail payload only;
+                // list rows may not carry it.
+                if directory == nil {
+                    directory = room.directory
+                }
+                if let detail = try? await api.roomDetail(
+                    id: room.id),
+                   let fresh = detail.room?.directory,
+                   !fresh.isEmpty {
+                    directory = fresh
                 }
             }
             .confirmationDialog(

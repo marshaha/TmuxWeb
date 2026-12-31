@@ -31,9 +31,14 @@ import Foundation
 //   POST   /api/rooms/{id}/deliveries/{seq}/{member_ref}/resolve
 //          {action: retry|skip}
 //   POST   /api/rooms/{id}/grants {member_ref,ops}
-//          -> {grant:{…,ops,state,token}}
+//          -> {grant:{…,ops,state,managed}}
 //   GET    /api/rooms/{id}/grants -> {grants:[RoomGrant]}
 //   DELETE /api/rooms/{id}/grants/{grant_id}
+//
+// Managed access is server-bound: a grant credential is
+// never decoded, stored, logged, or shown by this client.
+// Legacy/manual grants are listed only so the owner can
+// replace or revoke them.
 //
 // Phase 1 members are live harness panes only (Bot chats
 // included, target = pane id); external bots and muse/dsh
@@ -101,29 +106,87 @@ fileprivate extension KeyedDecodingContainer {
     func roomString(forKey key: Key) -> String? {
         if let s = try? decode(String.self, forKey: key) { return s }
         if let n = try? decode(Int.self, forKey: key) { return String(n) }
-        if let d = try? decode(Double.self, forKey: key) {
-            return d == d.rounded() ? String(Int(d)) : String(d)
+        if let d = try? decode(Double.self, forKey: key), d.isFinite {
+            // Int(Double) traps outside Int's range; a
+            // drifted/huge numeric id must degrade to its
+            // decimal spelling, never crash the room list.
+            if d == d.rounded(),
+               d >= Double(Int.min), d < Double(Int.max) {
+                return String(Int(d))
+            }
+            return String(d)
         }
         return nil
     }
 
     func roomBool(forKey key: Key) -> Bool? {
         if let b = try? decode(Bool.self, forKey: key) { return b }
-        if let n = try? decode(Double.self, forKey: key) {
+        if let n = try? decode(Double.self, forKey: key), n.isFinite {
             return n != 0
         }
         if let s = try? decode(String.self, forKey: key) {
-            return ["true", "1", "yes"].contains(s.lowercased())
+            return ["true", "1", "yes"].contains(
+                s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased())
         }
         return nil
     }
 
     func roomInt(forKey key: Key) -> Int? {
         if let n = try? decode(Int.self, forKey: key) { return n }
-        if let d = try? decode(Double.self, forKey: key) { return Int(d) }
-        if let s = try? decode(String.self, forKey: key) { return Int(s) }
+        if let d = try? decode(Double.self, forKey: key) {
+            return Self.roomInt(from: d)
+        }
+        if let s = try? decode(String.self, forKey: key) {
+            if let n = Int(s) { return n }
+            if let d = Double(s) { return Self.roomInt(from: d) }
+        }
         return nil
     }
+
+    func roomInt64(forKey key: Key) -> Int64? {
+        if let n = try? decode(Int64.self, forKey: key) { return n }
+        if let d = try? decode(Double.self, forKey: key) {
+            return Self.roomInt64(from: d)
+        }
+        if let s = try? decode(String.self, forKey: key) {
+            if let n = Int64(s) { return n }
+            if let d = Double(s) { return Self.roomInt64(from: d) }
+        }
+        return nil
+    }
+
+    func roomDouble(forKey key: Key) -> Double? {
+        if let d = try? decode(Double.self, forKey: key) {
+            return d.isFinite ? d : nil
+        }
+        if let s = try? decode(String.self, forKey: key),
+           let d = Double(s), d.isFinite {
+            return d
+        }
+        return nil
+    }
+
+    private static func roomInt(from value: Double) -> Int? {
+        guard value.isFinite,
+              value >= Double(Int.min),
+              value < Double(Int.max) else { return nil }
+        return Int(value)
+    }
+
+    private static func roomInt64(from value: Double) -> Int64? {
+        guard value.isFinite,
+              value >= Double(Int64.min),
+              value < Double(Int64.max) else { return nil }
+        return Int64(value)
+    }
+}
+
+fileprivate func roomNonEmpty(_ value: String?) -> String? {
+    guard let value else { return nil }
+    let trimmed = value.trimmingCharacters(
+        in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
 }
 
 /// Server capabilities for the human owner: owner controls
@@ -209,6 +272,10 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
     var topic: String?
     var ownerRef: String?
     var projectName: String?
+    /// Working directory bound to the room, when the
+    /// server exposes one (directory picker / harness
+    /// creation default). Nil on older payloads.
+    var directory: String?
     var rosterVersion: Int?
     /// Epoch seconds or ISO-8601, as sent; RoomLogic.epoch
     /// normalizes for display. Kept raw so Equatable compares
@@ -232,7 +299,7 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, topic, settings
+        case id, name, topic, settings, directory
         case ownerRef = "owner_ref"
         case projectName = "project_name"
         case rosterVersion = "roster_version"
@@ -246,6 +313,7 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
 
     init(id: String, name: String, topic: String? = nil,
          ownerRef: String? = nil, projectName: String? = nil,
+         directory: String? = nil,
          rosterVersion: Int? = nil, createdAt: String? = nil,
          memberCount: Int? = nil, lastSeq: Int? = nil,
          lastMessageAt: String? = nil,
@@ -257,6 +325,7 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
         self.topic = topic
         self.ownerRef = ownerRef
         self.projectName = projectName
+        self.directory = roomNonEmpty(directory)
         self.rosterVersion = rosterVersion
         self.createdAt = createdAt
         self.memberCount = memberCount
@@ -274,6 +343,7 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
         topic = c.roomString(forKey: .topic)
         ownerRef = c.roomString(forKey: .ownerRef)
         projectName = c.roomString(forKey: .projectName)
+        directory = roomNonEmpty(c.roomString(forKey: .directory))
         rosterVersion = c.roomInt(forKey: .rosterVersion)
         createdAt = c.roomString(forKey: .createdAt)
         memberCount = c.roomInt(forKey: .memberCount)
@@ -292,27 +362,61 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
     var memberRef: String
     var kind: String?          // pane | bot | harness | user | …
     var displayName: String
-    var role: String?
-    var state: String?         // online | busy | offline | …
+    var role: String?          // owner | coordinator | member | observer
+    var state: String?         // joined | invited | online | busy | …
     var joinedAt: String?
+    /// Harness/provider identity (codex, kimi-code, …),
+    /// when the server knows it. Display via
+    /// RoomLogic.harnessName, never raw in member meta.
+    var provider: String?
+    /// Avatar preset id (RoomLogic.avatarPresets); nil or
+    /// empty means reset to the initial-letter fallback.
+    var avatar: String?
+    /// Server says this member already holds a read grant.
+    /// Nil on older payloads (unknown, not "no grant").
+    var hasReadGrant: Bool?
+    /// Explicit observer flag when sent; role == "observer"
+    /// means the same thing (see isObserver).
+    var observer: Bool?
 
     var id: String { memberRef }
     var isOnline: Bool {
         guard let state else { return false }
-        return ["online", "busy", "idle", "running", "active"]
-            .contains(state.lowercased())
+        // "joined" is the Web roster state for a member who
+        // accepted; it earns the same green dot as the
+        // older online/busy spellings. "invited" does not.
+        return ["joined", "online", "busy", "idle", "running",
+                "active"].contains(state.lowercased())
+    }
+    var isObserver: Bool {
+        observer == true || role?.lowercased() == "observer"
+    }
+    var isInvited: Bool { state?.lowercased() == "invited" }
+    /// Departed members (0.231.5): the server roster only
+    /// carries joined/invited now, and history stays. A
+    /// left/removed row from an older payload must vanish
+    /// from the roster and mention list alike, and the pane
+    /// becomes addable again.
+    var isDeparted: Bool {
+        ["left", "removed"].contains(state?.lowercased() ?? "")
+    }
+    var isOwnerOrCoordinator: Bool {
+        ["owner", "coordinator"].contains(role?.lowercased() ?? "")
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, role, state
+        case kind, role, state, provider, avatar, observer
         case memberRef = "member_ref"
         case displayName = "display_name"
         case joinedAt = "joined_at"
+        case hasReadGrant = "has_read_grant"
     }
 
     init(memberRef: String, kind: String? = nil,
          displayName: String = "", role: String? = nil,
-         state: String? = nil, joinedAt: String? = nil) {
+         state: String? = nil, joinedAt: String? = nil,
+         provider: String? = nil, avatar: String? = nil,
+         hasReadGrant: Bool? = nil, observer: Bool? = nil) {
         self.memberRef = memberRef
         self.kind = kind
         self.displayName = displayName.isEmpty
@@ -320,6 +424,10 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
         self.role = role
         self.state = state
         self.joinedAt = joinedAt
+        self.provider = roomNonEmpty(provider)
+        self.avatar = roomNonEmpty(avatar)
+        self.hasReadGrant = hasReadGrant
+        self.observer = observer
     }
 
     init(from decoder: Decoder) throws {
@@ -331,76 +439,152 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
         role = c.roomString(forKey: .role)
         state = c.roomString(forKey: .state)
         joinedAt = c.roomString(forKey: .joinedAt)
+        provider = roomNonEmpty(c.roomString(forKey: .provider))
+        avatar = roomNonEmpty(c.roomString(forKey: .avatar))
+        hasReadGrant = c.roomBool(forKey: .hasReadGrant)
+        observer = c.roomBool(forKey: .observer)
     }
 }
 
 /// One member's delivery state for a message. States are
 /// server-owned strings; RoomLogic classifies them and
-/// unknown states read as waiting, never crash.
+/// unknown states read as waiting, never crash. Timestamps
+/// are epoch seconds (number or string on the wire);
+/// startedAt is the member's explicit acceptance receipt
+/// and only counts when finite and > 0.
 struct RoomDelivery: Decodable, Equatable, Hashable {
     var memberRef: String
     var state: String?
+    var error: String?
+    var attempts: Int?
+    var nextAt: Double?
+    var updatedAt: Double?
+    var startedAt: Double?
 
-    enum CodingKeys: String, CodingKey {
-        case state
-        case memberRef = "member_ref"
+    /// Explicit acceptance (已接单): a missing, zero,
+    /// negative, or non-finite started_at is no receipt.
+    var hasStarted: Bool {
+        guard let startedAt else { return false }
+        return startedAt.isFinite && startedAt > 0
     }
 
-    init(memberRef: String, state: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case state, error, attempts
+        case memberRef = "member_ref"
+        case nextAt = "next_at"
+        case updatedAt = "updated_at"
+        case startedAt = "started_at"
+    }
+
+    init(memberRef: String, state: String? = nil,
+         error: String? = nil, attempts: Int? = nil,
+         nextAt: Double? = nil, updatedAt: Double? = nil,
+         startedAt: Double? = nil) {
         self.memberRef = memberRef
         self.state = state
+        self.error = error
+        self.attempts = attempts
+        self.nextAt = nextAt.flatMap { $0.isFinite ? $0 : nil }
+        self.updatedAt = updatedAt.flatMap { $0.isFinite ? $0 : nil }
+        self.startedAt = startedAt.flatMap { $0.isFinite ? $0 : nil }
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         memberRef = c.roomString(forKey: .memberRef) ?? ""
         state = c.roomString(forKey: .state)
+        error = c.roomString(forKey: .error)
+        attempts = c.roomInt(forKey: .attempts)
+        nextAt = c.roomDouble(forKey: .nextAt)
+        updatedAt = c.roomDouble(forKey: .updatedAt)
+        startedAt = c.roomDouble(forKey: .startedAt)
     }
 }
 
-/// A member grant. `token` is present only in the issue
-/// response, shown once and never persisted by the client.
+/// A member grant. Managed grants are bound server-side to
+/// the member's harness: there is deliberately no token
+/// field here, so a credential can never enter UI state,
+/// storage, or logs through this model — a token key in a
+/// legacy payload is ignored by the decoder. Manual
+/// (legacy) grants are listed only, for replace/revoke.
 struct RoomGrant: Decodable, Identifiable, Equatable, Hashable {
     var id: String
     var memberRef: String?
-    var token: String?
     var state: String?
     var ops: [String]
     var active: Bool
+    var managed: Bool
     var createdAt: String?
 
-    var isRevoked: Bool { state == "revoked" || !active }
+    var isRevoked: Bool {
+        state?.lowercased() == "revoked" || !active
+    }
+    var isActive: Bool { !isRevoked }
 
     enum CodingKeys: String, CodingKey {
-        case id, token, state, ops, active
+        case id, state, ops, active, managed
         case grantId = "grant_id"
         case memberRef = "member_ref"
         case createdAt = "created_at"
     }
 
     init(id: String, memberRef: String? = nil,
-         token: String? = nil, state: String? = nil,
-         ops: [String] = [], active: Bool = true,
+         state: String? = nil, ops: [String] = [],
+         active: Bool = true, managed: Bool = false,
          createdAt: String? = nil) {
         self.id = id
         self.memberRef = memberRef
-        self.token = token
         self.state = state
         self.ops = ops
         self.active = active
+        self.managed = managed
         self.createdAt = createdAt
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.roomString(forKey: .id)
-            ?? c.roomString(forKey: .grantId) ?? ""
+        // grant_id is the server's canonical spelling; id
+        // is the fallback some payloads use.
+        id = c.roomString(forKey: .grantId)
+            ?? c.roomString(forKey: .id) ?? ""
         memberRef = c.roomString(forKey: .memberRef)
-        token = c.roomString(forKey: .token)
         state = c.roomString(forKey: .state)
         ops = (try? c.decode([String].self, forKey: .ops)) ?? []
-        active = c.roomBool(forKey: .active) ?? (state != "revoked")
+        active = c.roomBool(forKey: .active)
+            ?? (state?.lowercased() != "revoked")
+        managed = c.roomBool(forKey: .managed) ?? false
         createdAt = c.roomString(forKey: .createdAt)
+    }
+}
+
+/// One file attached to a room message. Size is bytes;
+/// sha256 is the server's content digest when present.
+struct RoomAttachment: Decodable, Identifiable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var size: Int64?
+    var sha256: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, size, sha256
+        case sha256Snake = "sha_256"
+    }
+
+    init(id: String, name: String = "", size: Int64? = nil,
+         sha256: String? = nil) {
+        self.id = id
+        self.name = name
+        self.size = size
+        self.sha256 = roomNonEmpty(sha256)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.roomString(forKey: .id) ?? ""
+        name = c.roomString(forKey: .name) ?? ""
+        size = c.roomInt64(forKey: .size)
+        sha256 = roomNonEmpty(c.roomString(forKey: .sha256)
+                              ?? c.roomString(forKey: .sha256Snake))
     }
 }
 
@@ -417,6 +601,10 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
     var createdAt: String?
     var clientMsgId: String?
     var deliveries: [RoomDelivery]
+    var attachments: [RoomAttachment]
+    /// Whether this message was sent as a wake (mentions
+    /// present) when the server says so; nil = unknown.
+    var wake: Bool?
 
     var id: Int { seq }
     var isSystem: Bool { kind?.lowercased() == "system" }
@@ -434,7 +622,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         case replyTo = "reply_to"
         case createdAt = "created_at"
         case clientMsgId = "client_msg_id"
-        case deliveries
+        case deliveries, attachments, wake
     }
 
     init(seq: Int, roomId: String? = nil,
@@ -443,7 +631,9 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
          mentions: [String] = [], replyTo: Int? = nil,
          hop: Int? = nil, createdAt: String? = nil,
          clientMsgId: String? = nil,
-         deliveries: [RoomDelivery] = []) {
+         deliveries: [RoomDelivery] = [],
+         attachments: [RoomAttachment] = [],
+         wake: Bool? = nil) {
         self.seq = seq
         self.roomId = roomId
         self.senderRef = senderRef
@@ -456,6 +646,8 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         self.createdAt = createdAt
         self.clientMsgId = clientMsgId
         self.deliveries = deliveries
+        self.attachments = attachments
+        self.wake = wake
     }
 
     init(from decoder: Decoder) throws {
@@ -474,6 +666,9 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         clientMsgId = c.roomString(forKey: .clientMsgId)
         deliveries = (try? c.decode([RoomDelivery].self,
                                      forKey: .deliveries)) ?? []
+        attachments = (try? c.decode([RoomAttachment].self,
+                                      forKey: .attachments)) ?? []
+        wake = c.roomBool(forKey: .wake)
     }
 }
 
@@ -483,6 +678,454 @@ enum RoomLogic {
     /// room grows the row list (and every body pass) without
     /// bound; the tail is what a group chat reads anyway.
     static let messageRowCap = 500
+
+    // MARK: - Managed access / grant ops (Web parity)
+
+    /// Owner-facing access state for one member. Managed
+    /// (server-bound) access wins over any legacy manual
+    /// grant; a manual-only member can be upgraded by
+    /// replacing the grant; no active grant needs issuing.
+    enum AccessState: Equatable {
+        case managed, manual, none
+    }
+
+    /// Ops every member grant starts from, in Web order.
+    /// Observers never get send.
+    static func basicOps(for member: RoomMember) -> [String] {
+        var ops = ["read", "join", "leave"]
+        if !member.isObserver { ops.append("send") }
+        return ops
+    }
+
+    /// Active (not revoked) grants bound to one member.
+    static func activeGrants(_ grants: [RoomGrant],
+                             memberRef: String) -> [RoomGrant] {
+        guard !memberRef.isEmpty else { return [] }
+        return grants.filter {
+            $0.memberRef == memberRef && $0.isActive
+        }
+    }
+
+    static func accessState(grants: [RoomGrant],
+                            memberRef: String) -> AccessState {
+        let active = activeGrants(grants, memberRef: memberRef)
+        if active.contains(where: \.managed) { return .managed }
+        return active.isEmpty ? .none : .manual
+    }
+
+    /// Button label for the access state (busy/disabled is
+    /// the view's concern).
+    static func accessLabel(_ state: AccessState) -> String {
+        switch state {
+        case .managed: return "已授权"
+        case .manual: return "替换授权"
+        case .none: return "授权"
+        }
+    }
+
+    static func accessLabel(grants: [RoomGrant],
+                            memberRef: String) -> String {
+        accessLabel(accessState(grants: grants,
+                                memberRef: memberRef))
+    }
+
+    /// Ops the advanced sheet may offer this member, in
+    /// server-capabilities order: privileged ops
+    /// (invite/remove/resolve/create_harness) only for
+    /// owner/coordinator, no send for observers, no
+    /// create_room while still invited.
+    static func grantOpsChoices(capsOps: [String],
+                                member: RoomMember) -> [String] {
+        let privileged: Set<String> = ["invite", "remove",
+                                       "resolve", "create_harness"]
+        var seen: Set<String> = []
+        return capsOps.filter { op in
+            guard seen.insert(op).inserted else { return false }
+            if privileged.contains(op),
+               !member.isOwnerOrCoordinator { return false }
+            if op == "send", member.isObserver { return false }
+            if op == "create_room", member.isInvited { return false }
+            return true
+        }
+    }
+
+    /// Advanced-sheet defaults, Web-exact: the union of the
+    /// member's active grants' ops when any exist, else
+    /// basicOps only (no privileged ops are added for
+    /// owner/coordinator). Ops the member is no longer
+    /// eligible for (send as observer, privileged after a
+    /// role downgrade, create_room while invited) drop out
+    /// of the union so a stale grant cannot re-issue them.
+    static func defaultGrantOps(active: [RoomGrant],
+                                member: RoomMember) -> [String] {
+        let live = active.filter(\.isActive)
+        guard !live.isEmpty else { return basicOps(for: member) }
+        let eligible = Set(grantOpsChoices(
+            capsOps: live.flatMap(\.ops), member: member))
+        var seen: Set<String> = []
+        return live.flatMap(\.ops).filter {
+            eligible.contains($0) && seen.insert($0).inserted
+        }
+    }
+
+    /// Ops shown checked and disabled in the advanced
+    /// sheet: read always, join while invited.
+    static func lockedGrantOps(for member: RoomMember) -> [String] {
+        member.isInvited ? ["read", "join"] : ["read"]
+    }
+
+    /// Display name for a harness/provider id. Unknown ids
+    /// fall back to the raw spelling; empty is 未知工具.
+    static func harnessName(provider: String?) -> String {
+        let raw = roomNonEmpty(provider) ?? ""
+        switch raw.lowercased() {
+        case "": return "未知工具"
+        case "codex": return "Codex"
+        case "kimi", "kimi-code": return "Kimi"
+        case "claude", "claude-code": return "Claude Code"
+        case "hermes": return "Hermes"
+        case "agy", "antigravity": return "Antigravity"
+        default: return raw
+        }
+    }
+
+    /// One-line member meta: harness · role · state, with
+    /// unknown parts omitted. Nil when nothing is known.
+    static func memberMeta(_ member: RoomMember) -> String? {
+        var parts: [String] = []
+        if member.provider != nil {
+            parts.append(harnessName(provider: member.provider))
+        }
+        if let role = roomNonEmpty(member.role) { parts.append(role) }
+        if let state = roomNonEmpty(member.state) {
+            parts.append(state)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    // MARK: - Avatars
+
+    struct AvatarPreset: Identifiable, Equatable, Hashable {
+        var id: String
+        var emoji: String
+    }
+
+    /// Preset avatars in Web order.
+    static let avatarPresets: [AvatarPreset] = [
+        AvatarPreset(id: "fox", emoji: "🦊"),
+        AvatarPreset(id: "owl", emoji: "🦉"),
+        AvatarPreset(id: "panda", emoji: "🐼"),
+        AvatarPreset(id: "orca", emoji: "🐳"),
+        AvatarPreset(id: "cat", emoji: "🐱"),
+        AvatarPreset(id: "dog", emoji: "🐶"),
+        AvatarPreset(id: "frog", emoji: "🐸"),
+        AvatarPreset(id: "bee", emoji: "🐝"),
+        AvatarPreset(id: "octopus", emoji: "🐙"),
+        AvatarPreset(id: "lion", emoji: "🦁"),
+        AvatarPreset(id: "robot", emoji: "🤖"),
+        AvatarPreset(id: "alien", emoji: "👽"),
+        AvatarPreset(id: "rocket", emoji: "🚀"),
+        AvatarPreset(id: "moon", emoji: "🌙"),
+        AvatarPreset(id: "sun", emoji: "☀️"),
+        AvatarPreset(id: "tree", emoji: "🌲"),
+    ]
+
+    /// Emoji for a preset id, nil for empty/unknown (reset).
+    static func avatarEmoji(for id: String?) -> String? {
+        guard let id = roomNonEmpty(id)?.lowercased() else {
+            return nil
+        }
+        return avatarPresets.first { $0.id == id }?.emoji
+    }
+
+    /// Avatar glyph for a member: preset emoji when set,
+    /// else the first character of the fallback name
+    /// (reset/empty avatar included), else "?".
+    static func avatarIcon(_ id: String?,
+                           fallbackName: String) -> String {
+        if let emoji = avatarEmoji(for: id) { return emoji }
+        let name = fallbackName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return name.first.map(String.init) ?? "?"
+    }
+
+    // MARK: - Attachment uploads
+
+    /// Upload limits, Web-exact.
+    static let maxUploadFiles = 8
+    static let maxUploadBytes: Int64 = 32 * 1024 * 1024
+    static let uploadChunkBytes: Int64 = 4 * 1024 * 1024
+
+    /// Upload tokens are 24–32 lowercase hex characters.
+    static func isValidUploadToken(_ token: String) -> Bool {
+        (24...32).contains(token.count) && token.allSatisfy {
+            ("0"..."9").contains($0) || ("a"..."f").contains($0)
+        }
+    }
+
+    /// Fresh 24-hex upload token.
+    static func newUploadToken() -> String {
+        (0..<3).map { _ in
+            String(format: "%08x",
+                   UInt32.random(in: UInt32.min...UInt32.max))
+        }.joined()
+    }
+
+    // MARK: - Account scope (#413 review item 2)
+
+    /// Canonical server spelling for scope keys: scheme and
+    /// host lowercased, default port dropped, trailing path
+    /// slashes trimmed, credentials/query/fragment ignored.
+    /// The same server spelled two ways is one scope; a
+    /// different host/port/path is another.
+    static func canonicalServer(_ url: URL) -> String {
+        guard let comps = URLComponents(
+                url: url, resolvingAgainstBaseURL: false),
+              let host = comps.host, !host.isEmpty else {
+            var raw = url.absoluteString
+            while raw.count > 1, raw.hasSuffix("/") {
+                raw.removeLast()
+            }
+            return raw
+        }
+        let scheme = (comps.scheme ?? "").lowercased()
+        var port = ""
+        if let value = comps.port,
+           !(scheme == "https" && value == 443),
+           !(scheme == "http" && value == 80) {
+            port = ":\(value)"
+        }
+        var path = comps.path
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path == "/" { path = "" }
+        let bareHost = host.lowercased()
+        let shownHost = bareHost.contains(":")
+            ? "[" + bareHost + "]" : bareHost
+        return scheme + "://" + shownHost + port + path
+    }
+
+    /// Drafts, attachments, send intents and view identity
+    /// are scoped by profile + canonical server + room:
+    /// profile B opening a room with the same id as profile
+    /// A's room must never see A's draft, files or intent.
+    static func roomScope(profileId: String, baseURL: URL,
+                          roomId: String) -> String {
+        profileId + "|" + canonicalServer(baseURL)
+            + "|" + roomId
+    }
+
+    // MARK: - Attachment integrity (#413 review item 4)
+
+    /// Uploads run at most this many at once; imports are
+    /// sequential. Bounded concurrency keeps 8 x 32 MiB
+    /// attachments from saturating memory/network together.
+    static let maxConcurrentUploads = 2
+
+    /// Server file ids are exactly 32 hex characters.
+    static func isValidRoomFileId(_ id: String) -> Bool {
+        id.count == 32 && id.allSatisfy {
+            ("0"..."9").contains($0) || ("a"..."f").contains($0)
+                || ("A"..."F").contains($0)
+        }
+    }
+
+    enum ReceiptVerdict: Equatable {
+        case ok, invalidId, sizeMismatch
+        case missingDigest, digestMismatch
+    }
+
+    /// An upload receipt is ready only when the id is a
+    /// valid 32-hex file id, the byte count matches the
+    /// local file exactly, and the server digest matches
+    /// the locally computed SHA-256. Anything missing or
+    /// mismatched is rejected and its id is never sent.
+    static func validateReceipt(
+        _ receipt: RoomAttachment, expectedSize: Int64,
+        expectedSHA256: String
+    ) -> ReceiptVerdict {
+        guard isValidRoomFileId(receipt.id) else {
+            return .invalidId
+        }
+        guard receipt.size == expectedSize else {
+            return .sizeMismatch
+        }
+        guard let digest = receipt.sha256, !digest.isEmpty
+        else { return .missingDigest }
+        guard digest.lowercased()
+                == expectedSHA256.lowercased() else {
+            return .digestMismatch
+        }
+        return .ok
+    }
+
+    /// Download check against whatever metadata the message
+    /// carried: size and/or SHA-256 must match when present.
+    static func downloadMatchesMetadata(
+        size: Int64?, sha256: String?, byteCount: Int64,
+        digest: String?
+    ) -> Bool {
+        if let size, size != byteCount { return false }
+        if let sha256, !sha256.isEmpty {
+            guard let digest,
+                  digest.lowercased() == sha256.lowercased()
+            else { return false }
+        }
+        return true
+    }
+
+    /// File ids safe to put in a send: nil when any id is
+    /// invalid (the send must not silently drop or ship a
+    /// bad id), otherwise deduped in order.
+    static func sendableFileIds(_ ids: [String]) -> [String]? {
+        var seen: [String] = []
+        for id in ids {
+            guard isValidRoomFileId(id) else { return nil }
+            if !seen.contains(id) { seen.append(id) }
+        }
+        return seen
+    }
+
+    enum ImportDecision: Equatable {
+        case ok, tooMany, oversized
+    }
+
+    /// Pre-copy import gate, decided from file metadata
+    /// before any bytes are read: at most maxUploadFiles
+    /// rows, each at most maxUploadBytes. Empty files are
+    /// allowed (the upload probe completes them).
+    static func importDecision(
+        size: Int64, existingCount: Int
+    ) -> ImportDecision {
+        if existingCount >= maxUploadFiles { return .tooMany }
+        if size > maxUploadBytes { return .oversized }
+        return .ok
+    }
+
+    // MARK: - Send intent (#413 review item 2)
+
+    /// One outstanding send: minted once, retained across
+    /// navigation and ambiguous (response-lost) failures so
+    /// a retry reuses the same client_msg_id and cannot
+    /// double-post. `originalDraft`/`replyRevision` are the
+    /// composer state at send time; completion may clear
+    /// the composer only while it still matches them, so
+    /// text or a reply selected during the flight survives
+    /// (an attachment-only send whose user then types
+    /// 附件 keeps that draft).
+    struct SendIntent: Equatable {
+        var text: String
+        var clientMsgId: String
+        var replyToSeq: Int?
+        var mentions: [String]
+        var fileIds: [String]
+        var attachmentIds: [UUID]
+        var originalDraft: String
+        var replyRevision: Int
+
+        /// Same intent fields: a retry/re-send of exactly
+        /// this content reuses clientMsgId; any change is a
+        /// new intent and must mint a fresh id.
+        func matches(text: String, mentions: [String],
+                     replyToSeq: Int?,
+                     fileIds: [String]) -> Bool {
+            self.text == text && self.mentions == mentions
+                && self.replyToSeq == replyToSeq
+                && self.fileIds == fileIds
+        }
+
+        func shouldClearDraft(currentDraft: String) -> Bool {
+            currentDraft == originalDraft
+        }
+
+        func shouldClearReply(currentSeq: Int?,
+                              currentRevision: Int) -> Bool {
+            currentRevision == replyRevision
+                && currentSeq == replyToSeq
+        }
+    }
+
+    /// Upload attempt ownership: a stale (cancelled or
+    /// superseded) attempt finishing late must not clear
+    /// the newer attempt's registration or land its result.
+    struct UploadAttemptGate: Equatable {
+        private(set) var attempts: [UUID: UUID] = [:]
+        var activeCount: Int { attempts.count }
+
+        mutating func begin(_ id: UUID) -> UUID? {
+            guard attempts[id] == nil else { return nil }
+            let attempt = UUID()
+            attempts[id] = attempt
+            return attempt
+        }
+
+        func isCurrent(_ id: UUID, _ attempt: UUID) -> Bool {
+            attempts[id] == attempt
+        }
+
+        @discardableResult
+        mutating func finish(_ id: UUID,
+                             _ attempt: UUID) -> Bool {
+            guard isCurrent(id, attempt) else { return false }
+            attempts.removeValue(forKey: id)
+            return true
+        }
+
+        mutating func cancel(_ id: UUID) {
+            attempts.removeValue(forKey: id)
+        }
+
+        mutating func cancelAll() { attempts.removeAll() }
+    }
+
+    /// Overlapping polls (timer tick vs send completion)
+    /// coalesce into at most one extra run instead of
+    /// stacking requests.
+    struct PollCoalescer: Equatable {
+        private(set) var running = false
+        private(set) var queued = false
+
+        /// True when the caller should run now.
+        mutating func begin() -> Bool {
+            if running {
+                queued = true
+                return false
+            }
+            running = true
+            return true
+        }
+
+        /// True when a coalesced rerun is owed (still
+        /// running); false when fully idle.
+        mutating func finish() -> Bool {
+            if queued {
+                queued = false
+                return true
+            }
+            running = false
+            return false
+        }
+
+        mutating func reset() {
+            running = false
+            queued = false
+        }
+    }
+
+    /// Foreground retry backoff for a failed initial load:
+    /// 3, 6, 12, 24, then capped at 30 seconds.
+    static func initialLoadBackoff(attempt: Int) -> Double {
+        Double(min(30, 3 << min(max(attempt, 0), 4)))
+    }
+
+    /// Translation must not change who is woken: mention
+    /// lists compare exactly, order included (both sides
+    /// are roster-ordered by mentions(in:members:)).
+    static func mentionsPreserved(before: [String],
+                                  after: [String]) -> Bool {
+        before == after
+    }
 
     /// Merge an incremental page into the rendered list:
     /// dedupe by seq (a re-polled overlap or the POST echo
@@ -537,7 +1180,9 @@ enum RoomLogic {
 
     /// Seqs whose deliveries are still unsettled (waiting/
     /// uncertain/failed): refreshed by seqs, independently
-    /// of the read cursor. Submitted is terminal here.
+    /// of the read cursor. Submitted rows are refreshed
+    /// separately by SubmittedReceiptTracker until their
+    /// started_at acceptance lands.
     static func unsettledSeqs(
         _ messages: [RoomMessage]
     ) -> [Int] {
@@ -549,20 +1194,157 @@ enum RoomLogic {
         }.map(\.seq).sorted()
     }
 
+    /// Bounded tracking of recent submitted rows that have
+    /// no valid started_at receipt yet (#413 review item
+    /// 3): the server sets started_at later on the same
+    /// submitted row, so an open room must keep refreshing
+    /// those seqs (existing seqs= refresh, never a full
+    /// pull) until acceptance lands, then stop. Old rows
+    /// expire by age, the set is capacity-bounded, and the
+    /// refresh interval backs off as a row ages, so an idle
+    /// room issues no seq refreshes at all.
+    struct SubmittedReceiptTracker: Equatable {
+        struct Entry: Equatable {
+            var firstSeen: Double
+            var createdAt: Double?
+            var nextDue: Double
+            var polls: Int = 0
+            var origin: Double { createdAt ?? firstSeen }
+        }
+
+        static let capacity = 50
+        static let maxAge: Double = 2 * 60 * 60
+
+        private(set) var entries: [Int: Entry] = [:]
+        var isEmpty: Bool { entries.isEmpty }
+        var trackedSeqs: [Int] { entries.keys.sorted() }
+
+        static func backoff(age: Double) -> Double {
+            if age < 60 { return 3 }
+            if age < 300 { return 15 }
+            if age < 1800 { return 60 }
+            return 300
+        }
+
+        /// A row needs tracking while any delivery is
+        /// submitted without a valid started_at.
+        static func needsReceipt(_ message: RoomMessage)
+            -> Bool {
+            message.deliveries.contains {
+                deliveryKind($0.state) == .submitted
+                    && !$0.hasStarted
+            }
+        }
+
+        /// Fold one fetched page in: newly seen submitted
+        /// rows start tracking, rows that gained started_at
+        /// (or left submitted) stop, expired/over-capacity
+        /// rows drop. Rows absent from the page are kept.
+        mutating func observe(_ messages: [RoomMessage],
+                              now: Double) {
+            for message in messages {
+                guard Self.needsReceipt(message) else {
+                    entries.removeValue(forKey: message.seq)
+                    continue
+                }
+                let created = RoomLogic.epoch(message.createdAt)
+                if let created, now - created > Self.maxAge {
+                    entries.removeValue(forKey: message.seq)
+                    continue
+                }
+                if var entry = entries[message.seq] {
+                    if entry.createdAt == nil {
+                        entry.createdAt = created
+                        entries[message.seq] = entry
+                    }
+                } else {
+                    let origin = created ?? now
+                    entries[message.seq] = Entry(
+                        firstSeen: now, createdAt: created,
+                        nextDue: now + Self.backoff(
+                            age: max(0, now - origin)))
+                }
+            }
+            entries = entries.filter {
+                now - $0.value.origin <= Self.maxAge
+            }
+            while entries.count > Self.capacity {
+                guard let oldest = entries.min(by: {
+                    ($0.value.origin, $0.key)
+                        < ($1.value.origin, $1.key)
+                }) else { break }
+                entries.removeValue(forKey: oldest.key)
+            }
+        }
+
+        /// Seqs due a refresh now (expired rows excluded).
+        func dueSeqs(now: Double) -> [Int] {
+            entries.filter {
+                $0.value.nextDue <= now
+                    && now - $0.value.origin <= Self.maxAge
+            }.map(\.key).sorted()
+        }
+
+        mutating func markPolled(_ seqs: [Int],
+                                 now: Double) {
+            for seq in seqs {
+                guard var entry = entries[seq] else { continue }
+                entry.polls += 1
+                entry.nextDue = now + Self.backoff(
+                    age: max(0, now - entry.origin))
+                entries[seq] = entry
+            }
+        }
+    }
+
     /// Member refs @-mentioned in `text`, exact tokens
     /// only: "@%40" must not wake "%4". A hit needs a
     /// non-token char before '@' (or start) and a
     /// non-continuation char after the full token (or
     /// end); the longest token at a position wins and hits
     /// never overlap. Roster order, deduped, "all" first.
+    /// Mention token for one member (Web uniqueToken):
+    /// the display name, unless it is empty, "all", or
+    /// duplicated as another member's display name or
+    /// member_ref — then the member_ref, so an @ can never
+    /// wake the wrong member through an ambiguous name.
+    static func uniqueMentionToken(
+        _ member: RoomMember, members: [RoomMember]
+    ) -> String {
+        let name = member.displayName
+        guard !name.isEmpty, name != "all" else {
+            return member.memberRef
+        }
+        let duplicated = members.contains { other in
+            other.memberRef != member.memberRef
+                && (other.displayName == name
+                    || other.memberRef == name)
+        }
+        return duplicated ? member.memberRef : name
+    }
+
+    /// The live roster: departed (left/removed) members are
+    /// retired from every surface; historical messages keep
+    /// their sender. Re-adding the same pane is allowed.
+    static func roster(_ members: [RoomMember]) -> [RoomMember] {
+        members.filter { !$0.isDeparted }
+    }
+
     static func mentions(in text: String,
                          members: [RoomMember]) -> [String] {
         guard text.contains("@") else { return [] }
+        let members = roster(members)
         var candidates: [(token: String, ref: String)] =
             [(token: "all", ref: "all")]
         for member in members {
-            if !member.displayName.isEmpty {
-                candidates.append((token: member.displayName,
+            // Display-name candidate goes through
+            // uniqueMentionToken: a duplicated/ambiguous
+            // name is not a wake token at all, only the
+            // member_ref below can wake that member.
+            let token = uniqueMentionToken(member,
+                                           members: members)
+            if !token.isEmpty, token != member.memberRef {
+                candidates.append((token: token,
                                    ref: member.memberRef))
             }
             if !member.memberRef.isEmpty {
@@ -658,6 +1440,10 @@ enum RoomLogic {
             return .uncertain
         case "skipped", "skip":
             return .skipped
+        case "pending", "queued", "dispatching", "waiting":
+            // Not yet submitted: refresh by seq until it
+            // settles (unsettledSeqs).
+            return .waiting
         default:
             return .waiting
         }
@@ -683,6 +1469,12 @@ enum RoomLogic {
             parts.append(
                 "已投递 \(counts[.delivered] ?? 0)/\(deliveries.count)")
         }
+        // Explicit acceptance receipts only: started_at
+        // must be finite and > 0 (RoomDelivery.hasStarted).
+        let started = deliveries.filter(\.hasStarted).count
+        if started > 0 {
+            parts.append("已接单 \(started)")
+        }
         if let n = counts[.waiting], n > 0 {
             parts.append("等待 \(n)")
         }
@@ -696,6 +1488,44 @@ enum RoomLogic {
             parts.append("已跳过 \(n)")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// Human explanation for a delivery error, Web
+    /// wording. Nil/empty error explains nothing (nil);
+    /// unknown errors get the generic line, never the raw
+    /// server string. Matching is substring-based because
+    /// the server appends detail (e.g. "; busy retry
+    /// exhausted") — order matters, exhausted before busy.
+    static func deliveryExplanation(_ error: String?) -> String? {
+        guard let raw = roomNonEmpty(error) else { return nil }
+        let text = raw.lowercased()
+        if text.contains("busy retry exhausted") {
+            return "等待超时，请检查后重试"
+        }
+        if text.contains("waiting") && text.contains("read grant") {
+            return "等待聊天室读取授权"
+        }
+        if text.contains("waiting")
+            && text.contains("native conversation") {
+            return "未初始化，先在成员 Chat 开始对话"
+        }
+        if text.contains("cannot verify bound")
+            || text.contains("can't verify bound") {
+            return "无法核对会话，请检查成员 Chat"
+        }
+        if text.contains("permission") || text.contains("decision") {
+            return "成员等待确认"
+        }
+        if text.contains("ambiguous") {
+            return "无法确认成员是否空闲"
+        }
+        if text.contains("changed") {
+            return "会话已变更，请核对成员"
+        }
+        if text.contains("busy") {
+            return "成员忙碌"
+        }
+        return "暂未送达，请检查成员 Chat"
     }
 
     /// Normalize a contract timestamp (epoch seconds as a
