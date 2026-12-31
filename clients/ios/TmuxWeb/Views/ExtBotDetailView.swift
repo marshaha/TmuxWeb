@@ -307,6 +307,7 @@ struct ExtBotDetailView: View {
         case "pending": return "待处理"
         case "claimed": return "已领取"
         case "replied": return "已答复"
+        case "archived": return "已归档"
         default: return row.status ?? "—"
         }
     }

@@ -6261,6 +6261,7 @@ struct PaneDetailView: View {
                     if showsWorkspaceTabs {
                         WorkspaceTabsToggleButton()
                     }
+                    agentsButton
                     handoffButton
                     toolsMenu
                 }
@@ -6374,8 +6375,20 @@ struct PaneDetailView: View {
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
-                AgentsView(api: client, paneId: currentPane.id)
-                    .navigationTitle("Agent 调用")
+                AgentsView(api: client, paneId: currentPane.id,
+                           panes: detailPanes + [currentPane],
+                           onOpenPane: { paneId in
+                               showAgents = false
+                               // Let the sheet finish dismissing
+                               // before swapping the pane under it.
+                               DispatchQueue.main.async {
+                                   if let pane = detailPanes.first(
+                                       where: { $0.id == paneId }) {
+                                       switchTo(pane)
+                                   }
+                               }
+                           })
+                    .navigationTitle("协作记录")
                     .toolbar { closeButton { showAgents = false } }
             }
             .presentationDetents([.large])
@@ -6416,12 +6429,24 @@ struct PaneDetailView: View {
             if showsWorkspaceTabs {
                 WorkspaceTabsToggleButton()
             }
+            agentsButton
             // 0.119: 🤝🏻 handoff sits in the top bar (web:
             // right of share, which lives in … here); the
             // same entry stays in … for compact 更多操作.
             handoffButton
             toolsMenu
         }
+    }
+
+    /// Web #agents-button: one-tap collaboration panel
+    /// （往来记录/协作对象/操作） from the top bar.
+    private var agentsButton: some View {
+        Button { showAgents = true } label: {
+            CompactBarIcon(
+                systemName: "point.3.connected.trianglepath.dotted",
+                width: 24, height: 30, glyph: 15)
+        }
+        .accessibilityLabel("协作记录")
     }
 
     /// 0.119 top-bar handoff entry; disabled for non-agent
@@ -6470,7 +6495,7 @@ struct PaneDetailView: View {
                 Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
             }
             Button { showAgents = true } label: {
-                Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
+                Label("协作记录", systemImage: "point.3.connected.trianglepath.dotted")
             }
             Button { showApprovals = true } label: {
                 Label("授权管理", systemImage: "checkmark.shield")

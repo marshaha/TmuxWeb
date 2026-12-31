@@ -268,6 +268,49 @@ struct AgentEvent: Decodable, Identifiable, Hashable {
     }
 }
 
+/// Arbitrary JSON rendered as pretty text for the operation
+/// log detail (request/result payloads have no fixed schema).
+struct RawJSONText: Decodable, Hashable {
+    var text: String
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            text = ""
+        } else if let value = try? container.decode(String.self) {
+            text = value
+        } else if let value = try? container.decode(Double.self) {
+            text = value == value.rounded()
+                ? String(Int(value)) : String(value)
+        } else if let value = try? container.decode(Bool.self) {
+            text = value ? "true" : "false"
+        } else if let value = try? container.decode([RawJSONText].self) {
+            text = "[" + value.map(\.text).joined(separator: ", ") + "]"
+        } else if let value = try? container.decode([String: RawJSONText].self) {
+            text = value.keys.sorted()
+                .map { "\($0): \(value[$0]?.text ?? "")" }
+                .joined(separator: "\n")
+        } else {
+            text = ""
+        }
+    }
+}
+
+struct AgentEventDetail: Decodable {
+    var request: RawJSONText?
+    var result: RawJSONText?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey { case request, result, error }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        request = try? c.decode(RawJSONText.self, forKey: .request)
+        result = try? c.decode(RawJSONText.self, forKey: .result)
+        error = c.flexibleString(forKey: .error)
+    }
+}
+
 struct AgentEventsResponse: Decodable {
     var pane: String?
     var events: [AgentEvent]
@@ -397,6 +440,13 @@ extension APIClient {
     func agentCall(id: String) async throws -> RelayCall {
         try await twSend(try twRequest(
             "/api/agents/calls/\(Self.encodePaneId(id))"))
+    }
+
+    /// Full operation-log row (request/result JSON), Web
+    /// toggleEvent parity: GET /api/events/{id}.
+    func agentEvent(id: String) async throws -> AgentEventDetail {
+        try await twSend(try twRequest(
+            "/api/events/\(Self.encodePaneId(id))"))
     }
 
     func agentEvents(pane: String? = nil, limit: Int = 60) async throws -> [AgentEvent] {
