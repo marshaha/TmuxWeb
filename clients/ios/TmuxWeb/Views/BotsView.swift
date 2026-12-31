@@ -438,10 +438,10 @@ struct AvatarPickerView: View {
     }
 
     private func presetCell(
-        _ preset: (id: String, icon: String)
+        _ preset: RoomLogic.AvatarPreset
     ) -> some View {
         cell(id: preset.id) {
-            Text(preset.icon)
+            Text(preset.emoji)
                 .font(.system(size: 32))
         }
         .accessibilityLabel("头像 \(preset.id)")
