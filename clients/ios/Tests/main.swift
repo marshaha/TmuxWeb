@@ -9,6 +9,11 @@
 //          clients/ios/TmuxWeb/SplashQuoteLogic.swift \
 //          clients/ios/TmuxWeb/WorkspaceTabsLogic.swift \
 //          clients/ios/TmuxWeb/RoomLogic.swift \
+//          clients/ios/TmuxWeb/RelayTimelineLogic.swift \
+//          clients/ios/TmuxWeb/TailSwitchLogic.swift \
+//          clients/ios/TmuxWeb/AgentsLogic.swift \
+//          clients/ios/TmuxWeb/ShareGuestLogic.swift \
+//          clients/ios/TmuxWeb/TranscriptCacheLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -1382,8 +1387,1386 @@ let decodedGrant = try! JSONDecoder().decode(
     RoomGrant.self, from: Data(grantJSON.utf8))
 check(decodedGrant.id == "g1"
       && decodedGrant.memberRef == "%2"
-      && decodedGrant.token == "tok",
-      "room: grant tolerant decode")
+      && !decodedGrant.managed && decodedGrant.isActive,
+      "room: grant tolerant decode, legacy token ignored")
+
+
+// Room alignment (Web 0.231.4): managed access first,
+// then attachments, translation mentions, avatars,
+// directory. Managed grants never carry a token in the
+// model; legacy manual grants only drive 替换授权.
+let alignMember = RoomMember(
+    memberRef: "%10", kind: "pane", displayName: "甲",
+    role: "member", state: "joined", provider: "codex",
+    avatar: "fox", hasReadGrant: true, observer: false)
+let alignObserver = RoomMember(
+    memberRef: "%11", displayName: "乙", role: "observer",
+    state: "joined")
+let alignFlagObserver = RoomMember(
+    memberRef: "%12", displayName: "丙", role: "member",
+    state: "joined", observer: true)
+let alignInvited = RoomMember(
+    memberRef: "%13", displayName: "丁", role: "member",
+    state: "invited")
+let alignCoordinator = RoomMember(
+    memberRef: "%14", displayName: "戊", role: "coordinator",
+    state: "joined")
+let alignOwner = RoomMember(
+    memberRef: "%15", displayName: "己", role: "owner",
+    state: "joined")
+check(alignMember.isOnline && !alignInvited.isOnline
+      && alignObserver.isObserver
+      && alignFlagObserver.isObserver
+      && alignInvited.isInvited
+      && alignCoordinator.isOwnerOrCoordinator
+      && alignOwner.isOwnerOrCoordinator
+      && !alignMember.isOwnerOrCoordinator,
+      "room align: joined online, invited not, observer/roles")
+check(RoomLogic.basicOps(for: alignMember)
+        == ["read", "join", "leave", "send"]
+      && RoomLogic.basicOps(for: alignObserver)
+        == ["read", "join", "leave"]
+      && RoomLogic.basicOps(for: alignFlagObserver)
+        == ["read", "join", "leave"],
+      "room align: basic ops exact order, observer no send")
+let alignCapsOps = ["send", "read", "invite", "create_room",
+                    "remove", "resolve", "create_harness",
+                    "join", "leave", "read"]
+check(RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                member: alignMember)
+        == ["send", "read", "create_room", "join", "leave"]
+      && RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                   member: alignObserver)
+        == ["read", "create_room", "join", "leave"]
+      && RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                   member: alignInvited)
+        == ["send", "read", "join", "leave"]
+      && RoomLogic.grantOpsChoices(capsOps: alignCapsOps,
+                                   member: alignCoordinator)
+        == ["send", "read", "invite", "create_room",
+            "remove", "resolve", "create_harness",
+            "join", "leave"],
+      "room align: grant choices filter privileged/send/create_room, caps order kept")
+check(RoomLogic.lockedGrantOps(for: alignMember) == ["read"]
+      && RoomLogic.lockedGrantOps(for: alignInvited)
+        == ["read", "join"]
+      && RoomLogic.lockedGrantOps(for: alignObserver) == ["read"],
+      "room align: locked ops read always, join when invited")
+// Access state: none -> 授权, manual -> 替换授权,
+// managed (even beside manual) -> 已授权; revoked grants
+// and other members' grants never count.
+let manualGrant = RoomGrant(
+    id: "g-manual", memberRef: "%10", state: "active",
+    ops: ["read", "send"], managed: false)
+let managedGrant = RoomGrant(
+    id: "g-managed", memberRef: "%10", state: "active",
+    ops: ["read", "join", "leave", "send"], managed: true)
+let revokedManaged = RoomGrant(
+    id: "g-old", memberRef: "%10", state: "revoked",
+    ops: ["read"], active: false, managed: true)
+check(RoomLogic.accessState(grants: [], memberRef: "%10") == .none
+      && RoomLogic.accessLabel(grants: [], memberRef: "%10")
+        == "授权"
+      && RoomLogic.accessState(grants: [manualGrant],
+                               memberRef: "%10") == .manual
+      && RoomLogic.accessLabel(grants: [manualGrant],
+                               memberRef: "%10") == "替换授权"
+      && RoomLogic.accessState(
+            grants: [manualGrant, managedGrant],
+            memberRef: "%10") == .managed
+      && RoomLogic.accessLabel(
+            grants: [manualGrant, managedGrant],
+            memberRef: "%10") == "已授权"
+      && RoomLogic.accessState(grants: [revokedManaged],
+                               memberRef: "%10") == .none
+      && RoomLogic.accessState(grants: [managedGrant],
+                               memberRef: "%99") == .none
+      && RoomLogic.activeGrants(
+            [manualGrant, revokedManaged, managedGrant],
+            memberRef: "%10").map(\.id)
+        == ["g-manual", "g-managed"],
+      "room align: manual-to-managed access state and labels")
+// Defaults: active union, else basicOps only — a
+// coordinator with no grant does not silently gain
+// privileged ops; stale ineligible ops drop from union.
+check(RoomLogic.defaultGrantOps(active: [],
+                                member: alignCoordinator)
+        == ["read", "join", "leave", "send"]
+      && RoomLogic.defaultGrantOps(active: [],
+                                   member: alignObserver)
+        == ["read", "join", "leave"]
+      && RoomLogic.defaultGrantOps(
+            active: [manualGrant,
+                     RoomGrant(id: "g2", memberRef: "%10",
+                               ops: ["send", "invite"])],
+            member: alignMember) == ["read", "send"]
+      && RoomLogic.defaultGrantOps(
+            active: [RoomGrant(id: "g3", memberRef: "%11",
+                               ops: ["read", "send", "invite"])],
+            member: alignObserver) == ["read"]
+      && RoomLogic.defaultGrantOps(
+            active: [revokedManaged], member: alignMember)
+        == ["read", "join", "leave", "send"],
+      "room align: default ops active union else basic only")
+check(RoomLogic.harnessName(provider: "codex") == "Codex"
+      && RoomLogic.harnessName(provider: "kimi") == "Kimi"
+      && RoomLogic.harnessName(provider: "kimi-code") == "Kimi"
+      && RoomLogic.harnessName(provider: "claude")
+        == "Claude Code"
+      && RoomLogic.harnessName(provider: "hermes") == "Hermes"
+      && RoomLogic.harnessName(provider: "agy") == "Antigravity"
+      && RoomLogic.harnessName(provider: "my-cli") == "my-cli"
+      && RoomLogic.harnessName(provider: "") == "未知工具"
+      && RoomLogic.harnessName(provider: nil) == "未知工具"
+      && RoomLogic.memberMeta(alignMember)
+        == "Codex · member · joined"
+      && RoomLogic.memberMeta(RoomMember(memberRef: "%x"))
+        == nil,
+      "room align: harness names and member meta")
+// Delivery explanations: exact Web wording per category,
+// exhausted before busy, unknown never echoes raw error.
+check(RoomLogic.deliveryExplanation(
+        "waiting for room read grant") == "等待聊天室读取授权"
+      && RoomLogic.deliveryExplanation(
+        "waiting for native conversation id")
+        == "未初始化，先在成员 Chat 开始对话"
+      && RoomLogic.deliveryExplanation(
+        "cannot verify bound conversation identity")
+        == "无法核对会话，请检查成员 Chat"
+      && RoomLogic.deliveryExplanation(
+        "busy; busy retry exhausted")
+        == "等待超时，请检查后重试"
+      && RoomLogic.deliveryExplanation("target busy") == "成员忙碌"
+      && RoomLogic.deliveryExplanation(
+        "permission decision required")
+        == "成员等待确认"
+      && RoomLogic.deliveryExplanation("ambiguous result")
+        == "无法确认成员是否空闲"
+      && RoomLogic.deliveryExplanation("binding changed")
+        == "会话已变更，请核对成员"
+      && RoomLogic.deliveryExplanation("something else")
+        == "暂未送达，请检查成员 Chat"
+      && RoomLogic.deliveryExplanation(nil) == nil
+      && RoomLogic.deliveryExplanation("  ") == nil,
+      "room align: delivery error explanations")
+// 已接单 counts only finite started_at > 0; pending is
+// waiting/unsettled, submitted stays terminal.
+let startedDelivery = RoomDelivery(
+    memberRef: "%10", state: "submitted",
+    startedAt: 1_700_000_000)
+check(RoomLogic.deliveryLabel([startedDelivery])
+        == "已提交 1/1 · 已接单 1"
+      && RoomLogic.deliveryLabel(
+            [RoomDelivery(memberRef: "%10",
+                          state: "submitted", startedAt: 0)])
+        == "已提交 1/1"
+      && RoomLogic.deliveryLabel(
+            [RoomDelivery(memberRef: "%10",
+                          state: "submitted", startedAt: -5)])
+        == "已提交 1/1"
+      && !RoomDelivery(memberRef: "%10",
+                       startedAt: .infinity).hasStarted
+      && !RoomDelivery(memberRef: "%10",
+                       startedAt: .nan).hasStarted
+      && RoomLogic.deliveryKind("pending") == .waiting
+      && RoomLogic.unsettledSeqs(
+            [RoomMessage(seq: 20, deliveries: [
+                RoomDelivery(memberRef: "%10",
+                             state: "pending")]),
+             RoomMessage(seq: 21, deliveries: [startedDelivery])])
+        == [20],
+      "room align: started_at receipt, pending unsettled")
+// Avatars: 16 presets in Web order; empty/unknown resets
+// to the initial-letter fallback.
+check(RoomLogic.avatarPresets.map(\.id)
+        == ["fox", "owl", "panda", "orca", "cat", "dog",
+            "frog", "bee", "octopus", "lion", "robot",
+            "alien", "rocket", "moon", "sun", "tree"]
+      && RoomLogic.avatarPresets.map(\.emoji)
+        == ["🦊", "🦉", "🐼", "🐳", "🐱", "🐶", "🐸", "🐝",
+            "🐙", "🦁", "🤖", "👽", "🚀", "🌙", "☀️", "🌲"]
+      && RoomLogic.avatarIcon("fox", fallbackName: "甲") == "🦊"
+      && RoomLogic.avatarIcon("", fallbackName: "甲") == "甲"
+      && RoomLogic.avatarIcon(nil, fallbackName: " Annie ")
+        == "A"
+      && RoomLogic.avatarIcon("unknown", fallbackName: "乙")
+        == "乙"
+      && RoomLogic.avatarIcon(nil, fallbackName: "") == "?",
+      "room align: avatar presets and reset fallback")
+// Upload limits/token + translation mention preservation.
+let freshUploadToken = RoomLogic.newUploadToken()
+check(RoomLogic.maxUploadFiles == 8
+      && RoomLogic.maxUploadBytes == 32 * 1024 * 1024
+      && RoomLogic.uploadChunkBytes == 4 * 1024 * 1024
+      && RoomLogic.isValidUploadToken(
+            String(repeating: "a", count: 24))
+      && RoomLogic.isValidUploadToken(
+            String(repeating: "0123456789abcdef", count: 2))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "a", count: 23))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "a", count: 33))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "A", count: 24))
+      && !RoomLogic.isValidUploadToken(
+            String(repeating: "g", count: 24))
+      && freshUploadToken.count == 24
+      && RoomLogic.isValidUploadToken(freshUploadToken),
+      "room align: upload limits and token validation")
+check(RoomLogic.mentionsPreserved(before: ["%1", "%2"],
+                                  after: ["%1", "%2"])
+      && !RoomLogic.mentionsPreserved(before: ["%1", "%2"],
+                                      after: ["%2", "%1"])
+      && !RoomLogic.mentionsPreserved(before: ["%1"],
+                                      after: ["%1", "%2"])
+      && RoomLogic.mentionsPreserved(before: [], after: []),
+      "room align: translation preserves mentions exactly")
+// Unique mention tokens (Web uniqueToken): ambiguous
+// display names fall back to member_ref and stop being
+// wake tokens; the ref itself still wakes exactly one.
+let dupNameA = RoomMember(memberRef: "%21",
+                          displayName: "同名")
+let dupNameB = RoomMember(memberRef: "%22",
+                          displayName: "同名")
+let refNameClash = RoomMember(memberRef: "%23",
+                              displayName: "%24")
+let refOwner = RoomMember(memberRef: "%24",
+                          displayName: "丁")
+let allNamed = RoomMember(memberRef: "%25",
+                          displayName: "all")
+var emptyNamed = RoomMember(memberRef: "%26",
+                            displayName: "戊")
+emptyNamed.displayName = ""
+let uniqueRoster = [dupNameA, dupNameB, refNameClash,
+                    refOwner, allNamed, emptyNamed,
+                    alignMember]
+check(RoomLogic.uniqueMentionToken(alignMember,
+                                   members: uniqueRoster)
+        == "甲"
+      && RoomLogic.uniqueMentionToken(dupNameA,
+                                      members: uniqueRoster)
+        == "%21"
+      && RoomLogic.uniqueMentionToken(dupNameB,
+                                      members: uniqueRoster)
+        == "%22"
+      && RoomLogic.uniqueMentionToken(refNameClash,
+                                      members: uniqueRoster)
+        == "%23"
+      && RoomLogic.uniqueMentionToken(allNamed,
+                                      members: uniqueRoster)
+        == "%25"
+      && RoomLogic.uniqueMentionToken(emptyNamed,
+                                      members: uniqueRoster)
+        == "%26",
+      "room align: unique mention token fallbacks")
+check(RoomLogic.mentions(in: "@同名 看一下",
+                         members: uniqueRoster).isEmpty
+      && RoomLogic.mentions(in: "@%21 看一下",
+                            members: uniqueRoster) == ["%21"]
+      && RoomLogic.mentions(in: "@甲 看一下",
+                            members: uniqueRoster) == ["%10"],
+      "room align: duplicated name wakes nobody, ref wakes one")
+// Decode fixtures: directory/provider/has_read/avatar,
+// attachments, delivery error/started, managed grant with
+// a legacy token key that must be ignored, grant_id wins
+// over id.
+let alignRoom = try! JSONDecoder().decode(
+    Room.self, from: Data(
+        #"{"id":"r9","name":"群","directory":"/work/room"}"#.utf8))
+let alignDecodedMember = try! JSONDecoder().decode(
+    RoomMember.self, from: Data(#"""
+    {"member_ref":"%10","display_name":"甲","role":"member",
+     "state":"joined","provider":"kimi-code","avatar":"owl",
+     "has_read_grant":true,"observer":false}
+    """#.utf8))
+let alignResetMember = try! JSONDecoder().decode(
+    RoomMember.self, from: Data(
+        #"{"member_ref":"%11","display_name":"乙","avatar":""}"#.utf8))
+check(alignRoom.directory == "/work/room"
+      && alignDecodedMember.provider == "kimi-code"
+      && alignDecodedMember.avatar == "owl"
+      && alignDecodedMember.hasReadGrant == true
+      && alignDecodedMember.observer == false
+      && alignDecodedMember.isOnline
+      && alignResetMember.avatar == nil
+      && RoomLogic.avatarIcon(alignResetMember.avatar,
+                              fallbackName: "乙") == "乙",
+      "room align: directory/member decode, avatar reset")
+let alignMessage = try! JSONDecoder().decode(
+    RoomMessage.self, from: Data(#"""
+    {"seq":31,"body":"看附件","wake":true,
+     "attachments":[{"id":"a1","name":"note.txt","size":123,
+                      "sha256":"abc123"},
+                     {"id":2,"name":"big.bin","size":"33554432"}],
+     "deliveries":[{"member_ref":"%10","state":"pending",
+                     "error":"waiting room read grant",
+                     "attempts":2,"next_at":1700000100,
+                     "updated_at":"1700000050",
+                     "started_at":0},
+                    {"member_ref":"%11","state":"submitted",
+                     "started_at":1700000060.5}]}
+    """#.utf8))
+check(alignMessage.wake == true
+      && alignMessage.attachments.count == 2
+      && alignMessage.attachments[0]
+        == RoomAttachment(id: "a1", name: "note.txt",
+                          size: 123, sha256: "abc123")
+      && alignMessage.attachments[1].id == "2"
+      && alignMessage.attachments[1].size == 33_554_432
+      && alignMessage.deliveries[0].error
+        == "waiting room read grant"
+      && alignMessage.deliveries[0].attempts == 2
+      && alignMessage.deliveries[0].nextAt == 1_700_000_100
+      && alignMessage.deliveries[0].updatedAt == 1_700_000_050
+      && !alignMessage.deliveries[0].hasStarted
+      && alignMessage.deliveries[1].hasStarted
+      && RoomLogic.unsettledSeqs([alignMessage]) == [31],
+      "room align: attachment/delivery decode")
+let alignManaged = try! JSONDecoder().decode(
+    RoomGrant.self, from: Data(#"""
+    {"grant_id":"g-managed","id":"ignored","member_ref":"%10",
+     "state":"active","ops":["read","send"],"managed":true,
+     "token":"must-not-be-stored"}
+    """#.utf8))
+check(alignManaged.id == "g-managed" && alignManaged.managed
+      && alignManaged.ops == ["read", "send"]
+      && RoomLogic.accessLabel(grants: [alignManaged],
+                               memberRef: "%10") == "已授权",
+      "room align: managed grant decode ignores token key")
+
+// 0.231.5 roster: departed members retire from roster and
+// mentions, history keeps its sender, re-add is allowed.
+let rosterJoined = RoomMember(memberRef: "%1", kind: "pane",
+                              displayName: "甲", state: "joined")
+let rosterInvited = RoomMember(memberRef: "%2", kind: "pane",
+                               displayName: "乙", state: "invited")
+let rosterLeft = RoomMember(memberRef: "%3", kind: "pane",
+                            displayName: "丙", state: "left")
+let rosterRemoved = RoomMember(memberRef: "%4", kind: "pane",
+                               displayName: "丁", state: "REMOVED")
+let rosterAll = [rosterJoined, rosterInvited, rosterLeft,
+                 rosterRemoved]
+check(RoomLogic.roster(rosterAll).map(\.memberRef) == ["%1", "%2"]
+      && rosterLeft.isDeparted && rosterRemoved.isDeparted
+      && !rosterJoined.isDeparted && !rosterInvited.isDeparted,
+      "room roster: left/removed retire, joined/invited stay")
+check(RoomLogic.mentions(in: "@丙 @丁 @甲 看一下",
+                         members: rosterAll) == ["%1"],
+      "room roster: departed members cannot be mentioned")
+check(RoomLogic.roster([rosterLeft]).isEmpty
+      && RoomLogic.mentions(in: "@all", members: [rosterLeft])
+        == ["all"],
+      "room roster: empty live roster still allows @all token")
+
+
+
+// Relay timeline (#225 review): receipt validity, merge
+// ordering, dedupe, 500-row cap, scope gate. Fixtures are
+// deterministic; delayed responses are simulated by
+// capturing a generation, changing scope, then delivering.
+struct RelayMsgFixture: RelayTimelineMessage {
+    var id: String
+    var timestamp: String? = nil
+    var text: String? = nil
+    var role: String? = "user"
+}
+struct RelayCallFixture: RelayTimelineCall {
+    var id: String
+    var created: Double? = nil
+    var receivedAt: Double? = nil
+    var status: String? = nil
+    var progress: String? = nil
+    var returnState: String? = nil
+    var taskStage: String? = nil
+    var source: String? = nil
+    var relayAsk: Bool? = nil
+    var reply: String? = nil
+    func withoutReply() -> RelayCallFixture {
+        var copy = self; copy.reply = nil; return copy
+    }
+}
+func relayIds(
+    _ items: [RelayTimelineItem<RelayMsgFixture, RelayCallFixture>]
+) -> [String] { items.map(\.id) }
+
+// received_at=0 is the server default, not a receipt.
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, progress: "submitted"))
+      == "已提交 · 尚未确认接收", "relay: received_at 0 not received")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", progress: "submitted"))
+      == "已提交 · 尚未确认接收", "relay: received_at nil not received")
+for bad in [Double.nan, .infinity, -5.0] {
+    check(RelayTimeline.statusText(RelayCallFixture(
+            id: "a", receivedAt: bad, progress: "submitted"))
+          == "已提交 · 尚未确认接收",
+          "relay: non-finite/negative receipt ignored")
+}
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 1_700_000_000, progress: "submitted"))
+      == "目标会话已接收", "relay: positive receipt confirmed")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, status: "error"))
+      == "发送失败", "relay: failure beats zero receipt")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, returnState: "submitted"))
+      == "回复已提交给发送方", "relay: returned reply submitted")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, returnState: "received"))
+      == "发送方已接收回复", "relay: returned reply received")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 1_700_000_000, status: "ok",
+        relayAsk: true))
+      == "已回复", "relay: relay-ask terminal keeps reply label")
+
+// Epoch validity: 0/negative/inf/nan are untimed, ms and
+// ISO parse.
+check(RelayTimeline.epoch("0") == nil
+      && RelayTimeline.epoch("-5") == nil
+      && RelayTimeline.epoch("inf") == nil
+      && RelayTimeline.epoch("nan") == nil
+      && RelayTimeline.epoch("") == nil
+      && RelayTimeline.epoch(nil) == nil,
+      "relay: invalid epochs are untimed")
+check(RelayTimeline.epoch("1700000000000") == 1_700_000_000,
+      "relay: epoch milliseconds")
+check(RelayTimeline.epoch("2023-11-14T22:13:20Z") == 1_700_000_000,
+      "relay: ISO epoch")
+
+// Untimed native row must not flush a later receipt early;
+// strict tie lands after the message.
+let untimed = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "10"),
+               RelayMsgFixture(id: "m2"),
+               RelayMsgFixture(id: "m3", timestamp: "30")],
+    history: [RelayCallFixture(id: "c20", created: 20),
+              RelayCallFixture(id: "c30", created: 30)],
+    outbound: [])
+check(relayIds(untimed.items)
+      == ["msg:m1", "msg:m2", "relay:c20", "msg:m3", "relay:c30"],
+      "relay: untimed row does not flush, strict tie after")
+check(untimed.unplaced.isEmpty, "relay: placed history not unplaced")
+
+// Dedupe by call id across history/outbound and within
+// each; history copy wins.
+let deduped = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "10")],
+    history: [RelayCallFixture(id: "dup", created: 11, reply: "hist"),
+              RelayCallFixture(id: "dup", created: 12, reply: "copy")],
+    outbound: [RelayCallFixture(id: "dup", created: 11, reply: "out"),
+               RelayCallFixture(id: "solo", created: 13),
+               RelayCallFixture(id: "solo", created: 13)])
+check(relayIds(deduped.items)
+      == ["msg:m1", "relay:dup", "relay:solo"],
+      "relay: dedupe by call id")
+if case .relay(let kept) = deduped.items[1] {
+    check(kept.reply == "hist", "relay: history owns deduped call")
+} else { check(false, "relay: history owns deduped call") }
+
+// Unknown-time and out-of-range receipts stay distinct in
+// unplaced (timed first, unknown last); settled
+// out-of-range outbound is dropped.
+let distinct = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "100")],
+    history: [RelayCallFixture(id: "hist-unknown", created: 0)],
+    outbound: [
+        RelayCallFixture(id: "early-waiting", created: 50,
+                         status: "running"),
+        RelayCallFixture(id: "early-settled", created: 60,
+                         status: "ok"),
+        RelayCallFixture(id: "no-time"),
+        RelayCallFixture(id: "nan-time", created: .nan),
+    ])
+check(relayIds(distinct.items) == ["msg:m1"],
+      "relay: unknown/out-of-range not flushed into timeline")
+check(distinct.unplaced.map(\.id)
+      == ["early-waiting", "hist-unknown", "nan-time", "no-time"],
+      "relay: unplaced timed first, unknown distinct last")
+
+// No timed message: outbound cannot be placed, history
+// still trails the transcript.
+let noAnchor = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1")],
+    history: [RelayCallFixture(id: "hist", created: 10)],
+    outbound: [RelayCallFixture(id: "out", created: 11)])
+check(relayIds(noAnchor.items) == ["msg:m1", "relay:hist"]
+      && noAnchor.unplaced.map(\.id) == ["out"],
+      "relay: no timed anchor keeps outbound unplaced")
+
+// Already-rendered reverse reply is stripped from the
+// outbound card; other replies stay.
+let returned = RelayTimeline.merge(
+    messages: [
+        RelayMsgFixture(id: "m1", timestamp: "10",
+                        text: "[TmuxWeb 委派结果 abc123]\nthe answer"),
+        RelayMsgFixture(id: "m2", timestamp: "40")],
+    history: [RelayCallFixture(id: "abc123", created: 20,
+                               reply: "the answer"),
+              RelayCallFixture(id: "other", created: 21,
+                               reply: "kept")],
+    outbound: [])
+let returnedReplies = returned.items.compactMap { item -> String? in
+    if case .relay(let call) = item { return call.reply ?? "<nil>" }
+    return nil
+}
+check(returnedReplies == ["<nil>", "kept"],
+      "relay: rendered reverse reply not duplicated in card")
+
+// 500 combined cap incl. ledger + pending, anchor and
+// newest preserved.
+let bigMessages = (0 ..< 600).map {
+    RelayMsgFixture(id: "m\($0)", timestamp: "\($0 + 1)")
+}
+let bigHistory = (0 ..< 10).map {
+    RelayCallFixture(id: "c\($0)", created: Double(590 + $0))
+}
+let capped = RelayTimeline.merge(
+    messages: bigMessages, history: bigHistory, outbound: [],
+    pendingCount: 5)
+check(capped.items.count + capped.unplaced.count + 5
+      <= RelayTimeline.visibleLimit,
+      "relay: combined rows capped at 500 incl pending")
+check(capped.items.first?.id == "msg:m0",
+      "relay: cap preserves history anchor")
+check(capped.items.last?.id == "msg:m599",
+      "relay: cap preserves newest row")
+check(relayIds(capped.items).contains("relay:c9"),
+      "relay: cap preserves newest ledger card")
+
+// Cap also bounds a flood of unplaced receipts.
+let flood = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "100")],
+    history: [],
+    outbound: (0 ..< 600).map {
+        RelayCallFixture(id: "u\($0)", created: Double($0) / 10,
+                         status: "running")
+    })
+check(flood.items.count + flood.unplaced.count
+      <= RelayTimeline.visibleLimit
+      && flood.items.first?.id == "msg:m1",
+      "relay: unplaced flood capped, anchor kept")
+
+// Large history: merge stays linearithmic and capped
+// (deterministic completion, elapsed printed for perf).
+let hugeMessages = (0 ..< 20_000).map {
+    RelayMsgFixture(id: "h\($0)", timestamp: "\($0 + 1)")
+}
+let hugeHistory = (0 ..< 5_000).map {
+    RelayCallFixture(id: "hc\($0)", created: Double($0 * 4 + 1))
+}
+let mergeStart = Date()
+let huge = RelayTimeline.merge(
+    messages: hugeMessages, history: hugeHistory, outbound: [])
+print("relay: large merge 20000+5000 in "
+      + "\(Date().timeIntervalSince(mergeStart))s")
+check(huge.items.count <= RelayTimeline.visibleLimit
+      && huge.items.first?.id == "msg:h0",
+      "relay: large history capped with anchor")
+
+// Scope gate: delayed response from a previous
+// account/pane/session scope is discarded; re-entering
+// the same scope does not invalidate.
+var gate = RelayScopeGate()
+check(gate.enter("acctA|pane1|session1"), "relay: scope enter")
+let delayedGeneration = gate.generation
+let delayedScope = gate.scope
+check(!gate.enter("acctA|pane1|session1"),
+      "relay: same scope does not invalidate")
+check(gate.accepts(generation: delayedGeneration,
+                   scope: delayedScope),
+      "relay: current scope result accepted")
+check(gate.enter("acctA|pane1|session2"),
+      "relay: native session change invalidates")
+check(!gate.accepts(generation: delayedGeneration,
+                    scope: delayedScope),
+      "relay: delayed old-session result discarded")
+check(gate.enter("acctB|pane1|session2")
+      && gate.enter("acctB|pane2|session2"),
+      "relay: account/pane change invalidates")
+
+
+// Tail switch (0.231.2 windowed): entry 40, cursor pages
+// of 40 to the 500 cap, acceptTail retention, page merge.
+check(TailSwitchLogic.initialLimit == 40
+      && TailSwitchLogic.pageLimit == 40
+      && TailSwitchLogic.maxLimit == 500,
+      "tail: windowed page/cap")
+check(TailSwitchLogic.earlierPageLimit(loadedCount: 40) == 40
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 480) == 20
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 499) == 1
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 500) == nil
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 640) == nil,
+      "tail: earlier page limit to cap")
+check(TailSwitchLogic.seedHasMore(serverHasMore: false, total: 200, kept: 40)
+      && !TailSwitchLogic.seedHasMore(serverHasMore: false, total: 40, kept: 40),
+      "tail: truncated seed has earlier")
+let priorIds = (0..<80).map { "m\($0)" }
+let tailIds = (40..<80).map { "m\($0)" }
+check(TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: true, hasCursor: true,
+        tailHasMore: true) == 40,
+      "tail: acceptTail retains paged prefix on overlap")
+check(TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: false, hasCursor: true,
+        tailHasMore: true) == 0
+      && TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: true, hasCursor: false,
+        tailHasMore: true) == 0
+      && TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: true, hasCursor: true,
+        tailHasMore: false) == 0,
+      "tail: acceptTail refuses session/cursor/has_more mismatch")
+check(TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds,
+        tailIds: (200..<240).map { "m\($0)" },
+        sameSession: true, hasCursor: true,
+        tailHasMore: true) == 0,
+      "tail: acceptTail never bridges a gap")
+check(TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c", "d"], olderIds: ["a", "b"],
+        requestedLimit: 40) == ["a", "b", "c", "d"],
+      "tail: earlier page prepends")
+check(TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c", "d"], olderIds: ["b", "c"],
+        requestedLimit: 40) == ["b", "c", "d"],
+      "tail: earlier page dedupes known rows")
+check(TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c", "d"], olderIds: ["c", "d"],
+        requestedLimit: 40) == nil
+      && TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c"], olderIds: [],
+        requestedLimit: 40) == nil
+      && TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c"],
+        olderIds: (0..<41).map { "x\($0)" },
+        requestedLimit: 40) == nil,
+      "tail: stale/empty/oversize page rejected")
+
+
+// #413 review items 2-4: account scope, send intent,
+// submitted-receipt tracking, attachment integrity.
+// A -> B with the same room id is a different scope; the
+// same server spelled with default port / trailing slash /
+// host case is the same scope.
+let scopeA = RoomLogic.roomScope(
+    profileId: "profile-a",
+    baseURL: URL(string: "https://Example.com:443/")!,
+    roomId: "room-1")
+check(scopeA == RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-b",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com:8443")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-2")
+      && RoomLogic.canonicalServer(
+        URL(string: "http://host:80/tw/")!)
+        == "http://host/tw",
+      "room scope: profile+canonical server+room isolation")
+// Delayed ACK: an attachment-only send (original draft
+// empty) must not clear a draft typed during the flight,
+// even when it reads exactly 附件； a newly selected reply
+// (revision moved, even same seq) survives too.
+let attachIntent = RoomLogic.SendIntent(
+    text: "附件", clientMsgId: "msg-1", replyToSeq: 9,
+    mentions: [], fileIds: ["0123456789abcdef0123456789abcdef"],
+    attachmentIds: [], originalDraft: "", replyRevision: 3)
+check(!attachIntent.shouldClearDraft(currentDraft: "附件")
+      && attachIntent.shouldClearDraft(currentDraft: "")
+      && !attachIntent.shouldClearDraft(currentDraft: "新草稿")
+      && attachIntent.shouldClearReply(currentSeq: 9,
+                                       currentRevision: 3)
+      && !attachIntent.shouldClearReply(currentSeq: 9,
+                                        currentRevision: 4)
+      && !attachIntent.shouldClearReply(currentSeq: 10,
+                                        currentRevision: 3)
+      && !attachIntent.shouldClearReply(currentSeq: nil,
+                                        currentRevision: 4),
+      "room intent: delayed ACK keeps new draft and reply")
+// Response-lost retry: identical fields reuse the same
+// client_msg_id; any change is a new intent.
+check(attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 9,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件2", mentions: [], replyToSeq: 9,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 10,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 9,
+        fileIds: []),
+      "room intent: same-key retry only for identical intent")
+// Upload attempts: disappear/reopen mints a new attempt; a
+// stale completion cannot finish/clear the newer attempt.
+var attemptGate = RoomLogic.UploadAttemptGate()
+let uploadId = UUID()
+let attempt1 = attemptGate.begin(uploadId)!
+check(attemptGate.begin(uploadId) == nil
+      && attemptGate.isCurrent(uploadId, attempt1),
+      "room upload: one attempt per attachment")
+attemptGate.cancelAll()
+let attempt2 = attemptGate.begin(uploadId)!
+check(attempt1 != attempt2
+      && !attemptGate.finish(uploadId, attempt1)
+      && attemptGate.isCurrent(uploadId, attempt2)
+      && attemptGate.finish(uploadId, attempt2)
+      && attemptGate.activeCount == 0,
+      "room upload: stale finish never clears newer attempt")
+// Poll coalescing: overlapping send/timer polls collapse
+// into one rerun; idle finish is fully idle.
+var coalescer = RoomLogic.PollCoalescer()
+check(coalescer.begin() && !coalescer.begin()
+      && !coalescer.begin() && coalescer.finish()
+      && !coalescer.finish() && coalescer.begin()
+      && !coalescer.finish(),
+      "room poll: overlapping polls coalesce to one rerun")
+check(RoomLogic.initialLoadBackoff(attempt: 0) == 3
+      && RoomLogic.initialLoadBackoff(attempt: 1) == 6
+      && RoomLogic.initialLoadBackoff(attempt: 2) == 12
+      && RoomLogic.initialLoadBackoff(attempt: 3) == 24
+      && RoomLogic.initialLoadBackoff(attempt: 9) == 30,
+      "room load: initial retry backoff capped")
+// Submitted -> started_at without a new message or reopen:
+// the tracker dues the seq, acceptance stops tracking, and
+// an idle (fully receipted) room dues nothing.
+func submittedRow(_ seq: Int, startedAt: Double? = nil,
+                  createdAt: String? = "1700000000")
+    -> RoomMessage {
+    RoomMessage(seq: seq, createdAt: createdAt, deliveries: [
+        RoomDelivery(memberRef: "%1", state: "submitted",
+                     startedAt: startedAt)])
+}
+var tracker = RoomLogic.SubmittedReceiptTracker()
+tracker.observe([submittedRow(41)], now: 1_700_000_010)
+check(tracker.trackedSeqs == [41]
+      && tracker.dueSeqs(now: 1_700_000_010).isEmpty
+      && tracker.dueSeqs(now: 1_700_000_014) == [41],
+      "room receipt: submitted tracked, due after backoff")
+tracker.markPolled([41], now: 1_700_000_014)
+check(tracker.dueSeqs(now: 1_700_000_016).isEmpty
+      && tracker.dueSeqs(now: 1_700_000_018) == [41],
+      "room receipt: refresh backs off between polls")
+let acceptedRow = submittedRow(41, startedAt: 1_700_000_020)
+tracker.observe([acceptedRow], now: 1_700_000_020)
+check(tracker.isEmpty
+      && tracker.dueSeqs(now: 1_700_100_000).isEmpty
+      && RoomLogic.deliveryLabel(acceptedRow.deliveries)
+        == "已提交 1/1 · 已接单 1",
+      "room receipt: started_at stops tracking, label接单")
+// Old submitted rows are bounded out, capacity evicts the
+// oldest, and rows absent from a page stay tracked.
+var oldTracker = RoomLogic.SubmittedReceiptTracker()
+oldTracker.observe([submittedRow(1)], now: 1_700_000_000 + 3 * 3600)
+check(oldTracker.isEmpty,
+      "room receipt: old submitted rows not tracked")
+var capTracker = RoomLogic.SubmittedReceiptTracker()
+capTracker.observe(
+    (1...60).map {
+        submittedRow($0, createdAt: "\(1_700_000_000 + $0)")
+    }, now: 1_700_000_100)
+check(capTracker.trackedSeqs.count
+        == RoomLogic.SubmittedReceiptTracker.capacity
+      && capTracker.trackedSeqs.first == 11,
+      "room receipt: tracker capacity evicts oldest")
+capTracker.observe([roomMsg(999)], now: 1_700_000_101)
+check(capTracker.trackedSeqs.count
+        == RoomLogic.SubmittedReceiptTracker.capacity,
+      "room receipt: absent rows stay tracked")
+// Attachment integrity: valid 32-hex id + exact size +
+// matching SHA-256 only; empty/oversized import gates.
+let goodReceipt = RoomAttachment(
+    id: "0123456789abcdef0123456789abcdef", name: "a.bin",
+    size: 3, sha256: "ABCDEF")
+check(RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 3,
+        expectedSHA256: "abcdef") == .ok
+      && RoomLogic.validateReceipt(
+        RoomAttachment(id: "", size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        RoomAttachment(id: "xyz", size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdefg",
+            size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 4,
+        expectedSHA256: "abcdef") == .sizeMismatch
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdef",
+            size: nil, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .sizeMismatch
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdef",
+            size: 3, sha256: nil),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .missingDigest
+      && RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 3,
+        expectedSHA256: "000000") == .digestMismatch,
+      "room attachment: receipt id/size/sha all required")
+check(RoomLogic.isValidRoomFileId(
+        "0123456789ABCDEF0123456789abcdef")
+      && !RoomLogic.isValidRoomFileId("")
+      && RoomLogic.sendableFileIds(
+        ["0123456789abcdef0123456789abcdef",
+         "0123456789abcdef0123456789abcdef"])
+        == ["0123456789abcdef0123456789abcdef"]
+      && RoomLogic.sendableFileIds(["bad-id"]) == nil
+      && RoomLogic.sendableFileIds([]) == [],
+      "room attachment: invalid ids never sent, dedupe kept")
+check(RoomLogic.downloadMatchesMetadata(
+        size: 3, sha256: "abcdef", byteCount: 3,
+        digest: "ABCDEF")
+      && !RoomLogic.downloadMatchesMetadata(
+        size: 3, sha256: "abcdef", byteCount: 4,
+        digest: "abcdef")
+      && !RoomLogic.downloadMatchesMetadata(
+        size: nil, sha256: "abcdef", byteCount: 3,
+        digest: nil)
+      && RoomLogic.downloadMatchesMetadata(
+        size: nil, sha256: nil, byteCount: 3, digest: nil),
+      "room attachment: download verified vs metadata")
+check(RoomLogic.importDecision(size: 0, existingCount: 0)
+        == .ok
+      && RoomLogic.importDecision(
+        size: RoomLogic.maxUploadBytes, existingCount: 7)
+        == .ok
+      && RoomLogic.importDecision(
+        size: RoomLogic.maxUploadBytes + 1, existingCount: 0)
+        == .oversized
+      && RoomLogic.importDecision(size: 1, existingCount: 8)
+        == .tooMany
+      && RoomLogic.maxConcurrentUploads == 2,
+      "room attachment: empty ok, oversized/count gated")
+
+// 15. Collaboration panel (#224 review): safe numbers,
+//     identity/generation gate with delayed responses,
+//     host-prefix labels, global route, empty labels,
+//     mixed timestamps, large histories.
+check(AgentsPanelLogic.numberText(1e30) == "1e+30",
+      "agents: 1e30 formats without trapping")
+check(AgentsPanelLogic.numberText(-1e30) == "-1e+30",
+      "agents: -1e30 formats without trapping")
+check(AgentsPanelLogic.numberText(42) == "42"
+      && AgentsPanelLogic.numberText(-7) == "-7"
+      && AgentsPanelLogic.numberText(1.5) == "1.5",
+      "agents: ordinary numbers exact")
+check(AgentsPanelLogic.numberText(9_223_372_036_854_775_808.0)
+        == "9223372036854775808",
+      "agents: 2^63 uses UInt64, not a trapping Int")
+check(AgentsPanelLogic.durationText(1e30) == "1e+30s",
+      "agents: huge duration formats without trapping")
+check(AgentsPanelLogic.durationText(9.94) == "9.9s"
+      && AgentsPanelLogic.durationText(61.6) == "62s"
+      && AgentsPanelLogic.durationText(0) == nil
+      && AgentsPanelLogic.durationText(-3) == nil
+      && AgentsPanelLogic.durationText(.infinity) == nil
+      && AgentsPanelLogic.durationText(.nan) == nil
+      && AgentsPanelLogic.durationText(nil) == nil,
+      "agents: duration bounds")
+func rawJSON(_ json: String) -> String {
+    try! JSONDecoder().decode(RawJSONText.self,
+                              from: Data(json.utf8)).text
+}
+check(rawJSON(#"{"n":1e30}"#) == "n: 1e+30",
+      "agents: receipt {n:1e30} decodes safely")
+check(rawJSON(#"{"n":9223372036854775807}"#)
+        == "n: 9223372036854775807",
+      "agents: receipt Int64 max keeps every digit")
+check(rawJSON(#"{"n":-9223372036854775808}"#)
+        == "n: -9223372036854775808",
+      "agents: receipt Int64 min keeps every digit")
+check(rawJSON(#"{"n":18446744073709551615}"#)
+        == "n: 18446744073709551615",
+      "agents: receipt UInt64 max keeps every digit")
+check(rawJSON(#"{"n":1.5,"ok":true,"items":[1,2]}"#)
+        == "items: [1, 2]\nn: 1.5\nok: true",
+      "agents: receipt mixed payload renders")
+check(rawJSON(#"{"n":1e400}"#).hasPrefix("n: "),
+      "agents: overflow exponent never traps")
+
+// Delayed responses: A begins, B supersedes, A's late
+// success/error writes are dropped; A again is fresh and
+// the first A's ticket stays dead. Duplicate begin for
+// the in-flight identity is refused (no overlap).
+func agentsIdentity(_ pane: String?, _ segment: String,
+                    profile: String = "p1")
+    -> AgentsPanelLogic.Identity {
+    AgentsPanelLogic.Identity(profile: profile, pane: pane,
+                              segment: segment)
+}
+do {
+    var gate = AgentsPanelLogic.Gate()
+    let idA = agentsIdentity("#32", "往来记录")
+    let idB = agentsIdentity("old#32", "往来记录")
+    let ticketA = gate.begin(idA)!
+    check(gate.begin(idA) == nil,
+          "agents gate: duplicate begin refused, no overlap")
+    check(gate.mayWrite(ticketA, cancelled: false,
+                        sceneActive: true, current: idA),
+          "agents gate: current ticket may write")
+    check(!gate.mayWrite(ticketA, cancelled: true,
+                         sceneActive: true, current: idA),
+          "agents gate: cancelled write dropped (AND)")
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: false, current: idA),
+          "agents gate: backgrounded write dropped (AND)")
+    let ticketB = gate.begin(idB)!
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: true, current: idB),
+          "agents gate: delayed A dropped after B begins")
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: delayed A dropped even back on A identity")
+    gate.finish(ticketA)
+    check(gate.mayWrite(ticketB, cancelled: false,
+                        sceneActive: true, current: idB),
+          "agents gate: stale finish does not clear newer ticket")
+    let ticketA2 = gate.begin(idA)!
+    check(ticketA2.generation > ticketB.generation
+          && gate.mayWrite(ticketA2, cancelled: false,
+                           sceneActive: true, current: idA)
+          && !gate.mayWrite(ticketB, cancelled: false,
+                            sceneActive: true, current: idA),
+          "agents gate: A->B->A fetches fresh, B late dropped")
+    gate.invalidateStale(current: idA)
+    check(gate.mayWrite(ticketA2, cancelled: false,
+                        sceneActive: true, current: idA),
+          "agents gate: invalidateStale keeps current ticket")
+    gate.invalidateStale(current: idB)
+    check(!gate.mayWrite(ticketA2, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: invalidateStale kills stale ticket")
+    let ticketSeg = gate.begin(
+        agentsIdentity("#32", "操作"))!
+    check(!gate.mayWrite(ticketSeg, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: segment identity must match")
+    let ticketProfile = gate.begin(
+        agentsIdentity("#32", "操作", profile: "p2"))!
+    check(!gate.mayWrite(ticketSeg, cancelled: false,
+                         sceneActive: true,
+                         current: agentsIdentity("#32", "操作")),
+          "agents gate: profile switch supersedes")
+    _ = ticketProfile
+}
+check(AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: "running", listStatus: "ok"),
+      "agents: running detail refetches on completion")
+check(!AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: "ok", listStatus: "ok")
+      && !AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: nil, listStatus: "ok"),
+      "agents: settled detail not refetched")
+check(AgentsPanelLogic.eventResultText(error: "",
+                                       result: "done")
+        == "done",
+      "agents: empty error never hides a valid result")
+check(AgentsPanelLogic.eventResultText(error: "boom",
+                                       result: "done")
+        == "boom"
+      && AgentsPanelLogic.eventResultText(error: nil,
+                                          result: nil) == "",
+      "agents: event result precedence")
+
+// Host prefix preserved; empty labels fall back.
+check(AgentsPanelLogic.paneLabel(number: 32, prefix: "old",
+                                 title: "t", id: "%9")
+        == "old#32",
+      "agents: host prefix preserved old#32")
+check(AgentsPanelLogic.paneLabel(number: 32, prefix: "",
+                                 title: "t", id: "%9") == "#32"
+      && AgentsPanelLogic.paneLabel(number: 32, prefix: nil,
+                                    title: "t", id: "%9")
+            == "#32",
+      "agents: local pane stays #32")
+check(AgentsPanelLogic.paneLabel(number: nil, prefix: "old",
+                                 title: "  ", id: "%9") == "%9",
+      "agents: empty title falls back to id, never blank")
+check(AgentsPanelLogic.normalizedRef("old#32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("#32") == "#32"
+      && AgentsPanelLogic.normalizedRef("32") == "#32"
+      && AgentsPanelLogic.normalizedRef("@32") == "#32"
+      && AgentsPanelLogic.normalizedRef("old:32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("old/32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("localhost~%9") == "%9"
+      && AgentsPanelLogic.normalizedRef("%9") == "%9",
+      "agents: ref normalization keeps old#32 distinct")
+check(AgentsPanelLogic.firstLabel([nil, "", "  ", "x"]) == "x"
+      && AgentsPanelLogic.firstLabel([nil, ""]) == nil,
+      "agents: empty peer labels treated as absent")
+
+// Global history: actual parent -> child, never 当前会话.
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: false, paneId: nil,
+        meLabel: nil, peerLabel: "old#32",
+        parentLabel: "#7", childLabel: "old#32")
+        == "#7 → old#32",
+      "agents: global history shows parent -> child")
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: true, paneId: nil,
+        meLabel: "当前会话", peerLabel: nil,
+        parentLabel: "", childLabel: nil)
+        == "外部调用 → 外部调用",
+      "agents: global empty labels never fabricate a session")
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: true, paneId: "%1",
+        meLabel: "#32", peerLabel: "old#32",
+        parentLabel: "old#32", childLabel: "#32")
+        == "old#32 → #32",
+      "agents: scoped incoming route keeps prefix")
+check(AgentsPanelLogic.routeText(
+        historyMode: false, incoming: false, paneId: "%1",
+        meLabel: "#32", peerLabel: "",
+        parentLabel: "#32", childLabel: nil)
+        == "子会话 · 外部调用",
+      "agents: partners empty peer falls back")
+
+// Mixed timestamps: only sane wall-clock values render.
+let mixedStamps: [Double?] = [nil, -1, 0, 1_700_000_000,
+                              1e30, .nan, .infinity,
+                              4_102_444_800, 4_102_444_801]
+check(mixedStamps.map(AgentsPanelLogic.saneTimestamp)
+        == [nil, nil, 0, 1_700_000_000, nil, nil, nil,
+            4_102_444_800, nil],
+      "agents: mixed timestamps filtered to sane range")
+
+// Large history: label/route derivation stays exact and
+// the unchanged comparison the poll relies on holds.
+do {
+    let large = (0..<5000).map { index in
+        AgentsPanelLogic.routeText(
+            historyMode: true, incoming: index % 2 == 0,
+            paneId: nil, meLabel: nil, peerLabel: nil,
+            parentLabel: "#\(index)",
+            childLabel: "old#\(index)")
+    }
+    check(large.count == 5000
+          && large.first == "#0 → old#0"
+          && large.last == "#4999 → old#4999"
+          && large == large.map { $0 },
+          "agents: large history routes exact, unchanged equal")
+}
+
+
+
+// ---- #227 review: guest share + transcript cache ----
+// Captured URL sequence: entry (no sig) -> poll (sig) ->
+// post-send refresh (sig); every read capped at 40 on
+// the legacy guest route, never the owner cursor API.
+do {
+    func guestURL(_ signature: String?) -> String {
+        let query = ShareGuestLogic.transcriptQuery(
+            signature: signature)
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "&")
+        return ShareGuestLogic.transcriptPath(slug: "abc")
+            + "?" + query
+    }
+    let sequence = [guestURL(nil), guestURL("rev1"),
+                    guestURL("rev1")]
+    check(sequence == [
+        "/share/abc/api/transcript?limit=40",
+        "/share/abc/api/transcript?limit=40&sig=rev1",
+        "/share/abc/api/transcript?limit=40&sig=rev1"],
+        "guest: captured URLs cap 40 + sig sequence")
+    check(!sequence.joined().contains("before")
+          && !sequence.joined().contains("windowed"),
+          "guest: legacy route, no owner cursor params")
+    // Unchanged stub preserves rows; permissions still
+    // apply (decision), source change clears.
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: nil,
+            unchanged: true) == .preserveRows,
+          "guest: unchanged preserves rows")
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s1",
+            unchanged: false) == .replace,
+          "guest: same source replaces")
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s2",
+            unchanged: false) == .clearSourceChanged,
+          "guest: source change clears")
+    check(ShareGuestLogic.isRevocation(status: 403)
+          && ShareGuestLogic.isRevocation(status: 409)
+          && !ShareGuestLogic.isRevocation(status: 500)
+          && !ShareGuestLogic.isRevocation(status: nil),
+          "guest: revocation statuses clear, 500 keeps")
+}
+
+// Late A error after B loaded: generation gate discards
+// success and failure alike; baseline reset invalidates
+// an in-flight older poll.
+do {
+    var gate = GenerationGate()
+    let genA = gate.begin()          // session A loadEarlier
+    let genB = gate.begin()          // session B lands
+    check(!gate.isCurrent(genA) && gate.isCurrent(genB),
+          "gate: late A completion is stale after B")
+    gate.invalidate()                // baseline reset
+    check(!gate.isCurrent(genB),
+          "gate: reset invalidates in-flight poll")
+}
+
+// Out-of-order saves / purge: generations minted at
+// adoption; only the newest executes, purge kills all
+// previously minted saves.
+do {
+    var gate = GenerationGate()
+    let save1 = gate.begin()
+    let save2 = gate.begin()
+    check(!gate.isCurrent(save1) && gate.isCurrent(save2),
+          "cache: out-of-order older save drops itself")
+    gate.invalidate()                // purge
+    check(!gate.isCurrent(save2),
+          "cache: purge drops queued save")
+    let save3 = gate.begin()
+    check(gate.isCurrent(save3),
+          "cache: post-purge save is current")
+}
+
+// Reused pane: pid/host mismatch rejects the seed;
+// missing fields on one side do not.
+do {
+    let cached = ["host": "h1", "panePid": "111",
+                  "command": "claude", "nativeSession": "s1"]
+    check(TranscriptCacheLogic.identityMatches(
+            cached: cached,
+            current: ["host": "h1", "panePid": "111",
+                      "command": "claude",
+                      "nativeSession": ""]),
+          "cache: same pane identity seeds")
+    check(!TranscriptCacheLogic.identityMatches(
+            cached: cached,
+            current: ["host": "h1", "panePid": "222",
+                      "command": "claude",
+                      "nativeSession": ""]),
+          "cache: reused pane pid rejects seed")
+    check(!TranscriptCacheLogic.identityMatches(
+            cached: cached,
+            current: ["host": "h2", "panePid": "111",
+                      "command": "claude",
+                      "nativeSession": ""]),
+          "cache: different host rejects seed")
+}
+
+// Oversized-file preflight + envelope accounting.
+do {
+    check(TranscriptCacheLogic.shouldDeleteUnread(
+            fileBytes: 256 * 1024 + 1, ageSeconds: 0),
+          "cache: oversized envelope deleted unread")
+    check(!TranscriptCacheLogic.shouldDeleteUnread(
+            fileBytes: 256 * 1024, ageSeconds: 60),
+          "cache: at-cap fresh envelope kept")
+    check(TranscriptCacheLogic.shouldDeleteUnread(
+            fileBytes: 100,
+            ageSeconds: 8 * 24 * 3600),
+          "cache: expired envelope deleted unread")
+    check(TranscriptCacheLogic.envelopeFits(
+            payloadBytes: 128 * 1024),
+          "cache: 128 KiB payload envelope fits 256 KiB")
+    check(!TranscriptCacheLogic.envelopeFits(
+            payloadBytes: 128 * 1024 + 1),
+          "cache: payload over 128 KiB refused")
+    check(TranscriptCacheLogic.containsInlineBinary(
+            "img data:image/png;base64,iVBOR")
+          && !TranscriptCacheLogic.containsInlineBinary(
+            "plain ;base64, mention"),
+          "cache: inline binary detected, prose kept")
+}
+
+// Aggregate eviction across profiles: 70 files from two
+// profiles -> oldest evicted regardless of profile until
+// 64 files / 8 MiB; the kept (just-written) file stays.
+do {
+    let now = 1_800_000_000.0
+    var entries: [TranscriptCacheLogic.Entry] = []
+    for i in 0..<70 {
+        entries.append(.init(
+            name: (i % 2 == 0 ? "profA-" : "profB-")
+                + "\(i).json",
+            bytes: 100 * 1024,
+            modifiedAt: now - Double(70 - i) * 60))
+    }
+    let plan = TranscriptCacheLogic.evictionPlan(
+        entries: entries, now: now, keeping: "profB-69.json")
+    check(plan.count == 6
+          && plan.contains("profA-0.json")
+          && plan.contains("profB-5.json")
+          && !plan.contains("profB-69.json"),
+          "cache: aggregate LRU evicts across profiles")
+    // Byte bound: 40 x 256 KiB (each at the envelope
+    // cap, so none is oversize-doomed) -> evict the
+    // oldest 8, leaving exactly 8 MiB.
+    let big = (0..<40).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "p%02d.json", i),
+            bytes: 256 * 1024,
+            modifiedAt: now - Double(40 - i) * 60)
+    }
+    let bigPlan = TranscriptCacheLogic.evictionPlan(
+        entries: big, now: now)
+    check(bigPlan == (0..<8).map {
+            String(format: "p%02d.json", $0) },
+          "cache: aggregate 8 MiB bound evicts oldest")
+    // Expired/oversize go first even when newest.
+    let mixed = [
+        TranscriptCacheLogic.Entry(
+            name: "fresh.json", bytes: 1000,
+            modifiedAt: now),
+        TranscriptCacheLogic.Entry(
+            name: "huge.json", bytes: 300 * 1024,
+            modifiedAt: now),
+        TranscriptCacheLogic.Entry(
+            name: "old.json", bytes: 1000,
+            modifiedAt: now - 8 * 24 * 3600),
+    ]
+    let mixedPlan = TranscriptCacheLogic.evictionPlan(
+        entries: mixed, now: now)
+    check(Set(mixedPlan) == ["huge.json", "old.json"],
+          "cache: expired/oversize evicted first")
+}
+
+// #227 follow-up 1: logout epoch. A save minted before
+// clearAll and suspended in the writer queue (or still
+// encoding) is stale when it finally runs; a save
+// minted after clearAll for the same key is current
+// and the old generation never collides with it.
+do {
+    var writeGate = TranscriptCacheLogic.WriteGate()
+    let suspended = writeGate.mint(key: "profA:transcript:%1")
+    let otherPane = writeGate.mint(key: "profA:transcript:%2")
+    check(writeGate.isCurrent(key: "profA:transcript:%1",
+                              generation: suspended),
+          "cache: save current before clearAll")
+    writeGate.invalidateAll()        // clearAll epoch bump
+    check(!writeGate.isCurrent(key: "profA:transcript:%1",
+                               generation: suspended)
+          && !writeGate.isCurrent(key: "profA:transcript:%2",
+                                  generation: otherPane),
+          "cache: suspended save dropped after clearAll")
+    let relogin = writeGate.mint(key: "profA:transcript:%1")
+    check(writeGate.isCurrent(key: "profA:transcript:%1",
+                              generation: relogin)
+          && !writeGate.isCurrent(key: "profA:transcript:%1",
+                                  generation: suspended)
+          && relogin != suspended,
+          "cache: post-clearAll save current, old never revives")
+}
+
+// #227 follow-up 2: same-slug overlapping refreshes.
+// Poll, manual and post-send refreshes share one share
+// generation; per-request tickets decide, so a late
+// older response/revocation cannot restore stale
+// rows/permissions over the newest refresh.
+do {
+    var shareGate = GenerationGate()
+    _ = shareGate.begin()            // connect
+    var refreshGate = GenerationGate()
+    let poll = refreshGate.begin()
+    let manual = refreshGate.begin()
+    check(!refreshGate.isCurrent(poll)
+          && refreshGate.isCurrent(manual),
+          "guest: stale same-slug poll ticket dropped")
+    let postSend = refreshGate.begin()
+    check(!refreshGate.isCurrent(manual)
+          && refreshGate.isCurrent(postSend),
+          "guest: post-send ticket supersedes manual")
+    refreshGate.invalidate()         // clearShareState
+    check(!refreshGate.isCurrent(postSend),
+          "guest: clear invalidates in-flight refresh")
+    // Unchanged stub naming a NEW session clears; the
+    // source check runs before preserveRows.
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s2",
+            unchanged: true) == .clearSourceChanged,
+          "guest: unchanged + new session clears")
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s1",
+            unchanged: true) == .preserveRows,
+          "guest: unchanged + same session preserves")
+}
+
+// #227 follow-up 3: eviction when `keeping` sorts
+// oldest / timestamps are equal / clock rolled back.
+// The kept entry counts toward the caps but never
+// stops eviction of the other candidates.
+do {
+    let now = 1_800_000_000.0
+    // Equal timestamps, keeping first by name tie-break.
+    let equal = (0..<70).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "f%02d.json", i),
+            bytes: 1000, modifiedAt: now)
+    }
+    let equalPlan = TranscriptCacheLogic.evictionPlan(
+        entries: equal, now: now, keeping: "f00.json")
+    check(equalPlan.count == 6
+          && !equalPlan.contains("f00.json")
+          && equal.count - equalPlan.count
+            == TranscriptCacheLogic.maxFiles,
+          "cache: equal timestamps evict to file cap")
+    // Keeping is strictly oldest, byte cap still binds:
+    // 41 x 256 KiB, keeping counted, evict 9 others.
+    var oldestKept = [TranscriptCacheLogic.Entry(
+        name: "keeping.json", bytes: 256 * 1024,
+        modifiedAt: now - 3600)]
+    oldestKept += (0..<40).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "p%02d.json", i),
+            bytes: 256 * 1024,
+            modifiedAt: now - Double(40 - i) * 60)
+    }
+    let oldestPlan = TranscriptCacheLogic.evictionPlan(
+        entries: oldestKept, now: now,
+        keeping: "keeping.json")
+    check(oldestPlan == (0..<9).map {
+            String(format: "p%02d.json", $0) },
+          "cache: oldest keeping does not block eviction")
+    // Clock rollback: every mtime is in the future
+    // (negative age), equal among themselves.
+    let rolled = (0..<70).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "r%02d.json", i),
+            bytes: 200_000, modifiedAt: now + 86_400)
+    }
+    let rolledPlan = TranscriptCacheLogic.evictionPlan(
+        entries: rolled, now: now, keeping: "r69.json")
+    let rolledSurvivors = rolled.filter {
+        !rolledPlan.contains($0.name)
+    }
+    check(!rolledPlan.contains("r69.json")
+          && rolledSurvivors.count
+            <= TranscriptCacheLogic.maxFiles
+          && rolledSurvivors.reduce(0) { $0 + $1.bytes }
+            <= TranscriptCacheLogic.maxTotalBytes,
+          "cache: clock rollback still reaches hard caps")
+}
+
 
 if failures > 0 {
     print("\(failures) FAILURES")

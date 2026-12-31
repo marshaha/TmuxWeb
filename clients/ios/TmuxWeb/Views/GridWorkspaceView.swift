@@ -636,8 +636,10 @@ private struct GridWorkspaceCell: View {
                         // the stale tail on entry. The loop's
                         // 5s sleep is the retry cadence.
                         if !messages.isEmpty { messages = [] }
-                        OfflineCache.remove(key: OfflineCache
-                            .transcriptKey(paneId: pane.id))
+                        OfflineCache.purgeTranscript(
+                            identity: ChatView.cacheIdentity(
+                                client: client, pane: pane,
+                                session: nil))
                         if !emptySession { emptySession = true }
                         if !chatUnavailable { chatUnavailable = true }
                         if self.error != nil { self.error = nil }

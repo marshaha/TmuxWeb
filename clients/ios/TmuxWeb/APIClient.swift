@@ -218,12 +218,30 @@ final class APIClient {
         return resp.hosts
     }
 
+    /// 0.231.2 windowed contract: live reads are always
+    /// `windowed=1` (server caps the page at 40 and only
+    /// honours sig/since carrying the `page-` tag). An
+    /// earlier page (`before` + `cachedSession`) must
+    /// carry nothing else — the server 422s a cursor
+    /// combined with sig/since/wait/refresh.
     func transcript(pane: Pane, signature: String?, since: String?,
-                    wait: Int = 20, limit: Int = 200) async throws -> TranscriptResponse {
+                    wait: Int = 20,
+                    limit: Int = TailSwitchLogic.initialLimit,
+                    before: String? = nil,
+                    cachedSession: String? = nil) async throws -> TranscriptResponse {
         var q = [URLQueryItem(name: "limit", value: String(limit)),
-                 URLQueryItem(name: "wait", value: String(wait))]
-        if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }
-        if let since { q.append(URLQueryItem(name: "since", value: since)) }
+                 URLQueryItem(name: "windowed", value: "1")]
+        if let before {
+            q.append(URLQueryItem(name: "before", value: before))
+            if let cachedSession {
+                q.append(URLQueryItem(name: "cached_session",
+                                      value: cachedSession))
+            }
+        } else {
+            q.append(URLQueryItem(name: "wait", value: String(wait)))
+            if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }
+            if let since { q.append(URLQueryItem(name: "since", value: since)) }
+        }
         return try await send(try request("/api/panes/\(pane.encodedId)/transcript", query: q))
     }
 
@@ -247,6 +265,14 @@ final class APIClient {
     func paneStatuses() async throws -> [PaneStatus] {
         let resp: PaneStatusResponse = try await send(try request("/api/panes/status"))
         return resp.panes ?? []
+    }
+
+    /// Same sweep with ?sender= so the response also carries
+    /// that pane's outbound relay snapshot (Web refreshPaneStates).
+    func paneStatusSweep(sender: String) async throws -> PaneStatusResponse {
+        try await send(try request(
+            "/api/panes/status",
+            query: [URLQueryItem(name: "sender", value: sender)]))
     }
 
     func prompt(pane: Pane) async throws -> PromptResponse {

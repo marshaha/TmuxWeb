@@ -599,6 +599,7 @@ struct TranscriptResponse: Decodable {
     var incremental: Bool?
     var waiting: Bool?
     var hasMore: Bool?
+    var beforeCursor: String?
     var sessionId: String?
     var longPoll: Bool?
     var provider: String?
@@ -612,6 +613,7 @@ struct TranscriptResponse: Decodable {
     enum CodingKeys: String, CodingKey {
         case messages, signature, unchanged, incremental, waiting, provider, model, resend
         case hasMore = "has_more"
+        case beforeCursor = "before_cursor"
         case sessionId = "session_id"
         case longPoll = "long_poll"
         case waitingSince = "waiting_since"
@@ -627,6 +629,7 @@ struct TranscriptResponse: Decodable {
         incremental = c.flexibleBool(forKey: .incremental)
         waiting = c.flexibleBool(forKey: .waiting)
         hasMore = c.flexibleBool(forKey: .hasMore)
+        beforeCursor = c.flexibleString(forKey: .beforeCursor)
         sessionId = c.flexibleString(forKey: .sessionId)
         longPoll = c.flexibleBool(forKey: .longPoll)
         provider = c.flexibleString(forKey: .provider)
@@ -752,9 +755,13 @@ enum PaneActivity: Equatable {
 struct PaneStatusResponse: Decodable {
     var observedAt: Double?
     var panes: [PaneStatus]?
+    /// Status-only outbound relay calls for ?sender= (Web
+    /// showOutbound): includes calls that never enter
+    /// relay-history, e.g. plugin asks.
+    var outbound: [RelayCall]?
 
     enum CodingKeys: String, CodingKey {
-        case panes
+        case panes, outbound
         case observedAt = "observed_at"
     }
 
@@ -762,6 +769,7 @@ struct PaneStatusResponse: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         observedAt = c.flexibleDouble(forKey: .observedAt)
         panes = try? c.decode([PaneStatus].self, forKey: .panes)
+        outbound = try? c.decode([RelayCall].self, forKey: .outbound)
     }
 }
 

@@ -21,7 +21,12 @@ import Foundation
 // reports ready without a model route. Older servers omit both
 // fields, which decodes as model + no target.
 //   POST /api/translate/models   {custom, url, key} -> {models: [String]}
-//   POST /api/translate          {revision, tone, target, text} -> {text}
+//   POST /api/translate          {revision, tone, target, text,
+//                                 source?, session?} -> {text}
+//        Room text (web roomText) sends source "room:<roomId>"
+//        and session "<roomId>" so it is scoped to the room,
+//        never to an adjacent pane's per-chat overrides; plain
+//        chat sends omit both keys.
 //
 // chatKey is JSON.stringify([paneId, session || "pid:" + panePid]) exactly
 // as the web console builds it, so per-chat overrides sync across devices.
@@ -458,13 +463,20 @@ extension APIClient {
         var sourceLabel: String?
     }
 
+    /// `source`/`session` scope the request server-side
+    /// (room text: "room:<roomId>" / "<roomId>"); nil (or
+    /// empty) omits the key, preserving the plain-chat body.
     func translateText(revision: String, tone: String, target: String,
-                       text: String) async throws -> TranslateResult {
+                       text: String, source: String? = nil,
+                       session: String? = nil)
+        async throws -> TranslateResult {
         struct Body: Encodable {
             var revision: String
             var tone: String
             var target: String
             var text: String
+            var source: String?
+            var session: String?
         }
         struct Response: Decodable {
             var text: String?
@@ -476,7 +488,11 @@ extension APIClient {
         let response: Response = try await translateSend(try translateRequest(
             "/api/translate", method: "POST",
             body: Body(revision: revision, tone: tone, target: target,
-                       text: text), timeout: 150))
+                       text: text,
+                       source: source?.isEmpty == false ? source : nil,
+                       session: session?.isEmpty == false
+                           ? session : nil),
+            timeout: 150))
         let providers = ["microsoft": "Microsoft", "google": "Google",
                          "google2": "Google2", "yandexfree": "Yandex Free",
                          "deeplfree": "DeepL Free"]

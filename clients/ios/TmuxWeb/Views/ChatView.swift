@@ -165,16 +165,55 @@ struct ChatView: View {
         self.pane = pane
         self.immersive = immersive
         _toolRequest = toolRequest
-        let cached = OfflineCache.cachedTranscript(paneId: pane.id)
+        let cached = OfflineCache.cachedTranscript(
+            identity: Self.cacheIdentity(client: client,
+                                         pane: pane,
+                                         session: nil))
         _messages = State(initialValue: cached?.messages ?? [])
         _hasMore = State(initialValue: cached?.hasMore ?? false)
+        _beforeCursor = State(initialValue: cached?.beforeCursor)
+        _transcriptSessionId = State(initialValue: cached?.sessionId)
         _providerName = State(initialValue: cached?.provider)
         _modelName = State(initialValue: cached?.model)
         _skills = State(initialValue: OfflineCache.cachedSkills(paneId: pane.id)?.allSuggestions ?? [])
         _translateStore = StateObject(wrappedValue: TranslationStore(api: client))
     }
 
+    /// Explicit cache identity: profile/server scope the
+    /// file; host/pane/native-session + reuse fingerprint
+    /// validate seeds and gate writes.
+    static func cacheIdentity(
+        client: APIClient, pane: Pane,
+        session: String?) -> OfflineCache.TranscriptIdentity {
+        OfflineCache.TranscriptIdentity(
+            profileId: client.config.profileId,
+            server: client.config.baseURL.absoluteString,
+            hostId: pane.hostId ?? "",
+            paneId: pane.id,
+            sessionId: session,
+            fingerprint: [
+                "host": pane.hostId ?? "",
+                "panePid": pane.panePid ?? "",
+                "tmuxSession": pane.session ?? "",
+                "window": pane.window ?? "",
+                "command": pane.command ?? "",
+                "provider": pane.provider ?? "",
+                "nativeSession": session ?? "",
+            ])
+    }
+
+    private func cacheIdentity(
+        session: String?) -> OfflineCache.TranscriptIdentity {
+        Self.cacheIdentity(client: client, pane: pane,
+                           session: session)
+    }
+
     @State private var messages: [ChatMessage] = []
+    /// Bumped on session rotation and baseline resets:
+    /// any poll/loadEarlier completion minted under an
+    /// older generation is discarded before state writes.
+    @State private var transcriptGeneration = 0
+    @State private var liveTailLanded = false
     @State private var toolSteps: ToolSteps?
     @State private var toolStepsExpanded = false
     @State private var signature: String?
@@ -265,6 +304,9 @@ struct ChatView: View {
     /// Local optimistic bubbles merged with this pane's
     /// direct-translate bubbles in submission order (web's
     /// single pendingMessages map). Both lists are tiny.
+    private var directBubbleCount: Int {
+        directStore.bubblesByPane[pane.id]?.count ?? 0
+    }
     private var displayedOptimistic: [OptimisticMessage] {
         let direct = directStore.bubbles(paneId: pane.id)
         if direct.isEmpty { return optimistic }
@@ -273,8 +315,10 @@ struct ChatView: View {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
-    // History paging / scroll anchoring.
-    @State private var limit = 200
+    // History paging / scroll anchoring. Live reads are
+    // always the 40-row windowed tail; earlier pages use
+    // the server before_cursor (0.231.2 contract).
+    @State private var beforeCursor: String?
     @State private var hasMore = false
     @State private var loadingEarlier = false
     /// Anchor being restored after load-earlier; while set,
@@ -390,9 +434,45 @@ struct ChatView: View {
 
     // Relay sender ledger woven into the timeline.
     @State private var relayCalls: [RelayCall] = []
+    /// Status-only outbound snapshot (Web outboundSnapshot),
+    /// merged into the timeline by RelayTimeline.merge.
+    @State private var outboundCalls: [RelayCall] = []
+    @State private var unplacedExpanded = false
     @State private var relayRevision = ""
     @State private var transcriptSessionId: String?
     @State private var relayLedgerKey = ""
+    /// Account+pane+native-session scope for relay state.
+    /// A scope change invalidates calls and the disclosure
+    /// and bumps the generation so delayed sweep/ledger
+    /// responses from the old scope are discarded.
+    @State private var relayGate = RelayScopeGate()
+    private var relayScope: String {
+        "\(client.config.profileId)|\(client.config.baseURL.absoluteString)"
+            + "|\(pane.id)|\(transcriptSessionId ?? "")"
+    }
+    /// Combined visible rows (timeline + ledger + unplaced
+    /// + pending) stay within RelayTimeline.visibleLimit.
+    /// Computed outside `body`: the generic merge inside the
+    /// view builder pushed ChatView past the compiler's
+    /// type-check budget.
+    private var relayMerged: (items: [ChatTimelineItem],
+                              unplaced: [RelayCall],
+                              pending: [OptimisticMessage]) {
+        let pending = Array(displayedOptimistic.suffix(
+            RelayTimeline.visibleLimit))
+        let merged = RelayTimeline.merge(
+            messages: displayedMessages, history: relayCalls,
+            outbound: outboundCalls, pendingCount: pending.count)
+        return (merged.items, merged.unplaced, pending)
+    }
+    private func syncRelayScope() {
+        guard relayGate.enter(relayScope) else { return }
+        if !relayCalls.isEmpty { relayCalls = [] }
+        if !outboundCalls.isEmpty { outboundCalls = [] }
+        if unplacedExpanded { unplacedExpanded = false }
+        relayRevision = ""
+        relayLedgerKey = ""
+    }
 
     /// Frames of horizontal chip/key rows, so double-tap
     /// scroll zones never fire from those interactive rows.
@@ -732,9 +812,96 @@ struct ChatView: View {
         }
     }
 
-    var body: some View {
-        PerfProbe.body("chat")
-        return ScrollViewReader { proxy in
+    /// Transcript rows (messages + relay ledger + unplaced
+    /// receipts + pending bubbles). Split out of `body`:
+    /// the whole-body expression exceeded the compiler's
+    /// type-check budget once the relay merge joined it.
+    @ViewBuilder
+    private var timelineRows: some View {
+        let hitIds = searchHitIds
+        let pieces = searchPieces
+        let currentHit = currentSearchHitId
+        let relayMerged = self.relayMerged
+        ForEach(relayMerged.items) { item in
+            switch item {
+            case .message(let message):
+                MessageRow(client: client, pane: pane, message: message,
+                           highlighted: hitIds.contains(message.id),
+                           highlightPieces: hitIds.contains(message.id)
+                               ? pieces : [],
+                           highlightStrong: message.id == currentHit,
+                           onEdit: { draft = $0 },
+                           onQuote: { insertQuote($0) },
+                           translation: replyTranslations[message.id],
+                           translationSource: replyTranslationSources[message.id],
+                           translationHidden: replyTranslationHidden.contains(message.id),
+                           translationBusy: translatingReplies.contains(message.id),
+                           translationView: translateEffective.view,
+                           sentOriginal: originalsByMessage[message.id],
+                           sentView: translateEffective.sentView,
+                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
+                           onTranslate: { toggleReplyTranslation(message) },
+                           onWidgetTap: { widgetTap(text: $0) },
+                           onWidgetSuccess: {
+                               widgetTapSucceeded(token: $0)
+                           },
+                           onWidgetFailure: {
+                               widgetTapFailed(token: $0,
+                                               message: $1)
+                           })
+                    // Typing mutates `draft` on this
+                    // view, re-running body per
+                    // keystroke; equatable rows skip
+                    // re-rendering unchanged messages
+                    // (Markdown + UITextView blocks).
+                    .equatable()
+                    .id(message.id)
+                    .onAppear {
+                        visibleBox.ids.insert(message.id)
+                    }
+                    .onDisappear {
+                        visibleBox.ids.remove(message.id)
+                    }
+            case .relay(let call):
+                RelayLedgerCard(client: client, pane: pane, call: call)
+                    .id(item.id)
+            }
+        }
+        if !relayMerged.unplaced.isEmpty {
+            let waiting = relayMerged.unplaced
+                .filter(RelayTimeline.awaiting).count
+            DisclosureGroup(
+                isExpanded: $unplacedExpanded) {
+                ForEach(relayMerged.unplaced) { call in
+                    RelayLedgerCard(client: client,
+                                    pane: pane, call: call)
+                        .id("unplaced:\(call.id)")
+                }
+            } label: {
+                Text("其他协作记录 · \(relayMerged.unplaced.count)"
+                     + (waiting > 0 ? " · \(waiting) 待处理" : ""))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+        }
+        ForEach(relayMerged.pending) { bubble in
+            OptimisticRow(
+                bubble: bubble,
+                onResend: { resendBubble(bubble) },
+                onRemove: bubble.direct == nil ? nil : {
+                    directStore.remove(
+                        paneId: pane.id, id: bubble.id)
+                })
+            .id(bubble.id.uuidString)
+        }
+    }
+
+    /// Scroll content split from `body` modifier chain:
+    /// one expression for both exceeded the compiler
+    /// type-check budget (also on main).
+    private var chatScroll: some View {
+        ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
                 GeometryReader { geo in
@@ -744,7 +911,11 @@ struct ChatView: View {
                         Color.clear.frame(height: 1)
                             .id("chat-top")
                         if hasMore || tailWindow < messages.count {
-                            Button(loadingEarlier ? "加载中…" : "加载更早消息") {
+                            Button(loadingEarlier ? "加载中…"
+                                   : (messages.count >= TailSwitchLogic.maxLimit
+                                      && tailWindow >= messages.count
+                                      ? "只保留最近 \(TailSwitchLogic.maxLimit) 条"
+                                      : "加载更早消息")) {
                                 if tailWindow < messages.count {
                                     // Reveal already-loaded
                                     // history first, anchored
@@ -767,67 +938,12 @@ struct ChatView: View {
                                 }
                             }
                             .font(.caption)
-                            .disabled(loadingEarlier)
+                            .disabled(loadingEarlier
+                                      || (messages.count >= TailSwitchLogic.maxLimit
+                                          && tailWindow >= messages.count))
                             .frame(maxWidth: .infinity)
                         }
-                        let hitIds = searchHitIds
-                        let pieces = searchPieces
-                        let currentHit = currentSearchHitId
-                        ForEach(RelayTimeline.build(messages: displayedMessages, calls: relayCalls)) { item in
-                            switch item {
-                            case .message(let message):
-                                MessageRow(client: client, pane: pane, message: message,
-                                           highlighted: hitIds.contains(message.id),
-                                           highlightPieces: hitIds.contains(message.id)
-                                               ? pieces : [],
-                                           highlightStrong: message.id == currentHit,
-                                           onEdit: { draft = $0 },
-                                           onQuote: { insertQuote($0) },
-                                           translation: replyTranslations[message.id],
-                                           translationSource: replyTranslationSources[message.id],
-                                           translationHidden: replyTranslationHidden.contains(message.id),
-                                           translationBusy: translatingReplies.contains(message.id),
-                                           translationView: translateEffective.view,
-                                           sentOriginal: originalsByMessage[message.id],
-                                           sentView: translateEffective.sentView,
-                                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
-                                           onTranslate: { toggleReplyTranslation(message) },
-                                           onWidgetTap: { widgetTap(text: $0) },
-                                           onWidgetSuccess: {
-                                               widgetTapSucceeded(token: $0)
-                                           },
-                                           onWidgetFailure: {
-                                               widgetTapFailed(token: $0,
-                                                               message: $1)
-                                           })
-                                    // Typing mutates `draft` on this
-                                    // view, re-running body per
-                                    // keystroke; equatable rows skip
-                                    // re-rendering unchanged messages
-                                    // (Markdown + UITextView blocks).
-                                    .equatable()
-                                    .id(message.id)
-                                    .onAppear {
-                                        visibleBox.ids.insert(message.id)
-                                    }
-                                    .onDisappear {
-                                        visibleBox.ids.remove(message.id)
-                                    }
-                            case .relay(let call):
-                                RelayLedgerCard(client: client, pane: pane, call: call)
-                                    .id(item.id)
-                            }
-                        }
-                        ForEach(displayedOptimistic) { bubble in
-                            OptimisticRow(
-                                bubble: bubble,
-                                onResend: { resendBubble(bubble) },
-                                onRemove: bubble.direct == nil ? nil : {
-                                    directStore.remove(
-                                        paneId: pane.id, id: bubble.id)
-                                })
-                            .id(bubble.id.uuidString)
-                        }
+                        timelineRows
                         ForEach(openQuestions) { question in
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "questionmark.circle")
@@ -1052,7 +1168,7 @@ struct ChatView: View {
                     unseenCount = 0
                     if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
-                .onChange(of: directStore.bubblesByPane[pane.id]?.count ?? 0) {
+                .onChange(of: directBubbleCount) {
                     pinnedToBottom = true
                     atBottom = true
                     unseenCount = 0
@@ -1184,6 +1300,11 @@ struct ChatView: View {
                 composer
             }
         }
+    }
+
+    var body: some View {
+        PerfProbe.body("chat")
+        return chatScroll
         .background(Color.twSystemBackground)
         // Keep the trailing bar to two items: this view's toolbar
         // merges with PaneDetailView's … menu, and three loose icons
@@ -1508,6 +1629,7 @@ struct ChatView: View {
         }
         .onChange(of: activity, initial: true) { PerfProbe.context(mode: immersive ? "chatImm" : "chat", activity: activity.label) }
         .onChange(of: transcriptSessionId) {
+            syncRelayScope()
             directStore.updateChatKey(paneId: pane.id,
                                       chatKey: translateChatKey)
         }
@@ -2933,56 +3055,133 @@ struct ChatView: View {
         }
     }
 
-    /// Double the window (200 → 400 → 500) and stay put: the
-    /// previously-first message keeps its place so the user
-    /// can keep scrolling up from where they were, instead of
-    /// being thrown to the last message. The count-change
-    /// bottom-scroll is suppressed while restoring, and the
-    /// anchor scroll repeats after layout settles (a single
-    /// immediate scrollTo races LazyVStack layout and loses).
+    /// Explicit earlier only, cursor-paged (0.231.2):
+    /// one `before` page of at most 40 rows, 500 expanded
+    /// max. State commits only on a validated page; a
+    /// 409/422 cursor means the baseline moved — drop
+    /// cursor+signature so the next poll re-reads the
+    /// live tail as the new baseline, keeping what is on
+    /// screen until it lands. The previously-first
+    /// message keeps its place so the user can keep
+    /// scrolling up from where they were.
     private func loadEarlier(proxy: ScrollViewProxy) async {
         guard hasMore, !loadingEarlier else { return }
         let perfSpan = PerfProbe.begin("loadEarlier"); defer { PerfProbe.end(perfSpan) }
+        guard let cursor = beforeCursor,
+              let session = transcriptSessionId, !session.isEmpty,
+              let pageLimit = TailSwitchLogic.earlierPageLimit(
+                loadedCount: messages.count) else {
+            if liveTailLanded, beforeCursor == nil,
+               messages.count < TailSwitchLogic.maxLimit {
+                // Live tail landed but carried no cursor:
+                // a pre-0.231.2 (legacy) host. Actionable
+                // upgrade hint, never a wider limit guess.
+                error = "服务器未提供历史游标，请将服务器升级到 0.231.2 后重试。"
+            } else if messages.count < TailSwitchLogic.maxLimit {
+                // No cursor yet (first poll still in
+                // flight, or a pre-contract cache seed):
+                // the live tail supplies one.
+                error = "请刷新最近消息后重试。"
+            }
+            return
+        }
+        let generation = transcriptGeneration
         loadingEarlier = true
-        // Anchor by content, not id: server message ids are
-        // window-relative and shift when the limit doubles.
         let anchorMessage = messages.first
         let anchor = anchorMessage?.id
         restoringAnchor = anchor
         atBottom = false
         pinnedToBottom = false
-        limit = min(500, limit * 2)
-        signature = nil
-        if let resp = try? await client.transcriptCaching(
-            pane: pane, signature: nil, since: nil, wait: 0, limit: limit),
-           let full = resp.messages, !full.isEmpty {
-            // An empty page must not wipe the displayed
-            // transcript (same guard as pollLoop).
-            messages = full
-            hasMore = resp.hasMore ?? hasMore
-            signature = resp.signature ?? signature
+        defer {
+            restoringAnchor = nil
+            loadingEarlier = false
+        }
+        do {
+            let resp = try await client.transcriptWindowed(
+                pane: pane, signature: nil, since: nil, wait: 0,
+                limit: pageLimit, before: cursor,
+                cachedSession: session)
+            // Generation gate BEFORE any state write,
+            // success path included: a stale page (session
+            // B already loaded) writes nothing, not even
+            // an error.
+            guard !Task.isCancelled,
+                  transcriptGeneration == generation,
+                  beforeCursor == cursor,
+                  transcriptSessionId == session else {
+                return
+            }
+            guard resp.sessionId == session,
+                  let older = resp.messages,
+                  let mergedIds = TailSwitchLogic.mergedEarlierIds(
+                    currentIds: messages.map(\.id),
+                    olderIds: older.map(\.id),
+                    requestedLimit: pageLimit) else {
+                error = "历史记录已变化，请刷新后重试。"
+                return
+            }
+            let known = Set(messages.map(\.id))
+            var seen = Set<String>()
+            let fresh = older.filter {
+                !known.contains($0.id) && seen.insert($0.id).inserted
+            }
+            let merged = fresh + messages
+            _ = mergedIds
+            messages = merged
+            tailWindow = max(tailWindow, merged.count)
+            beforeCursor = resp.beforeCursor
+            hasMore = resp.hasMore ?? false
+            error = nil
+            AppLog.log("transcript", "earlier pane=\(pane.id) "
+                       + "msgs ->\(merged.count) "
+                       + "hasMore=\(hasMore)")
             let target = anchorMessage.flatMap { old in
-                let prefix = String((old.text ?? "").prefix(40))
-                return full.first {
-                    $0.timestamp == old.timestamp
-                        && $0.role == old.role
-                        && ($0.text ?? "").hasPrefix(prefix)
-                }?.id
+                merged.first { $0.id == old.id }?.id
             } ?? anchor
             if let target {
                 // One scroll after layout settles: repeated
                 // early scrolls drift as lazy rows above the
                 // anchor render and grow.
                 try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled,
+                      transcriptGeneration == generation
+                else { return }
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {
                     proxy.scrollTo(target, anchor: .top)
                 }
             }
+        } catch is CancellationError {
+            return
+        } catch {
+            // Failure path is generation-gated too: a late
+            // error for session A must not clear session
+            // B's cursor/signature or set B's error.
+            guard !Task.isCancelled,
+                  transcriptGeneration == generation,
+                  beforeCursor == cursor,
+                  transcriptSessionId == session else {
+                return
+            }
+            if case let APIError.http(code, _) = error,
+               code == 409 || code == 422 {
+                // Cursor stale / session changed / invalid:
+                // contract requires a new baseline. Keep the
+                // displayed rows; bump the generation so an
+                // in-flight older poll cannot undo the
+                // reset, and let the next poll (signature
+                // cleared) replace them with the live tail.
+                transcriptGeneration += 1
+                beforeCursor = nil
+                signature = nil
+                self.error = "历史记录已变化，请刷新后重试。"
+            } else {
+                self.error = error.localizedDescription
+            }
+            AppLog.log("transcript", "earlier-error pane=\(pane.id) "
+                       + "detail=\(error.localizedDescription)")
         }
-        restoringAnchor = nil
-        loadingEarlier = false
     }
 
     // MARK: - Attachment upload-on-add
@@ -3105,8 +3304,24 @@ struct ChatView: View {
     /// (once per distinct question).
     private func pollAnswerState() async {
         while !Task.isCancelled {
-            if let rows = try? await client.paneStatuses(),
-               let mine = rows.first(where: { $0.id == pane.id }) {
+            syncRelayScope()
+            let scope = relayGate.scope
+            let generation = relayGate.generation
+            if let sweep = try? await client.paneStatusSweep(sender: pane.id),
+               !Task.isCancelled,
+               relayGate.accepts(generation: generation, scope: scope),
+               relayScope == scope {
+                // Sender updates apply even when the sweep
+                // omits this pane's own row; only the
+                // activity/answer state needs `mine`.
+                var outbound = (sweep.outbound ?? [])
+                    .filter { $0.parent == pane.id }
+                for index in outbound.indices {
+                    outbound[index].duration = nil
+                }
+                if outbound != outboundCalls { outboundCalls = outbound }
+                if let mine = (sweep.panes ?? [])
+                    .first(where: { $0.id == pane.id }) {
                 if mine.activity != paneStatus?.activity
                     || mine.wantsAnswer != paneStatus?.wantsAnswer {
                     paneStatus = mine
@@ -3122,6 +3337,7 @@ struct ChatView: View {
                     // and a stale inline card must not linger.
                     if presentedKey != nil, showAnswer { showAnswer = false }
                     presentedKey = nil
+                }
                 }
             }
             try? await Task.sleep(for: .seconds(9))
@@ -3176,17 +3392,35 @@ struct ChatView: View {
     /// revision so the server resends the full call list.
     private func pollRelayLedger() async {
         while !Task.isCancelled {
+            syncRelayScope()
             if let session = transcriptSessionId, !session.isEmpty {
-                let first = messages.first { $0.timestamp != nil }
-                    .flatMap { RelayTimeline.epoch($0.timestamp) } ?? 0
+                let first = messages.lazy
+                    .compactMap { RelayTimeline.epoch($0.timestamp) }
+                    .first ?? 0
                 let key = "\(pane.id)|\(session)|\(first)|\(hasMore)"
                 if key != relayLedgerKey {
                     relayLedgerKey = key
                     relayRevision = ""
                 }
+                let scope = relayGate.scope
+                let generation = relayGate.generation
+                let requestedHasMore = hasMore
                 if let result = try? await client.relayHistory(
                     pane: pane, session: session, first: first,
-                    hasMore: hasMore, revision: relayRevision) {
+                    hasMore: requestedHasMore, revision: relayRevision),
+                   !Task.isCancelled,
+                   relayGate.accepts(generation: generation,
+                                     scope: scope),
+                   relayScope == scope,
+                   transcriptSessionId == session,
+                   hasMore == requestedHasMore,
+                   relayLedgerKey == key,
+                   (messages.lazy
+                       .compactMap { RelayTimeline.epoch($0.timestamp) }
+                       .first ?? 0) == first {
+                    // Late results for a previous account /
+                    // pane / native session (or a moved
+                    // history window) are discarded above.
                     if let revision = result.revision { relayRevision = revision }
                     if let calls = result.calls, calls != relayCalls {
                         relayCalls = calls
@@ -3401,24 +3635,46 @@ struct ChatView: View {
         return "调用工具" + suffix + " · " + hint
     }
 
-    /// Long-poll loop per CONTRACT.md: sig + since + wait.
-    /// Unchanged stubs cost a few dozen bytes; incremental responses
-    /// append; anything else replaces the list.
+    /// Long-poll loop per CONTRACT.md (0.231.2 windowed):
+    /// live reads are the 40-row tail with sig + since +
+    /// wait. Unchanged stubs cost a few dozen bytes;
+    /// incremental responses append (cursor/has_more of
+    /// the tail page must not overwrite the expanded
+    /// history state); a fresh tail retains paged prefix
+    /// rows only on same-session overlap (acceptTail),
+    /// otherwise it replaces the list wholesale.
     private func pollLoop() async {
-        // First read is always a full immediate fetch (Web
-        // needsFullTranscript): the cache seed is only first
-        // paint. Sending since=<cached tail> with wait=20 let
-        // the server long-poll against a stale baseline, so
-        // today's messages arrived late or not at all on entry.
+        // First read is an authoritative tail only (limit=40,
+        // wait=0, no sig/since): a cached bare last ID can be
+        // stale/shifted, and a 200-row full read made switching
+        // to remote panes stall. No automatic widening; earlier
+        // history is explicit cursor paging (loadEarlier).
         var firstRead = true
         while !Task.isCancelled {
+            let pollGeneration = transcriptGeneration
             do {
-                let resp = try await client.transcriptCaching(
+                let resp = try await client.transcriptWindowed(
                     pane: pane,
                     signature: firstRead ? nil : signature,
                     since: firstRead ? nil : messages.last?.id,
-                    wait: firstRead ? 0 : 20, limit: limit)
+                    wait: firstRead ? 0 : 20,
+                    limit: TailSwitchLogic.initialLimit)
+                // A→B→A: this view's task is cancelled on
+                // switch; a late response must not write
+                // state or cache for the new entry. A
+                // baseline reset (loadEarlier 409/422) or
+                // session rotation during the flight also
+                // discards it whole: it must not undo the
+                // reset. The next poll is the new baseline.
+                if Task.isCancelled { return }
+                if transcriptGeneration != pollGeneration {
+                    continue
+                }
                 firstRead = false
+                var adoptedChange = false
+                let priorSession = transcriptSessionId
+                let priorCursor = beforeCursor
+                let priorHasMore = hasMore
                 PerfProbe.mark(resp.unchanged == true ? "pollSame" : "pollNew", value: resp.messages?.count ?? 0)
                 // Guard every assignment: equal-value @State
                 // writes still re-render the whole chat, and
@@ -3428,12 +3684,18 @@ struct ChatView: View {
                 }
                 if let sessionId = resp.sessionId,
                    sessionId != transcriptSessionId {
+                    if transcriptSessionId != nil {
+                        // Rotation: in-flight older work
+                        // (loadEarlier) is now stale.
+                        transcriptGeneration += 1
+                    }
                     transcriptSessionId = sessionId
                 }
                 if let w = resp.waiting, w != waiting { waiting = w }
-                if let hasMore = resp.hasMore, hasMore != self.hasMore {
-                    self.hasMore = hasMore
-                }
+                // has_more/before_cursor commit with the tail
+                // below, never from an unchanged stub or an
+                // incremental slice (both describe the tail
+                // page, not the expanded history).
                 if let provider = resp.provider,
                    provider != providerName { providerName = provider }
                 if let model = resp.model, model != modelName {
@@ -3460,9 +3722,19 @@ struct ChatView: View {
                     // existing row ride this slice (0.176).
                     if let merged = WidgetLogic.mergeIncremental(
                         current: messages, incoming: new) {
+                        let capped = merged.count > TailSwitchLogic.maxLimit
+                            ? Array(merged.suffix(TailSwitchLogic.maxLimit))
+                            : merged
                         AppLog.log("transcript", "incremental pane=\(pane.id) "
-                                   + "msgs \(messages.count)->\(merged.count)")
-                        messages = merged
+                                   + "msgs \(messages.count)->\(capped.count)")
+                        if capped != messages {
+                            messages = capped
+                            adoptedChange = true
+                        }
+                        if capped.count >= TailSwitchLogic.maxLimit,
+                           !hasMore {
+                            hasMore = true
+                        }
                     }
                 } else if let full = resp.messages {
                     if full.isEmpty, !messages.isEmpty,
@@ -3476,30 +3748,69 @@ struct ChatView: View {
                         // empty session arrives as 409 below or
                         // as empty with has_more false.
                     } else {
-                        if full.count != messages.count {
+                        let retain = TailSwitchLogic.retainedPrefixCount(
+                            priorIds: messages.map(\.id),
+                            tailIds: full.map(\.id),
+                            sameSession: resp.sessionId != nil
+                                && resp.sessionId == priorSession,
+                            hasCursor: priorCursor != nil,
+                            tailHasMore: resp.hasMore == true)
+                        let accepted = retain > 0
+                            ? Array(messages.prefix(retain)) + full
+                            : full
+                        if accepted.count != messages.count {
                             AppLog.log("transcript", "full pane=\(pane.id) "
-                                       + "msgs \(messages.count)->\(full.count) "
+                                       + "msgs \(messages.count)->\(accepted.count) "
+                                       + "retain=\(retain) "
                                        + "hasMore=\(resp.hasMore ?? false)")
                         }
-                        if full != messages { messages = full }
+                        if accepted != messages {
+                            messages = accepted
+                            adoptedChange = true
+                        }
+                        liveTailLanded = true
+                        if retain > 0 {
+                            // Paged prefix kept: cursor and
+                            // has_more still describe its
+                            // first row, not the tail's.
+                            if beforeCursor != priorCursor {
+                                beforeCursor = priorCursor
+                            }
+                            if hasMore != priorHasMore {
+                                hasMore = priorHasMore
+                            }
+                        } else {
+                            if beforeCursor != resp.beforeCursor {
+                                beforeCursor = resp.beforeCursor
+                            }
+                            let more = resp.hasMore ?? false
+                            if hasMore != more { hasMore = more }
+                        }
                         emptySession = full.isEmpty
                     }
                 }
                 if !messages.isEmpty { emptySession = false }
-                if resp.unchanged != true, !messages.isEmpty {
-                    // JSON + atomic write off the main thread;
-                    // streaming returns made this per-frame.
-                    let snapshot = messages
-                    let paneId = pane.id
-                    let provider = providerName
-                    let model = modelName
-                    let more = hasMore
-                    Task.detached(priority: .utility) {
-                        OfflineCache.saveTranscriptMessages(
-                            paneId: paneId, messages: snapshot,
-                            provider: provider, model: model,
-                            hasMore: more)
-                    }
+                if adoptedChange, !messages.isEmpty {
+                    // Single serialized, generation-checked
+                    // writer, after validation/merge only:
+                    // unchanged and ignored responses never
+                    // rewrite the cache, and only the last
+                    // 40 rows are captured.
+                    let identity = cacheIdentity(
+                        session: transcriptSessionId)
+                    let generation = OfflineCache
+                        .nextTranscriptGeneration(
+                            identity: identity)
+                    OfflineCache.saveTranscriptTail(
+                        identity: identity,
+                        tail: Array(messages.suffix(
+                            TailSwitchLogic.initialLimit)),
+                        totalCount: messages.count,
+                        provider: providerName,
+                        model: modelName,
+                        hasMore: hasMore,
+                        beforeCursor: beforeCursor,
+                        generation: generation)
                 }
                 reconcileOptimistic()
                 // Widget 生成中 handoff: waiting=true means the
@@ -3525,6 +3836,11 @@ struct ChatView: View {
             } catch is CancellationError {
                 return
             } catch {
+                // A late failure from before a baseline
+                // reset/rotation writes nothing.
+                if transcriptGeneration != pollGeneration {
+                    continue
+                }
                 // Fetch failure (500/network) never clears
                 // displayed messages. If nothing is on screen
                 // yet, fall back to the cached tail (it may
@@ -3552,13 +3868,16 @@ struct ChatView: View {
                         transcriptSessionId = nil
                     }
                     if hasMore { hasMore = false }
+                    if beforeCursor != nil { beforeCursor = nil }
                     if toolSteps != nil { toolSteps = nil }
                     if waiting { waiting = false }
                     if waitingSince != nil { waitingSince = nil }
                     if providerName != nil { providerName = nil }
                     if modelName != nil { modelName = nil }
-                    OfflineCache.remove(
-                        key: OfflineCache.transcriptKey(paneId: pane.id))
+                    transcriptGeneration += 1
+                    OfflineCache.purgeTranscript(
+                        identity: cacheIdentity(
+                            session: transcriptSessionId))
                     if !emptySession { emptySession = true }
                     if self.error != nil { self.error = nil }
                     try? await Task.sleep(for: .seconds(5))
@@ -3577,11 +3896,18 @@ struct ChatView: View {
                 } else {
                     if messages.isEmpty,
                        let cached = OfflineCache.cachedTranscript(
-                           paneId: pane.id),
+                           identity: cacheIdentity(
+                               session: transcriptSessionId)),
                        let cachedMessages = cached.messages,
                        !cachedMessages.isEmpty {
                         messages = cachedMessages
                         hasMore = cached.hasMore ?? hasMore
+                        if transcriptSessionId == nil {
+                            transcriptSessionId = cached.sessionId
+                        }
+                        if beforeCursor == nil {
+                            beforeCursor = cached.beforeCursor
+                        }
                         if providerName == nil {
                             providerName = cached.provider
                         }

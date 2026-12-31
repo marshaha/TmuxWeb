@@ -1095,8 +1095,14 @@ struct MainTabView: View {
                                  currentRoom = nil
                                  lastSurfaceKind = "pane"
                                  setSidebar(true)
+                             },
+                             onOpenMemberChat: { paneId in
+                                 open(paneId, fromRoomId: room.id)
                              })
-                    .id(room.id)
+                    .id(RoomLogic.roomScope(
+                        profileId: client.config.profileId,
+                        baseURL: client.config.baseURL,
+                        roomId: room.id))
             } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
@@ -1459,10 +1465,19 @@ struct MainTabView: View {
         }
     }
 
-    private func open(_ paneId: String) {
+    /// Open a pane by id on the canvas: select() clears any
+    /// room/chat surface. fromRoomId (chatroom member tap)
+    /// guards the async fetch — if the user already left
+    /// that room, the late completion must not yank them
+    /// into the member pane.
+    private func open(_ paneId: String, fromRoomId: String? = nil) {
         Task {
-            if let hosts = try? await client.hosts(refresh: false),
-               let pane = hosts.flatMap({ $0.panes ?? [] }).first(where: { $0.id == paneId }) {
+            let hosts = try? await client.hosts(refresh: false)
+            if let fromRoomId, currentRoom?.id != fromRoomId {
+                return
+            }
+            if let pane = hosts?.flatMap({ $0.panes ?? [] })
+                .first(where: { $0.id == paneId }) {
                 select(pane)
             } else {
                 select(Pane(id: paneId))
@@ -2393,8 +2408,15 @@ struct PaneListView: View {
                          onRoomGone: {
                              openedRoom = nil
                              Task { await loadRooms() }
+                         },
+                         onOpenMemberChat: { paneId in
+                             openPaneById(paneId)
+                             openedRoom = nil
                          })
-                .id(room.id)
+                .id(RoomLogic.roomScope(
+                    profileId: client.config.profileId,
+                    baseURL: client.config.baseURL,
+                    roomId: room.id))
         }
         .toolbar { listToolbar }
     }
@@ -3295,8 +3317,8 @@ struct PaneListView: View {
                 && !known.contains(key) {
                 groups.append((host: host, group: BotGroup(
                     botId: info.id, label: info.displayName,
-                    agent: info.agent, panes: [],
-                    needsCount: 0, busyCount: 0)))
+                    agent: info.agent, avatar: info.avatar,
+                    panes: [], needsCount: 0, busyCount: 0)))
             }
         }
     }
@@ -3865,6 +3887,9 @@ struct PaneListView: View {
         /// falls back to provider, never the raw bot-xxx session.
         var label: String
         var agent: String?
+        /// Preset avatar id from the bot catalog; nil/empty
+        /// renders the label initial.
+        var avatar: String? = nil
         var panes: [Pane]
         var needsCount: Int
         var busyCount: Int
@@ -3897,19 +3922,26 @@ struct PaneListView: View {
                 botId: botId,
                 label: info?.displayName ?? fallback ?? "Bot",
                 agent: info?.agent ?? fallback,
+                avatar: info?.avatar,
                 panes: rows,
                 needsCount: rows.filter { statuses[$0.id]?.needsInput == true }.count,
                 busyCount: rows.filter { statuses[$0.id]?.isBusy == true }.count)
         }
     }
 
-    /// Web bot avatar: first character on a hue derived from
-    /// host/botId (same hash as sidebar-bots.js).
+    /// Web bot avatar: preset emoji when set, else the first
+    /// character, on a hue derived from host/botId (same
+    /// hash as sidebar-bots.js).
     private func botAvatar(host: Host, group: BotGroup) -> some View {
         let seed = host.id + "/" + group.botId
         let hue = seed.unicodeScalars.reduce(0) { ($0 * 31 + Int($1.value)) % 360 }
-        return Text(String(group.label.prefix(1)))
-            .font(.subheadline.weight(.medium))
+        let isPreset = RoomLogic.avatarPresets.contains {
+            $0.id == group.avatar
+        }
+        return Text(RoomLogic.avatarIcon(group.avatar,
+                                         fallbackName: group.label))
+            .font(isPreset ? .system(size: 20)
+                           : .subheadline.weight(.medium))
             .foregroundStyle(.white)
             .frame(width: 36, height: 36)
             .background(Color(hue: Double(hue) / 360, saturation: 0.26,
@@ -6261,6 +6293,7 @@ struct PaneDetailView: View {
                     if showsWorkspaceTabs {
                         WorkspaceTabsToggleButton()
                     }
+                    agentsButton
                     handoffButton
                     toolsMenu
                 }
@@ -6374,8 +6407,24 @@ struct PaneDetailView: View {
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
-                AgentsView(api: client, paneId: currentPane.id)
-                    .navigationTitle("Agent 调用")
+                AgentsView(api: client, paneId: currentPane.id,
+                           panes: detailPanes + [currentPane],
+                           onOpenPane: { paneId in
+                               showAgents = false
+                               // Let the sheet finish dismissing
+                               // before swapping the pane under it.
+                               // 打开对方 Chat always lands in
+                               // Chat, even when the peer's saved
+                               // mode is Terminal (#413).
+                               DispatchQueue.main.async {
+                                   if let pane = (detailPanes
+                                       + [currentPane]).first(
+                                       where: { $0.id == paneId }) {
+                                       switchTo(pane, forceChat: true)
+                                   }
+                               }
+                           })
+                    .navigationTitle("协作记录")
                     .toolbar { closeButton { showAgents = false } }
             }
             .presentationDetents([.large])
@@ -6416,12 +6465,24 @@ struct PaneDetailView: View {
             if showsWorkspaceTabs {
                 WorkspaceTabsToggleButton()
             }
+            agentsButton
             // 0.119: 🤝🏻 handoff sits in the top bar (web:
             // right of share, which lives in … here); the
             // same entry stays in … for compact 更多操作.
             handoffButton
             toolsMenu
         }
+    }
+
+    /// Web #agents-button: one-tap collaboration panel
+    /// （往来记录/协作对象/操作） from the top bar.
+    private var agentsButton: some View {
+        Button { showAgents = true } label: {
+            CompactBarIcon(
+                systemName: "point.3.connected.trianglepath.dotted",
+                width: 24, height: 30, glyph: 15)
+        }
+        .accessibilityLabel("协作记录")
     }
 
     /// 0.119 top-bar handoff entry; disabled for non-agent
@@ -6470,7 +6531,7 @@ struct PaneDetailView: View {
                 Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
             }
             Button { showAgents = true } label: {
-                Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
+                Label("协作记录", systemImage: "point.3.connected.trianglepath.dotted")
             }
             Button { showApprovals = true } label: {
                 Label("授权管理", systemImage: "checkmark.shield")
@@ -6513,13 +6574,24 @@ struct PaneDetailView: View {
         .opacity(enabled ? 1 : 0.35)
     }
 
-    private func switchTo(_ pane: Pane) {
-        guard pane.id != currentPane.id else { return }
+    private func switchTo(_ pane: Pane, forceChat: Bool = false) {
+        if pane.id == currentPane.id {
+            // Already here: 打开对方 Chat still switches
+            // the face, without rewriting the saved mode.
+            if forceChat, tab != .chat {
+                suppressModePersist = true
+                tab = .chat
+                DispatchQueue.main.async {
+                    suppressModePersist = false
+                }
+            }
+            return
+        }
         currentPane = pane
         onPaneChange?(pane)
         titleAlias = nil
         suppressModePersist = true
-        tab = Self.defaultTab(for: pane)
+        tab = forceChat ? .chat : Self.defaultTab(for: pane)
         DispatchQueue.main.async { suppressModePersist = false }
         Task {
             if let recents = try? await client.recentList(limit: 50),
@@ -6539,7 +6611,8 @@ struct PaneDetailView: View {
                    currentPane.id == pane.id,
                    fresh.hasChat != pane.hasChat {
                     currentPane = fresh
-                    if UserDefaults.standard.string(
+                    if !forceChat,
+                       UserDefaults.standard.string(
                         forKey: "pane-mode-\(pane.id)") == nil {
                         tab = Self.defaultTab(for: fresh)
                     }

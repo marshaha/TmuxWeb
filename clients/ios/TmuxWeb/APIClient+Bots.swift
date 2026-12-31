@@ -4,6 +4,11 @@ import Foundation
 // SessionCreateRequest fields verified in tmux_web.py (~1946):
 // bot_id/bot_name/chat_id (≤24), host, name (required), agent,
 // inherit_skills/inherit_mcp, create_dir, keep_open.
+//
+// Bot avatar: BotInfo.avatar carries the preset id (nil on
+// older hosts / unset), set via
+//   PUT /api/hosts/{host}/bots/{bot_id}/avatar {avatar}
+// (empty avatar resets to the default).
 
 struct BotInfo: Decodable, Identifiable, Hashable {
     var id: String
@@ -12,11 +17,12 @@ struct BotInfo: Decodable, Identifiable, Hashable {
     var home: String?
     var inheritSkills: Bool?
     var inheritMcp: Bool?
+    var avatar: String?
 
     var displayName: String { name ?? id }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, agent, home
+        case id, name, agent, home, avatar
         case inheritSkills = "inherit_skills"
         case inheritMcp = "inherit_mcp"
     }
@@ -26,6 +32,7 @@ struct BotInfo: Decodable, Identifiable, Hashable {
         name = c.flexibleString(forKey: .name)
         agent = c.flexibleString(forKey: .agent)
         home = c.flexibleString(forKey: .home)
+        avatar = c.flexibleString(forKey: .avatar)
         inheritSkills = c.flexibleBool(forKey: .inheritSkills)
         inheritMcp = c.flexibleBool(forKey: .inheritMcp)
     }
@@ -175,6 +182,17 @@ extension APIClient {
             "/api/hosts/\(segment(host))/bots/\(segment(ident))/tools",
             method: "POST",
             jsonBody: ["inherit_skills": inheritSkills, "inherit_mcp": inheritMcp]))
+    }
+
+    /// Set the bot's avatar preset; empty resets to the
+    /// default. Host/bot ride as percent-encoded segments
+    /// (the existing segment() behaviour: alphanumerics
+    /// only, so -._ etc. encode too).
+    func setBotAvatar(host: String, botId: String,
+                      avatar: String) async throws {
+        try await extSendVoid(try extRequest(
+            "/api/hosts/\(segment(host))/bots/\(segment(botId))/avatar",
+            method: "PUT", jsonBody: ["avatar": avatar]))
     }
 
     func deleteBot(host: String, ident: String) async throws {

@@ -327,6 +327,33 @@ final class TranslationStore: ObservableObject {
     /// Translate one message to "en" or "zh" under the held revision.
     /// Throws if settings moved while the request was in flight.
     func translate(text: String, target: String) async throws -> String {
+        try await translateScoped(text: text, target: target,
+                                  source: nil, session: nil)
+    }
+
+    /// Room text (web roomText): scoped to the room via
+    /// source "room:<roomId>" / session "<roomId>", using
+    /// the global revision/tone only — a room never inherits
+    /// an adjacent pane's per-chat overrides, so no chat row
+    /// is consulted here.
+    func translateRoom(text: String, target: String,
+                       roomId: String) async throws -> String {
+        guard !roomId.isEmpty else {
+            throw TranslationError.message("聊天室 id 为空")
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty else {
+            throw TranslationError.message("翻译内容为空")
+        }
+        return try await translateScoped(
+            text: text, target: target,
+            source: "room:\(roomId)", session: roomId)
+    }
+
+    private func translateScoped(text: String, target: String,
+                                 source: String?,
+                                 session: String?)
+        async throws -> String {
         if !loaded { try await refresh() }
         guard isEnabled, loaded else {
             throw TranslationError.message("智能翻译插件未启用")
@@ -337,9 +364,8 @@ final class TranslationStore: ObservableObject {
         let stamp = generation
         let outcome = try await api.translateText(
             revision: revision, tone: prefs.tone, target: target,
-            text: text)
+            text: text, source: source, session: session)
         let result = outcome.text
-        lastSourceLabel = outcome.sourceLabel
         guard stamp == generation, isEnabled else {
             throw TranslationError.message("翻译设置已变化")
         }
@@ -347,6 +373,7 @@ final class TranslationStore: ObservableObject {
             .isEmpty else {
             throw TranslationError.message("译文为空")
         }
+        lastSourceLabel = outcome.sourceLabel
         return result
     }
 
