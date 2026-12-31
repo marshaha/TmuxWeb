@@ -158,14 +158,38 @@ enum RelayTimeline {
     /// time (web relayTimeline). Cards keep their slot when status
     /// updates arrive; only `created` decides position.
     static func build(messages: [ChatMessage], calls: [RelayCall]) -> [ChatTimelineItem] {
-        let sorted = calls.sorted {
+        merge(messages: messages, history: calls, outbound: []).items
+    }
+
+    /// Web relayTimeline (0.230.1): history owns the full
+    /// question; status-only outbound calls not in history
+    /// join the timeline when sent at/after the first visible
+    /// message, otherwise awaiting ones go to the expandable
+    /// unplaced receipts. Dedupe by call id, strict < insert.
+    static func merge(messages: [ChatMessage], history: [RelayCall],
+                      outbound: [RelayCall])
+        -> (items: [ChatTimelineItem], unplaced: [RelayCall]) {
+        var seen = Set(history.map(\.id))
+        var extra: [RelayCall] = []
+        var unplaced: [RelayCall] = []
+        let first = messages.lazy.compactMap { epoch($0.timestamp) }.first
+        for call in outbound where !seen.contains(call.id) {
+            seen.insert(call.id)
+            if let first, let at = call.created, at >= first {
+                extra.append(call)
+            } else if first == nil || call.created == nil
+                        || awaiting(call) {
+                unplaced.append(call)
+            }
+        }
+        let sorted = (history + extra).sorted {
             ($0.created ?? .infinity, $0.id) < ($1.created ?? .infinity, $1.id)
         }
         var items: [ChatTimelineItem] = []
         var index = 0
         for message in messages {
             let at = epoch(message.timestamp) ?? .infinity
-            while index < sorted.count, (sorted[index].created ?? .infinity) <= at {
+            while index < sorted.count, (sorted[index].created ?? .infinity) < at {
                 items.append(.relay(sorted[index]))
                 index += 1
             }
@@ -175,7 +199,16 @@ enum RelayTimeline {
             items.append(.relay(sorted[index]))
             index += 1
         }
-        return items
+        unplaced.sort {
+            ($0.created ?? .infinity, $0.id) < ($1.created ?? .infinity, $1.id)
+        }
+        return (items, unplaced)
+    }
+
+    static func awaiting(_ call: RelayCall) -> Bool {
+        ["waiting", "ready", "sending"].contains(call.returnState ?? "")
+            || ["assigned", "working"].contains(call.taskStage ?? "")
+            || call.status == "running"
     }
 
     // build() runs on every Chat body render (each composer
@@ -208,27 +241,46 @@ enum RelayTimeline {
 // MARK: - Cards
 
 func relayStatusText(_ call: RelayCall) -> String {
-    let stage: String? = switch call.taskStage {
-    case "assigned": "已委派"
-    case "working": "执行中"
-    case "delivered": "已交付"
-    case "failed": "执行失败"
-    default: nil
+    // Web outboundLabel: return_state wins, then received,
+    // then status/progress phase.
+    switch call.returnState {
+    case "ready": return "已回复 · 等待发送方空闲"
+    case "sending": return "正在回传 · 待确认"
+    case "submitted": return "回复已提交给发送方"
+    case "received": return "发送方已接收回复"
+    case "uncertain": return "回传未确认，请核对发送方 Chat"
+    case "session_changed": return "原会话已切换，回复保留在此"
+    default: break
     }
-    let status: String = switch call.status {
-    case "ok": "已回复"
-    case "timeout": "等待回复超时"
-    case "error": "调用失败"
-    default:
-        switch call.progress {
-        case "working": "目标会话处理中"
-        case "blocked": "目标会话等待人工处理"
-        case "submitted": "已送达"
-        default: "已委派"
+    if call.receivedAt != nil,
+       !(call.relayAsk == true
+         && ["ok", "timeout", "error"].contains(call.status ?? "")) {
+        return "目标会话已接收"
+    }
+    let phase: String = switch call.progress {
+    case "submitted": "已提交 · 尚未确认接收"
+    case "pasted": "已粘贴"
+    case "unsubmitted": "已粘贴 · 回车未确认"
+    case "retrying": "正在重试回车"
+    case "working": "对方已开始"
+    case "blocked": "等待人工确认"
+    default: "尚未确认接收"
+    }
+    if call.status == "timeout" { return "等待超时 · \(phase)" }
+    if call.status == "error", call.progress != "unsubmitted" {
+        return "发送失败"
+    }
+    if call.status == "ok", call.source != "message" { return "已回复" }
+    if let stage = call.taskStage {
+        switch stage {
+        case "assigned": return "已委派"
+        case "working": return "执行中"
+        case "delivered": return "已交付"
+        case "failed": return "执行失败"
+        default: break
         }
     }
-    if let stage, stage != status { return "\(stage) · \(status)" }
-    return status
+    return phase
 }
 
 struct RelayLedgerCard: View {

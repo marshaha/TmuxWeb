@@ -390,6 +390,10 @@ struct ChatView: View {
 
     // Relay sender ledger woven into the timeline.
     @State private var relayCalls: [RelayCall] = []
+    /// Status-only outbound snapshot (Web outboundSnapshot),
+    /// merged into the timeline by RelayTimeline.merge.
+    @State private var outboundCalls: [RelayCall] = []
+    @State private var unplacedExpanded = false
     @State private var relayRevision = ""
     @State private var transcriptSessionId: String?
     @State private var relayLedgerKey = ""
@@ -773,7 +777,10 @@ struct ChatView: View {
                         let hitIds = searchHitIds
                         let pieces = searchPieces
                         let currentHit = currentSearchHitId
-                        ForEach(RelayTimeline.build(messages: displayedMessages, calls: relayCalls)) { item in
+                        let relayMerged = RelayTimeline.merge(
+                            messages: displayedMessages,
+                            history: relayCalls, outbound: outboundCalls)
+                        ForEach(relayMerged.items) { item in
                             switch item {
                             case .message(let message):
                                 MessageRow(client: client, pane: pane, message: message,
@@ -817,6 +824,24 @@ struct ChatView: View {
                                 RelayLedgerCard(client: client, pane: pane, call: call)
                                     .id(item.id)
                             }
+                        }
+                        if !relayMerged.unplaced.isEmpty {
+                            let waiting = relayMerged.unplaced
+                                .filter(RelayTimeline.awaiting).count
+                            DisclosureGroup(
+                                isExpanded: $unplacedExpanded) {
+                                ForEach(relayMerged.unplaced) { call in
+                                    RelayLedgerCard(client: client,
+                                                    pane: pane, call: call)
+                                        .id("unplaced:\(call.id)")
+                                }
+                            } label: {
+                                Text("其他协作记录 · \(relayMerged.unplaced.count)"
+                                     + (waiting > 0 ? " · \(waiting) 待处理" : ""))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12)
                         }
                         ForEach(displayedOptimistic) { bubble in
                             OptimisticRow(
@@ -3105,8 +3130,15 @@ struct ChatView: View {
     /// (once per distinct question).
     private func pollAnswerState() async {
         while !Task.isCancelled {
-            if let rows = try? await client.paneStatuses(),
+            if let sweep = try? await client.paneStatusSweep(sender: pane.id),
+               let rows = sweep.panes,
                let mine = rows.first(where: { $0.id == pane.id }) {
+                var outbound = (sweep.outbound ?? [])
+                    .filter { $0.parent == pane.id }
+                for index in outbound.indices {
+                    outbound[index].duration = nil
+                }
+                if outbound != outboundCalls { outboundCalls = outbound }
                 if mine.activity != paneStatus?.activity
                     || mine.wantsAnswer != paneStatus?.wantsAnswer {
                     paneStatus = mine

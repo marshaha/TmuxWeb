@@ -752,9 +752,13 @@ enum PaneActivity: Equatable {
 struct PaneStatusResponse: Decodable {
     var observedAt: Double?
     var panes: [PaneStatus]?
+    /// Status-only outbound relay calls for ?sender= (Web
+    /// showOutbound): includes calls that never enter
+    /// relay-history, e.g. plugin asks.
+    var outbound: [RelayCall]?
 
     enum CodingKeys: String, CodingKey {
-        case panes
+        case panes, outbound
         case observedAt = "observed_at"
     }
 
@@ -762,6 +766,7 @@ struct PaneStatusResponse: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         observedAt = c.flexibleDouble(forKey: .observedAt)
         panes = try? c.decode([PaneStatus].self, forKey: .panes)
+        outbound = try? c.decode([RelayCall].self, forKey: .outbound)
     }
 }
 

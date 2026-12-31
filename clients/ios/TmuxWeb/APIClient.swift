@@ -249,6 +249,14 @@ final class APIClient {
         return resp.panes ?? []
     }
 
+    /// Same sweep with ?sender= so the response also carries
+    /// that pane's outbound relay snapshot (Web refreshPaneStates).
+    func paneStatusSweep(sender: String) async throws -> PaneStatusResponse {
+        try await send(try request(
+            "/api/panes/status",
+            query: [URLQueryItem(name: "sender", value: sender)]))
+    }
+
     func prompt(pane: Pane) async throws -> PromptResponse {
         try await send(try request("/api/panes/\(pane.encodedId)/prompt",
                                    query: [URLQueryItem(name: "inspect", value: "true")]))
