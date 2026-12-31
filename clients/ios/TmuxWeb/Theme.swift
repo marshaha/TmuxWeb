@@ -267,42 +267,30 @@ func twCompactItem<Content: View>(
     }
 }
 
-/// Muse-style glass user bubble: ultraThinMaterial (lighter
-/// than the composer's regularMaterial, same language) with a
-/// faint accent wash, a top sheen, a hairline rim that flips
-/// white/black with the scheme, and a soft shadow. Content
-/// scrolling beneath tints through the material.
-struct GlassBubbleModifier: ViewModifier {
+/// Solid-bubble prototype (#413 ui-perf-8h-20261230-05):
+/// one opaque semantic fill, a 0.5pt separator hairline,
+/// 16pt continuous corners — no translucency, accent wash,
+/// top sheen or shadow, so text contrast no longer depends
+/// on whatever scrolls beneath the bubble. User and
+/// assistant share the recipe; alignment and padding (both
+/// unchanged in ChatView) still tell them apart. Compare
+/// light/dark, Dynamic Type and readability on device
+/// before any broader glass removal, density or Home
+/// reskin. Highlighted (search hit) and failed states keep
+/// their stronger strokes. No font or fixed height here,
+/// so Dynamic Type scaling is untouched.
+private struct SolidBubbleModifier: ViewModifier {
     var highlighted = false
     var failed = false
-    @Environment(\.colorScheme) private var scheme
 
     private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
     }
 
     func body(content: Content) -> some View {
         content
             .background {
-                // Solid translucent fill, not ultraThinMaterial:
-                // ~40 material bubbles forced backdrop-blur
-                // sampling for every row on open/scroll/typing.
-                shape.fill(Color.twSecondaryBackground.opacity(
-                    scheme == .dark ? 0.85 : 0.92))
-                    .overlay {
-                        shape.fill(Color.accentColor.opacity(
-                            scheme == .dark ? 0.14 : 0.08))
-                    }
-                    .overlay {
-                        // Top sheen, like light catching glass.
-                        shape.fill(LinearGradient(
-                            colors: [
-                                Color.white.opacity(
-                                    scheme == .dark ? 0.16 : 0.40),
-                                Color.white.opacity(0),
-                            ],
-                            startPoint: .top, endPoint: .center))
-                    }
+                shape.fill(Color.twSecondaryBackground)
             }
             .overlay {
                 if highlighted {
@@ -311,16 +299,23 @@ struct GlassBubbleModifier: ViewModifier {
                     shape.strokeBorder(Color.red.opacity(0.5),
                                        lineWidth: 1)
                 } else {
-                    shape.strokeBorder(
-                        scheme == .dark
-                            ? Color.white.opacity(0.22)
-                            : Color.black.opacity(0.06),
-                        lineWidth: 0.5)
+                    shape.strokeBorder(Color.twSeparator,
+                                       lineWidth: 0.5)
                 }
             }
-            .shadow(color: .black.opacity(
-                        scheme == .dark ? 0.25 : 0.06),
-                    radius: 6, y: 2)
+    }
+}
+
+/// User bubble. Name kept from the glass era so ChatView
+/// and DSHChatView call sites stay untouched while the
+/// solid prototype is evaluated.
+struct GlassBubbleModifier: ViewModifier {
+    var highlighted = false
+    var failed = false
+
+    func body(content: Content) -> some View {
+        content.modifier(SolidBubbleModifier(
+            highlighted: highlighted, failed: failed))
     }
 }
 
@@ -332,55 +327,17 @@ extension View {
     }
 }
 
-
-/// Assistant reply bubble: same glass language as the user
-/// bubble but quieter and neutral — no accent wash, a faint
-/// secondary-system fill over ultraThinMaterial, hairline rim,
-/// barely-there shadow — so long model replies read as one
-/// soft left-aligned card without competing with the user's
-/// tinted glass. Code blocks / tables keep their own inner
-/// surfaces and horizontal scrolling inside the bubble.
+/// Assistant reply bubble: same solid recipe as the user
+/// bubble (see SolidBubbleModifier). Code blocks / tables
+/// keep their own inner surfaces and horizontal scrolling
+/// inside the bubble.
 struct AssistantBubbleModifier: ViewModifier {
     var highlighted = false
     var failed = false
-    @Environment(\.colorScheme) private var scheme
-
-    private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-    }
 
     func body(content: Content) -> some View {
-        content
-            .background {
-                shape.fill(Color.twSecondaryBackground
-                    .opacity(scheme == .dark ? 0.85 : 0.92))
-                    .overlay {
-                        shape.fill(LinearGradient(
-                            colors: [
-                                Color.white.opacity(
-                                    scheme == .dark ? 0.07 : 0.28),
-                                Color.white.opacity(0),
-                            ],
-                            startPoint: .top, endPoint: .center))
-                    }
-            }
-            .overlay {
-                if highlighted {
-                    shape.strokeBorder(Color.yellow, lineWidth: 2)
-                } else if failed {
-                    shape.strokeBorder(Color.red.opacity(0.5),
-                                       lineWidth: 1)
-                } else {
-                    shape.strokeBorder(
-                        scheme == .dark
-                            ? Color.white.opacity(0.14)
-                            : Color.black.opacity(0.05),
-                        lineWidth: 0.5)
-                }
-            }
-            .shadow(color: .black.opacity(
-                        scheme == .dark ? 0.18 : 0.04),
-                    radius: 5, y: 1)
+        content.modifier(SolidBubbleModifier(
+            highlighted: highlighted, failed: failed))
     }
 }
 
