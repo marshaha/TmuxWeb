@@ -397,6 +397,23 @@ struct ChatView: View {
     @State private var relayRevision = ""
     @State private var transcriptSessionId: String?
     @State private var relayLedgerKey = ""
+    /// Account+pane+native-session scope for relay state.
+    /// A scope change invalidates calls and the disclosure
+    /// and bumps the generation so delayed sweep/ledger
+    /// responses from the old scope are discarded.
+    @State private var relayGate = RelayScopeGate()
+    private var relayScope: String {
+        "\(client.config.profileId)|\(client.config.baseURL.absoluteString)"
+            + "|\(pane.id)|\(transcriptSessionId ?? "")"
+    }
+    private func syncRelayScope() {
+        guard relayGate.enter(relayScope) else { return }
+        if !relayCalls.isEmpty { relayCalls = [] }
+        if !outboundCalls.isEmpty { outboundCalls = [] }
+        if unplacedExpanded { unplacedExpanded = false }
+        relayRevision = ""
+        relayLedgerKey = ""
+    }
 
     /// Frames of horizontal chip/key rows, so double-tap
     /// scroll zones never fire from those interactive rows.
@@ -777,9 +794,16 @@ struct ChatView: View {
                         let hitIds = searchHitIds
                         let pieces = searchPieces
                         let currentHit = currentSearchHitId
+                        // Combined visible rows (timeline +
+                        // ledger + unplaced + pending) stay
+                        // within RelayTimeline.visibleLimit.
+                        let pendingRows = Array(
+                            displayedOptimistic.suffix(
+                                RelayTimeline.visibleLimit))
                         let relayMerged = RelayTimeline.merge(
                             messages: displayedMessages,
-                            history: relayCalls, outbound: outboundCalls)
+                            history: relayCalls, outbound: outboundCalls,
+                            pendingCount: pendingRows.count)
                         ForEach(relayMerged.items) { item in
                             switch item {
                             case .message(let message):
@@ -843,7 +867,7 @@ struct ChatView: View {
                             }
                             .padding(.horizontal, 12)
                         }
-                        ForEach(displayedOptimistic) { bubble in
+                        ForEach(pendingRows) { bubble in
                             OptimisticRow(
                                 bubble: bubble,
                                 onResend: { resendBubble(bubble) },
@@ -1536,6 +1560,7 @@ struct ChatView: View {
             directStore.updateChatKey(paneId: pane.id,
                                       chatKey: translateChatKey)
         }
+        .onChange(of: relayScope) { syncRelayScope() }
         .task { await pollLoop() }
         .task { await pollRelayLedger() }
         .task { await pollQueue() }
@@ -3130,15 +3155,23 @@ struct ChatView: View {
     /// (once per distinct question).
     private func pollAnswerState() async {
         while !Task.isCancelled {
+            syncRelayScope()
+            let scope = relayGate.scope
+            let generation = relayGate.generation
             if let sweep = try? await client.paneStatusSweep(sender: pane.id),
-               let rows = sweep.panes,
-               let mine = rows.first(where: { $0.id == pane.id }) {
+               !Task.isCancelled,
+               relayGate.accepts(generation: generation, scope: scope) {
+                // Sender updates apply even when the sweep
+                // omits this pane's own row; only the
+                // activity/answer state needs `mine`.
                 var outbound = (sweep.outbound ?? [])
                     .filter { $0.parent == pane.id }
                 for index in outbound.indices {
                     outbound[index].duration = nil
                 }
                 if outbound != outboundCalls { outboundCalls = outbound }
+                if let mine = (sweep.panes ?? [])
+                    .first(where: { $0.id == pane.id }) {
                 if mine.activity != paneStatus?.activity
                     || mine.wantsAnswer != paneStatus?.wantsAnswer {
                     paneStatus = mine
@@ -3154,6 +3187,7 @@ struct ChatView: View {
                     // and a stale inline card must not linger.
                     if presentedKey != nil, showAnswer { showAnswer = false }
                     presentedKey = nil
+                }
                 }
             }
             try? await Task.sleep(for: .seconds(9))
@@ -3208,17 +3242,34 @@ struct ChatView: View {
     /// revision so the server resends the full call list.
     private func pollRelayLedger() async {
         while !Task.isCancelled {
+            syncRelayScope()
             if let session = transcriptSessionId, !session.isEmpty {
-                let first = messages.first { $0.timestamp != nil }
-                    .flatMap { RelayTimeline.epoch($0.timestamp) } ?? 0
+                let first = messages.lazy
+                    .compactMap { RelayTimeline.epoch($0.timestamp) }
+                    .first ?? 0
                 let key = "\(pane.id)|\(session)|\(first)|\(hasMore)"
                 if key != relayLedgerKey {
                     relayLedgerKey = key
                     relayRevision = ""
                 }
+                let scope = relayGate.scope
+                let generation = relayGate.generation
+                let requestedHasMore = hasMore
                 if let result = try? await client.relayHistory(
                     pane: pane, session: session, first: first,
-                    hasMore: hasMore, revision: relayRevision) {
+                    hasMore: requestedHasMore, revision: relayRevision),
+                   !Task.isCancelled,
+                   relayGate.accepts(generation: generation,
+                                     scope: scope),
+                   transcriptSessionId == session,
+                   hasMore == requestedHasMore,
+                   relayLedgerKey == key,
+                   (messages.lazy
+                       .compactMap { RelayTimeline.epoch($0.timestamp) }
+                       .first ?? 0) == first {
+                    // Late results for a previous account /
+                    // pane / native session (or a moved
+                    // history window) are discarded above.
                     if let revision = result.revision { relayRevision = revision }
                     if let calls = result.calls, calls != relayCalls {
                         relayCalls = calls

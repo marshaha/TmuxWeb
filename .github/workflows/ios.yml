@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Focus state machine regression tests
-        run: swiftc clients/ios/TmuxWeb/FocusLogic.swift clients/ios/TmuxWeb/DebugLogic.swift clients/ios/TmuxWeb/InterfaceDefaults.swift clients/ios/TmuxWeb/WidgetLogic.swift clients/ios/TmuxWeb/Keychain.swift clients/ios/TmuxWeb/AccountProfiles.swift clients/ios/TmuxWeb/SplashQuoteLogic.swift clients/ios/TmuxWeb/WorkspaceTabsLogic.swift clients/ios/TmuxWeb/RoomLogic.swift clients/ios/Tests/main.swift -o /tmp/focus_test && /tmp/focus_test
+        run: swiftc clients/ios/TmuxWeb/FocusLogic.swift clients/ios/TmuxWeb/DebugLogic.swift clients/ios/TmuxWeb/InterfaceDefaults.swift clients/ios/TmuxWeb/WidgetLogic.swift clients/ios/TmuxWeb/Keychain.swift clients/ios/TmuxWeb/AccountProfiles.swift clients/ios/TmuxWeb/SplashQuoteLogic.swift clients/ios/TmuxWeb/WorkspaceTabsLogic.swift clients/ios/TmuxWeb/RoomLogic.swift clients/ios/TmuxWeb/RelayTimelineLogic.swift clients/ios/Tests/main.swift -o /tmp/focus_test && /tmp/focus_test
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project

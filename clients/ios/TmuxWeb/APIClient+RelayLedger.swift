@@ -141,146 +141,26 @@ struct RelayWire {
 
 // MARK: - Timeline merge
 
-enum ChatTimelineItem: Identifiable {
-    case message(ChatMessage)
-    case relay(RelayCall)
+// Pure merge/status/scope logic lives in RelayTimelineLogic.swift
+// (standalone-testable); these conformances wire the wire types in.
+extension ChatMessage: RelayTimelineMessage {}
 
-    var id: String {
-        switch self {
-        case .message(let message): return "msg:\(message.id)"
-        case .relay(let call): return "relay:\(call.id)"
-        }
+extension RelayCall: RelayTimelineCall {
+    func withoutReply() -> RelayCall {
+        var copy = self
+        copy.reply = nil
+        copy.replyPreview = nil
+        copy.taskResult = nil
+        return copy
     }
 }
 
-enum RelayTimeline {
-    /// Weave sender-ledger cards into the transcript by creation
-    /// time (web relayTimeline). Cards keep their slot when status
-    /// updates arrive; only `created` decides position.
-    static func build(messages: [ChatMessage], calls: [RelayCall]) -> [ChatTimelineItem] {
-        merge(messages: messages, history: calls, outbound: []).items
-    }
-
-    /// Web relayTimeline (0.230.1): history owns the full
-    /// question; status-only outbound calls not in history
-    /// join the timeline when sent at/after the first visible
-    /// message, otherwise awaiting ones go to the expandable
-    /// unplaced receipts. Dedupe by call id, strict < insert.
-    static func merge(messages: [ChatMessage], history: [RelayCall],
-                      outbound: [RelayCall])
-        -> (items: [ChatTimelineItem], unplaced: [RelayCall]) {
-        var seen = Set(history.map(\.id))
-        var extra: [RelayCall] = []
-        var unplaced: [RelayCall] = []
-        let first = messages.lazy.compactMap { epoch($0.timestamp) }.first
-        for call in outbound where !seen.contains(call.id) {
-            seen.insert(call.id)
-            if let first, let at = call.created, at >= first {
-                extra.append(call)
-            } else if first == nil || call.created == nil
-                        || awaiting(call) {
-                unplaced.append(call)
-            }
-        }
-        let sorted = (history + extra).sorted {
-            ($0.created ?? .infinity, $0.id) < ($1.created ?? .infinity, $1.id)
-        }
-        var items: [ChatTimelineItem] = []
-        var index = 0
-        for message in messages {
-            let at = epoch(message.timestamp) ?? .infinity
-            while index < sorted.count, (sorted[index].created ?? .infinity) < at {
-                items.append(.relay(sorted[index]))
-                index += 1
-            }
-            items.append(.message(message))
-        }
-        while index < sorted.count {
-            items.append(.relay(sorted[index]))
-            index += 1
-        }
-        unplaced.sort {
-            ($0.created ?? .infinity, $0.id) < ($1.created ?? .infinity, $1.id)
-        }
-        return (items, unplaced)
-    }
-
-    static func awaiting(_ call: RelayCall) -> Bool {
-        ["waiting", "ready", "sending"].contains(call.returnState ?? "")
-            || ["assigned", "working"].contains(call.taskStage ?? "")
-            || call.status == "running"
-    }
-
-    // build() runs on every Chat body render (each composer
-    // keystroke); allocating an ISO8601DateFormatter per
-    // message there was pure main-thread churn. Cache parses.
-    private static var epochCache: [String: Double] = [:]
-    private static let epochLock = NSLock()
-
-    static func epoch(_ raw: String?) -> Double? {
-        guard let raw, !raw.isEmpty else { return nil }
-        if let value = Double(raw) {
-            // Epoch milliseconds from some providers.
-            return value > 10_000_000_000 ? value / 1000 : value
-        }
-        epochLock.lock()
-        let hit = epochCache[raw]
-        epochLock.unlock()
-        if let hit { return hit }
-        var parsed = SharedFormat.parseISO(raw)?.timeIntervalSince1970
-        if let parsed {
-            epochLock.lock()
-            if epochCache.count > 1000 { epochCache.removeAll() }
-            epochCache[raw] = parsed
-            epochLock.unlock()
-        }
-        return parsed
-    }
-}
+typealias ChatTimelineItem = RelayTimelineItem<ChatMessage, RelayCall>
 
 // MARK: - Cards
 
 func relayStatusText(_ call: RelayCall) -> String {
-    // Web outboundLabel: return_state wins, then received,
-    // then status/progress phase.
-    switch call.returnState {
-    case "ready": return "已回复 · 等待发送方空闲"
-    case "sending": return "正在回传 · 待确认"
-    case "submitted": return "回复已提交给发送方"
-    case "received": return "发送方已接收回复"
-    case "uncertain": return "回传未确认，请核对发送方 Chat"
-    case "session_changed": return "原会话已切换，回复保留在此"
-    default: break
-    }
-    if call.receivedAt != nil,
-       !(call.relayAsk == true
-         && ["ok", "timeout", "error"].contains(call.status ?? "")) {
-        return "目标会话已接收"
-    }
-    let phase: String = switch call.progress {
-    case "submitted": "已提交 · 尚未确认接收"
-    case "pasted": "已粘贴"
-    case "unsubmitted": "已粘贴 · 回车未确认"
-    case "retrying": "正在重试回车"
-    case "working": "对方已开始"
-    case "blocked": "等待人工确认"
-    default: "尚未确认接收"
-    }
-    if call.status == "timeout" { return "等待超时 · \(phase)" }
-    if call.status == "error", call.progress != "unsubmitted" {
-        return "发送失败"
-    }
-    if call.status == "ok", call.source != "message" { return "已回复" }
-    if let stage = call.taskStage {
-        switch stage {
-        case "assigned": return "已委派"
-        case "working": return "执行中"
-        case "delivered": return "已交付"
-        case "failed": return "执行失败"
-        default: break
-        }
-    }
-    return phase
+    RelayTimeline.statusText(call)
 }
 
 struct RelayLedgerCard: View {

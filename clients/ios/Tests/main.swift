@@ -9,6 +9,7 @@
 //          clients/ios/TmuxWeb/SplashQuoteLogic.swift \
 //          clients/ios/TmuxWeb/WorkspaceTabsLogic.swift \
 //          clients/ios/TmuxWeb/RoomLogic.swift \
+//          clients/ios/TmuxWeb/RelayTimelineLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -1384,6 +1385,232 @@ check(decodedGrant.id == "g1"
       && decodedGrant.memberRef == "%2"
       && decodedGrant.token == "tok",
       "room: grant tolerant decode")
+
+
+// Relay timeline (#225 review): receipt validity, merge
+// ordering, dedupe, 500-row cap, scope gate. Fixtures are
+// deterministic; delayed responses are simulated by
+// capturing a generation, changing scope, then delivering.
+struct RelayMsgFixture: RelayTimelineMessage {
+    var id: String
+    var timestamp: String? = nil
+    var text: String? = nil
+    var role: String? = "user"
+}
+struct RelayCallFixture: RelayTimelineCall {
+    var id: String
+    var created: Double? = nil
+    var receivedAt: Double? = nil
+    var status: String? = nil
+    var progress: String? = nil
+    var returnState: String? = nil
+    var taskStage: String? = nil
+    var source: String? = nil
+    var relayAsk: Bool? = nil
+    var reply: String? = nil
+    func withoutReply() -> RelayCallFixture {
+        var copy = self; copy.reply = nil; return copy
+    }
+}
+func relayIds(
+    _ items: [RelayTimelineItem<RelayMsgFixture, RelayCallFixture>]
+) -> [String] { items.map(\.id) }
+
+// received_at=0 is the server default, not a receipt.
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, progress: "submitted"))
+      == "已提交 · 尚未确认接收", "relay: received_at 0 not received")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", progress: "submitted"))
+      == "已提交 · 尚未确认接收", "relay: received_at nil not received")
+for bad in [Double.nan, .infinity, -5.0] {
+    check(RelayTimeline.statusText(RelayCallFixture(
+            id: "a", receivedAt: bad, progress: "submitted"))
+          == "已提交 · 尚未确认接收",
+          "relay: non-finite/negative receipt ignored")
+}
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 1_700_000_000, progress: "submitted"))
+      == "目标会话已接收", "relay: positive receipt confirmed")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, status: "error"))
+      == "发送失败", "relay: failure beats zero receipt")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, returnState: "submitted"))
+      == "回复已提交给发送方", "relay: returned reply submitted")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, returnState: "received"))
+      == "发送方已接收回复", "relay: returned reply received")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 1_700_000_000, status: "ok",
+        relayAsk: true))
+      == "已回复", "relay: relay-ask terminal keeps reply label")
+
+// Epoch validity: 0/negative/inf/nan are untimed, ms and
+// ISO parse.
+check(RelayTimeline.epoch("0") == nil
+      && RelayTimeline.epoch("-5") == nil
+      && RelayTimeline.epoch("inf") == nil
+      && RelayTimeline.epoch("nan") == nil
+      && RelayTimeline.epoch("") == nil
+      && RelayTimeline.epoch(nil) == nil,
+      "relay: invalid epochs are untimed")
+check(RelayTimeline.epoch("1700000000000") == 1_700_000_000,
+      "relay: epoch milliseconds")
+check(RelayTimeline.epoch("2023-11-14T22:13:20Z") == 1_700_000_000,
+      "relay: ISO epoch")
+
+// Untimed native row must not flush a later receipt early;
+// strict tie lands after the message.
+let untimed = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "10"),
+               RelayMsgFixture(id: "m2"),
+               RelayMsgFixture(id: "m3", timestamp: "30")],
+    history: [RelayCallFixture(id: "c20", created: 20),
+              RelayCallFixture(id: "c30", created: 30)],
+    outbound: [])
+check(relayIds(untimed.items)
+      == ["msg:m1", "msg:m2", "relay:c20", "msg:m3", "relay:c30"],
+      "relay: untimed row does not flush, strict tie after")
+check(untimed.unplaced.isEmpty, "relay: placed history not unplaced")
+
+// Dedupe by call id across history/outbound and within
+// each; history copy wins.
+let deduped = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "10")],
+    history: [RelayCallFixture(id: "dup", created: 11, reply: "hist"),
+              RelayCallFixture(id: "dup", created: 12, reply: "copy")],
+    outbound: [RelayCallFixture(id: "dup", created: 11, reply: "out"),
+               RelayCallFixture(id: "solo", created: 13),
+               RelayCallFixture(id: "solo", created: 13)])
+check(relayIds(deduped.items)
+      == ["msg:m1", "relay:dup", "relay:solo"],
+      "relay: dedupe by call id")
+if case .relay(let kept) = deduped.items[1] {
+    check(kept.reply == "hist", "relay: history owns deduped call")
+} else { check(false, "relay: history owns deduped call") }
+
+// Unknown-time and out-of-range receipts stay distinct in
+// unplaced (timed first, unknown last); settled
+// out-of-range outbound is dropped.
+let distinct = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "100")],
+    history: [RelayCallFixture(id: "hist-unknown", created: 0)],
+    outbound: [
+        RelayCallFixture(id: "early-waiting", created: 50,
+                         status: "running"),
+        RelayCallFixture(id: "early-settled", created: 60,
+                         status: "ok"),
+        RelayCallFixture(id: "no-time"),
+        RelayCallFixture(id: "nan-time", created: .nan),
+    ])
+check(relayIds(distinct.items) == ["msg:m1"],
+      "relay: unknown/out-of-range not flushed into timeline")
+check(distinct.unplaced.map(\.id)
+      == ["early-waiting", "hist-unknown", "nan-time", "no-time"],
+      "relay: unplaced timed first, unknown distinct last")
+
+// No timed message: outbound cannot be placed, history
+// still trails the transcript.
+let noAnchor = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1")],
+    history: [RelayCallFixture(id: "hist", created: 10)],
+    outbound: [RelayCallFixture(id: "out", created: 11)])
+check(relayIds(noAnchor.items) == ["msg:m1", "relay:hist"]
+      && noAnchor.unplaced.map(\.id) == ["out"],
+      "relay: no timed anchor keeps outbound unplaced")
+
+// Already-rendered reverse reply is stripped from the
+// outbound card; other replies stay.
+let returned = RelayTimeline.merge(
+    messages: [
+        RelayMsgFixture(id: "m1", timestamp: "10",
+                        text: "[TmuxWeb 委派结果 abc123]\nthe answer"),
+        RelayMsgFixture(id: "m2", timestamp: "40")],
+    history: [RelayCallFixture(id: "abc123", created: 20,
+                               reply: "the answer"),
+              RelayCallFixture(id: "other", created: 21,
+                               reply: "kept")],
+    outbound: [])
+let returnedReplies = returned.items.compactMap { item -> String? in
+    if case .relay(let call) = item { return call.reply ?? "<nil>" }
+    return nil
+}
+check(returnedReplies == ["<nil>", "kept"],
+      "relay: rendered reverse reply not duplicated in card")
+
+// 500 combined cap incl. ledger + pending, anchor and
+// newest preserved.
+let bigMessages = (0 ..< 600).map {
+    RelayMsgFixture(id: "m\($0)", timestamp: "\($0 + 1)")
+}
+let bigHistory = (0 ..< 10).map {
+    RelayCallFixture(id: "c\($0)", created: Double(590 + $0))
+}
+let capped = RelayTimeline.merge(
+    messages: bigMessages, history: bigHistory, outbound: [],
+    pendingCount: 5)
+check(capped.items.count + capped.unplaced.count + 5
+      <= RelayTimeline.visibleLimit,
+      "relay: combined rows capped at 500 incl pending")
+check(capped.items.first?.id == "msg:m0",
+      "relay: cap preserves history anchor")
+check(capped.items.last?.id == "msg:m599",
+      "relay: cap preserves newest row")
+check(relayIds(capped.items).contains("relay:c9"),
+      "relay: cap preserves newest ledger card")
+
+// Cap also bounds a flood of unplaced receipts.
+let flood = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "100")],
+    history: [],
+    outbound: (0 ..< 600).map {
+        RelayCallFixture(id: "u\($0)", created: Double($0) / 10,
+                         status: "running")
+    })
+check(flood.items.count + flood.unplaced.count
+      <= RelayTimeline.visibleLimit
+      && flood.items.first?.id == "msg:m1",
+      "relay: unplaced flood capped, anchor kept")
+
+// Large history: merge stays linearithmic and capped
+// (deterministic completion, elapsed printed for perf).
+let hugeMessages = (0 ..< 20_000).map {
+    RelayMsgFixture(id: "h\($0)", timestamp: "\($0 + 1)")
+}
+let hugeHistory = (0 ..< 5_000).map {
+    RelayCallFixture(id: "hc\($0)", created: Double($0 * 4 + 1))
+}
+let mergeStart = Date()
+let huge = RelayTimeline.merge(
+    messages: hugeMessages, history: hugeHistory, outbound: [])
+print("relay: large merge 20000+5000 in "
+      + "\(Date().timeIntervalSince(mergeStart))s")
+check(huge.items.count <= RelayTimeline.visibleLimit
+      && huge.items.first?.id == "msg:h0",
+      "relay: large history capped with anchor")
+
+// Scope gate: delayed response from a previous
+// account/pane/session scope is discarded; re-entering
+// the same scope does not invalidate.
+var gate = RelayScopeGate()
+check(gate.enter("acctA|pane1|session1"), "relay: scope enter")
+let delayedGeneration = gate.generation
+let delayedScope = gate.scope
+check(!gate.enter("acctA|pane1|session1"),
+      "relay: same scope does not invalidate")
+check(gate.accepts(generation: delayedGeneration,
+                   scope: delayedScope),
+      "relay: current scope result accepted")
+check(gate.enter("acctA|pane1|session2"),
+      "relay: native session change invalidates")
+check(!gate.accepts(generation: delayedGeneration,
+                    scope: delayedScope),
+      "relay: delayed old-session result discarded")
+check(gate.enter("acctB|pane1|session2")
+      && gate.enter("acctB|pane2|session2"),
+      "relay: account/pane change invalidates")
+
 
 if failures > 0 {
     print("\(failures) FAILURES")
