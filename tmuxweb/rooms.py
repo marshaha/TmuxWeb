@@ -1759,7 +1759,7 @@ class RoomStore:
                  room_id, scope, name, now, now))
 
     def bind_conversation(self, room_id: str, member_ref: str,
-                          conversation_id: str) -> bool:
+                          conversation_id: str, bot_chat: str = "") -> bool:
         """Record the harness conversation identity on first verified
         dispatch (trust on first use when join could not capture it).
         Returns False when a different conversation is already bound."""
@@ -1771,8 +1771,12 @@ class RoomStore:
                 return False
             binding = json.loads(row["binding"] or "{}")
             bound = binding.get("conversation_id") or ""
-            if bound:
-                return bound == conversation_id
+            if bound and bound != conversation_id:
+                return False
+            if binding.get("bot_chat") and binding["bot_chat"] != bot_chat:
+                return False
+            if bot_chat:
+                binding["bot_chat"] = bot_chat
             binding["conversation_id"] = conversation_id
             self._db.execute(
                 "UPDATE room_members SET binding=? WHERE room_id=?"

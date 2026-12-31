@@ -495,10 +495,10 @@
   }
   function explain(row) {
     const reason = row.error || '';
-    if (reason.includes('waiting for room read grant')) return '等待聊天室读取授权';
-    if (reason.includes('waiting for native conversation id')) return '未初始化，先在成员 Chat 开始对话';
-    if (reason.includes('cannot verify bound')) return '无法核对会话，请检查成员 Chat';
     if (reason.includes('busy retry exhausted')) return '等待超时，请检查后重试';
+    if (reason.includes('waiting for room read grant')) return '等待聊天室读取授权';
+    if (reason.includes('waiting for native conversation id')) return '正在连接成员会话，自动重试中';
+    if (reason.includes('cannot verify bound')) return '无法核对会话，请检查成员 Chat';
     if (reason.includes('busy')) return '成员忙碌';
     if (/permission|decision/.test(reason)) return '成员等待确认';
     if (reason.includes('ambiguous')) return '无法确认成员是否空闲';

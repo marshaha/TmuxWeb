@@ -1618,6 +1618,21 @@ class Room413AppTests(unittest.TestCase):
         self.assertEqual(self.client.post(url, json={"action":"recheck"}).status_code, 409)
         self.assertEqual(sum(f"seq={seq} " in str(sent) for sent in self.tmux.sent), 1)
 
+    def test_existing_ssh_member_learns_bot_identity_without_bypassing_access(self):
+        rid = self.make_room(members=["%5"])
+        self.tmux.panes[1]["bot_chat"] = "team/new"
+        path = f"/api/rooms/{rid}"
+        msg = self.client.post(path+"/messages", json={
+            "text": "hello", "mentions": ["%5"]}).json()["message"]
+        row = self.wait_delivery(rid, "%5", {"pending"})
+        self.assertIn("room read grant", row["error"])
+        self.assertFalse(self.tmux.sent)
+        self.issue(rid, "%5")
+        url = path+f"/deliveries/{msg['seq']}/%255/resolve"
+        self.assertEqual(self.client.post(url, json={"action":"recheck"}).status_code, 200)
+        self.wait_delivery(rid, "%5", {"submitted"})
+        self.assertEqual(len(self.tmux.sent), 1)
+
     def test_unbound_harness_without_native_session_never_pastes(self):
         self.tmux.transcript = lambda *a, **kw: {"messages": []}
         rid = self.make_room(members=["%5"])

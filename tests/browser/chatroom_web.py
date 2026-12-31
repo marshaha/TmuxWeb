@@ -454,7 +454,7 @@ def main():
                     sent = [b for p, b in writes if p == "/api/rooms/r1/messages"]
                     assert sent[-1]["mentions"] == ["all"], sent
                     blocker = page.locator(".room-message.mine .room-blocker")
-                    expect(blocker).to_contain_text("未初始化")
+                    expect(blocker).to_contain_text("正在连接成员会话，自动重试中")
                     expect(blocker).to_contain_text("需授权读取")
                     expect(blocker.get_by_text("重新检查")).to_be_visible()
                     # Exact tokens: @%40 wakes %40 only, never %4.

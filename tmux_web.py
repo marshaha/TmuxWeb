@@ -14798,10 +14798,12 @@ def create_app(
                 raise room_mod.DeliveryFailed(
                     "harness conversation changed since joining "
                     "(same pane, different session)")
-        elif live_conversation:
+        # Older SSH memberships predate Bot metadata in the pane list.
+        # Pin it alongside the verified native ID before checking read access.
+        if not bound_conversation or (pane.get("bot_chat") and not binding.get("bot_chat")):
             recorded = await room_op(
                 room_store.bind_conversation, room["id"], ref,
-                live_conversation)
+                live_conversation, pane.get("bot_chat") or "")
             if not recorded:
                 raise room_mod.DeliveryFailed(
                     "harness conversation changed since joining "

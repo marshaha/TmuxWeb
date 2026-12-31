@@ -79,6 +79,7 @@ class FreshCodexTests(unittest.TestCase):
         tmux = self.home/"tmux"
         tmux.write_text("""#!/bin/sh
 case "$*" in
+ *tmuxweb_bot_chat*) echo "$FAKE_PID|bot=$FAKE_BOT";;
  *pane_pid*) echo "$FAKE_PID";;
  *) echo '/work<::>Review<::>codex';;
 esac
@@ -114,6 +115,71 @@ esac
             self.assertEqual(header["TMUXWEB_SESSION"], FRESH)
             self.assertIn(FRESH, body)
             self.assertNotIn(SIBLING, body)
+
+    def test_remote_bot_pane_metadata_preserves_old_sleep_format(self):
+        bot = "a"*24 + "/" + "b"*24
+        self.assertIn("#{@tmuxweb_bot_chat}", remote_hosts.SSHRunner._pane_format())
+        fields = ["%53", "demo:0.0", "demo", "0", "chat", "0", "codex", "Review",
+                  "/work", "1", "80", "24", "0", "123", "", "", "", "", ""]
+        for extra, expected in (([], None), ([bot], bot), (["../bad"], None)):
+            pane, = remote_hosts.parse_tmux_panes("<::>".join(fields + extra), "a"*16)
+            self.assertEqual(pane.get("bot_chat"), expected)
+
+    @unittest.skipUnless(Path("/proc/self/fd").exists(), "Linux writer lock")
+    def test_ssh_bot_uses_live_writer_even_after_cd_and_never_leaks_login_chat(self):
+        # Same title, working directory and harness as the login user's chat.
+        ident, chat = "a"*24, "b"*24
+        root = self.home/".local/share/tmuxweb/bots"
+        bot = root/ident
+        (bot/"chats"/chat).mkdir(parents=True)
+        (bot/"bot.json").write_text(json.dumps(dict(id=ident, name="test", agent="codex")))
+        locks = bot/".codex/thread-writer-locks"
+        locks.mkdir(parents=True)
+        self.sessions = bot/".codex/sessions/2026"
+        self.sessions.mkdir(parents=True)
+        tmux = self.home/"tmux"
+        tmux.write_text("""#!/bin/sh
+case "$*" in
+ *tmuxweb_bot_chat*) echo "$FAKE_PID|bot=$FAKE_BOT";;
+ *pane_pid*) echo "$FAKE_PID";;
+ *) echo '/work<::>Review<::>codex';;
+esac
+""")
+        tmux.chmod(0o700)
+        with (locks/(FRESH+".lock")).open("w") as lock:
+            child = subprocess.Popen([sys.executable, "-c",
+                "import ctypes,time; ctypes.CDLL(None).prctl(15,b'codex',0,0,0); time.sleep(40)",
+                "--no-daemon"], pass_fds=(lock.fileno(),))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        pid = str(child.pid)
+        deadline = time.monotonic() + 3
+        while tr.codex_live_thread(bot, pid) != FRESH:
+            if time.monotonic() > deadline:
+                self.fail("fake writer unavailable")
+            time.sleep(.01)
+
+        def read(token=ident+"/"+chat):
+            env = dict(os.environ, HOME=str(self.home), TMUX_BIN=str(tmux), FAKE_PID=pid,
+                       TMUXWEB_BOTS_DIR=str(root), FAKE_BOT=token)
+            out = subprocess.run(["sh", "-c", remote_hosts.REMOTE_TRANSCRIPT_SCRIPT,
+                                  "sh", "%53", "1"], env=env, capture_output=True, timeout=10)
+            return remote_hosts.parse_transcript_response(out.stdout)
+
+        with self.assertRaisesRegex(RuntimeError, EMPTY):
+            read()
+        self.write(FRESH)
+        header, body = read()
+        self.assertEqual(header["TMUXWEB_SESSION"], FRESH)
+        self.assertEqual(header["TMUXWEB_BOUND"], "1")
+        self.assertIn(FRESH, body)
+        self.assertNotIn(SIBLING, body)
+        for invalid in ("../bad", ident + "/" + "c"*24):
+            with self.assertRaisesRegex(RuntimeError, "profile unavailable"):
+                read(invalid)
+        (bot/"bot.json").write_text(json.dumps(dict(id=ident, name="test", agent="kimi")))
+        with self.assertRaisesRegex(RuntimeError, "profile unavailable"):
+            read()
 
     def test_federation_does_not_retry_or_hide_empty_session(self):
         client = federation.FedClient("https://test.invalid", "https://backup.invalid", "fake")

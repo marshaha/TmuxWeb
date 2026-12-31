@@ -25,7 +25,7 @@ import time
 import terminal_selection
 import providers
 from terminal_selection import cursor_frame_args
-from tmuxweb import shell_prompt, agent_status, host_history, kimi_presence
+from tmuxweb import bot_home, shell_prompt, agent_status, host_history, kimi_presence
 from tmuxweb import agent_catalog, hibernation, sleep_bundle, sleep_owner
 import tempfile
 import shlex
@@ -356,6 +356,27 @@ _CODEX_WINDOW = ("import json, os, sys\nfrom pathlib import Path\n"
                  + "sys.stdout.buffer.write(_codex_window(sys.argv[1], *map(int, sys.argv[2:])))")
 
 
+# Reuse local, read-only profile validation on SSH nodes. Never accept a
+# path from a pane option or let an invalid Bot fall through to the host.
+_REMOTE_BOT_HOME = (
+    "import json, os, re, stat, sys\nfrom pathlib import Path\n"
+    + f"PROFILES = {bot_home.PROFILES!r}\nID = re.compile({bot_home.ID.pattern!r})\n"
+    + "\n".join(inspect.getsource(fn) for fn in (
+        bot_home.root, bot_home.directory, bot_home.get, bot_home.chat_path,
+        bot_home.binding, bot_home._hermes_paths, bot_home._native_profile,
+        bot_home.sleep_profile))
+    + r"""
+pane = {"bot_chat": sys.argv[1]}
+bot, chat = binding(pane)
+pane["path"] = str(chat.resolve())
+sleep_profile(pane, sys.argv[2])
+base = directory(bot["id"])
+if any(c in str(base) for c in "\r\n"):
+    sys.exit(1)
+print(base)
+"""
+)
+
 REMOTE_TRANSCRIPT_SCRIPT = agent_status.STATUS_SHELL + r"""
 # TMUXWEB_STATUS_ONLY=1 stops right after the session file is known and prints its verdict:
 # the sweep uses that to ask "is this agent running" without pulling a transcript.
@@ -550,7 +571,12 @@ cwd=${info%%"$sep"*}
 rest=${info#*"$sep"}
 title=${rest%%"$sep"*}
 command=${rest##*"$sep"}
-provider=$(detect_provider "$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)" "$command") || provider=""
+identity=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}|bot=#{@tmuxweb_bot_chat}' 2>/dev/null) ||
+  error "pane identity unavailable" 21
+pane_pid=${identity%%|bot=*}
+bot_chat=""
+case "$identity" in *'|bot='*) bot_chat=${identity#*|bot=};; esac
+provider=$(detect_provider "$pane_pid" "$command") || provider=""
 [ -n "$provider" ] || error "unsupported pane command: $command" 22
 
 # Restart-and-resume only needs the live argv, not the transcript: answer it
@@ -562,6 +588,15 @@ if [ "${TMUXWEB_RESTART_INFO:-0}" = 1 ]; then
   printf 'TMUXWEB_PROVIDER%s%s\nTMUXWEB_SESSION%s%s\nTMUXWEB_ARGV%s%s\nTMUXWEB_PANE_PID%s%s\n' \
     "$sep" "$provider" "$sep" "$hint" "$sep" "$args" "$sep" "$pane_pid"
   exit 0
+fi
+
+# The login HOME and the harness profile differ on a Bot pane. Keep
+# bootstrap/restart probes untouched and scope discovery to the bound chat.
+if [ -n "$bot_chat" ]; then
+  base=$(python3 -I -c __BOT_HOME__ "$bot_chat" "$provider" 2>/dev/null) ||
+    error "Bot Chat profile unavailable" 23
+  export HOME="$base"
+  cwd="$base/chats/${bot_chat#*/}"
 fi
 
 if [ "$provider" = claude ]; then
@@ -621,7 +656,6 @@ if [ "$provider" = codex ]; then
   file=""
   # `codex resume <id>` names the session outright; the title index and the cwd scan
   # below both guess, and the guess picks a sibling session when several run here
-  pane_pid=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
   hint=""
   if [ -d /proc ] && [ -d "$HOME/.codex/thread-writer-locks" ] && command -v python3 >/dev/null 2>&1; then
     hint=$(python3 -I -c __CODEX_WRITER__ "$pane_pid" 2>/dev/null) || error "Codex thread unavailable" 23
@@ -640,6 +674,10 @@ if [ "$provider" = codex ]; then
       id=$hint
       case "$file" in *-"$hint".jsonl|*/"$hint".jsonl) bound_session=1;; esac
     fi
+  fi
+  # Never use another Bot conversation's matching title or cwd as proof.
+  if [ -n "$bot_chat" ] && [ "$bound_session" != 1 ]; then
+    error "Codex Bot conversation identity unavailable" 23
   fi
   short=$(printf '%s' "$title" | sed 's/ |.*//')
   if [ -z "$file" ] && [ -n "$short" ] && [ -f "$HOME/.codex/session_index.jsonl" ]; then
@@ -968,6 +1006,7 @@ error "no Hermes transcript source on this host (no session jsonl, no sqlite3, n
 """.replace("#{pane_title}", HARNESS_TITLE_FORMAT).replace(
     "__HERMES_STEPS__", transcript_reader.HERMES_STEPS_SQL.replace("__FINAL__", "$final_expr")
     .replace("__PREVIEW__", "NULL").replace("?1", "'$sid'").replace("?2", "$limit")).replace(
+    "__BOT_HOME__", shlex.quote(_REMOTE_BOT_HOME)).replace(
     "__CODEX_WINDOW__", shlex.quote(_CODEX_WINDOW)).replace(
     "__CODEX_WRITER__", shlex.quote("import os, re, sys\nfrom pathlib import Path\n" +
         inspect.getsource(transcript_reader.codex_live_thread) +
@@ -1389,7 +1428,7 @@ def parse_tmux_panes(raw: str, host_id: str, separator: str = FIELD_SEPARATOR) -
     panes = []
     for line in raw.splitlines():
         fields = line.split(separator)
-        if len(fields) not in (12, 13, 14, 15, 16, 17, 19):
+        if len(fields) not in (12, 13, 14, 15, 16, 17, 19, 20):
             continue
         pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
         activity = fields[12] if len(fields) > 12 else ""
@@ -1406,7 +1445,9 @@ def parse_tmux_panes(raw: str, host_id: str, separator: str = FIELD_SEPARATOR) -
             **({"script_signal": fields[14]} if len(fields) >= 15 and script_report(fields[14], pane_pid) else {}),
             **({"custom_name": fields[15].strip()} if len(fields) >= 16 and fields[15].strip() else {}),
         })
-        if len(fields) == 19 and fields[16].startswith(("kimi/","hermes/")) and re.fullmatch(r"[0-9a-f]{64}", fields[17]):
+        if len(fields) == 20 and re.fullmatch(r"[0-9a-f]{24}/[0-9a-f]{24}", fields[19]):
+            panes[-1]["bot_chat"] = fields[19]
+        if len(fields) >= 19 and fields[16].startswith(("kimi/","hermes/")) and re.fullmatch(r"[0-9a-f]{64}", fields[17]):
             provider, sid = fields[16].split("/",1)
             if not sid or sleep_owner.SESSION.fullmatch(sid):
                 panes[-1].update(sleep_owner=provider, sleep_build=fields[17],
@@ -2278,7 +2319,7 @@ class SSHRunner:
             "#{window_index}", "#{window_name}", "#{pane_index}", "#{pane_current_command}",
             HARNESS_TITLE_FORMAT, "#{pane_current_path}", "#{pane_active}", "#{pane_width}", "#{pane_height}",
             "#{window_activity}", "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_sleep}",
-            "#{@tmuxweb_sleep_build}", "#{@tmuxweb_sleep_controller}",
+            "#{@tmuxweb_sleep_build}", "#{@tmuxweb_sleep_controller}", "#{@tmuxweb_bot_chat}",
         ])
 
     @staticmethod
@@ -2565,6 +2606,10 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         # A file stat alone cannot detect /resume or a reused pane. Invalidate
         # every page size together, even when the old wire file never changes.
         identity = tuple(str((pane or {}).get(k) or "") for k in ("pane_pid", "path", "title"))
+        if pane and (state or entry):
+            previous = (state or entry).get("bot_chat") or ""
+            if previous != (pane.get("bot_chat") or ""):
+                refresh = True
         if state and state.get("provider") == "codex" and pane:
             if (state.get("identity") or ("",))[0] != identity[0]:
                 refresh = True
@@ -2635,6 +2680,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                 "bound": header.get("TMUXWEB_BOUND", "0"),
                 "marker": header.get("TMUXWEB_PRESENCE", ""),
                 "identity": identity,
+                "bot_chat": (pane or {}).get("bot_chat", ""),
                 "format": header.get("TMUXWEB_FORMAT", "jsonl"),
                 "session": header.get("TMUXWEB_SESSION", ""),
                 "primary": header.get("TMUXWEB_PRIMARY", ""),
@@ -2682,7 +2728,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         if history_id:
             return data
         store_cache_entry(key, {"data": copy.deepcopy(data), "at": now, "probe": probe, "stamp": stamp,
-                                "marker": state.get("marker", "")})
+                                "marker": state.get("marker", ""), "bot_chat": state.get("bot_chat", "")})
         return data
 
     @staticmethod

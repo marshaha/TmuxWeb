@@ -1507,7 +1507,7 @@ enum RoomLogic {
         }
         if text.contains("waiting")
             && text.contains("native conversation") {
-            return "未初始化，先在成员 Chat 开始对话"
+            return "正在连接成员会话，自动重试中"
         }
         if text.contains("cannot verify bound")
             || text.contains("can't verify bound") {

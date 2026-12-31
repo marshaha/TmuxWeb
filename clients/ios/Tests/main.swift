@@ -1529,7 +1529,7 @@ check(RoomLogic.deliveryExplanation(
         "waiting for room read grant") == "等待聊天室读取授权"
       && RoomLogic.deliveryExplanation(
         "waiting for native conversation id")
-        == "未初始化，先在成员 Chat 开始对话"
+        == "正在连接成员会话，自动重试中"
       && RoomLogic.deliveryExplanation(
         "cannot verify bound conversation identity")
         == "无法核对会话，请检查成员 Chat"
