@@ -771,6 +771,91 @@ struct ChatView: View {
         }
     }
 
+    /// Transcript rows (messages + relay ledger + unplaced
+    /// receipts + pending bubbles). Split out of `body`:
+    /// the whole-body expression exceeded the compiler's
+    /// type-check budget once the relay merge joined it.
+    @ViewBuilder
+    private var timelineRows: some View {
+        let hitIds = searchHitIds
+        let pieces = searchPieces
+        let currentHit = currentSearchHitId
+        let relayMerged = self.relayMerged
+        ForEach(relayMerged.items) { item in
+            switch item {
+            case .message(let message):
+                MessageRow(client: client, pane: pane, message: message,
+                           highlighted: hitIds.contains(message.id),
+                           highlightPieces: hitIds.contains(message.id)
+                               ? pieces : [],
+                           highlightStrong: message.id == currentHit,
+                           onEdit: { draft = $0 },
+                           onQuote: { insertQuote($0) },
+                           translation: replyTranslations[message.id],
+                           translationSource: replyTranslationSources[message.id],
+                           translationHidden: replyTranslationHidden.contains(message.id),
+                           translationBusy: translatingReplies.contains(message.id),
+                           translationView: translateEffective.view,
+                           sentOriginal: originalsByMessage[message.id],
+                           sentView: translateEffective.sentView,
+                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
+                           onTranslate: { toggleReplyTranslation(message) },
+                           onWidgetTap: { widgetTap(text: $0) },
+                           onWidgetSuccess: {
+                               widgetTapSucceeded(token: $0)
+                           },
+                           onWidgetFailure: {
+                               widgetTapFailed(token: $0,
+                                               message: $1)
+                           })
+                    // Typing mutates `draft` on this
+                    // view, re-running body per
+                    // keystroke; equatable rows skip
+                    // re-rendering unchanged messages
+                    // (Markdown + UITextView blocks).
+                    .equatable()
+                    .id(message.id)
+                    .onAppear {
+                        visibleBox.ids.insert(message.id)
+                    }
+                    .onDisappear {
+                        visibleBox.ids.remove(message.id)
+                    }
+            case .relay(let call):
+                RelayLedgerCard(client: client, pane: pane, call: call)
+                    .id(item.id)
+            }
+        }
+        if !relayMerged.unplaced.isEmpty {
+            let waiting = relayMerged.unplaced
+                .filter(RelayTimeline.awaiting).count
+            DisclosureGroup(
+                isExpanded: $unplacedExpanded) {
+                ForEach(relayMerged.unplaced) { call in
+                    RelayLedgerCard(client: client,
+                                    pane: pane, call: call)
+                        .id("unplaced:\(call.id)")
+                }
+            } label: {
+                Text("其他协作记录 · \(relayMerged.unplaced.count)"
+                     + (waiting > 0 ? " · \(waiting) 待处理" : ""))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+        }
+        ForEach(relayMerged.pending) { bubble in
+            OptimisticRow(
+                bubble: bubble,
+                onResend: { resendBubble(bubble) },
+                onRemove: bubble.direct == nil ? nil : {
+                    directStore.remove(
+                        paneId: pane.id, id: bubble.id)
+                })
+            .id(bubble.id.uuidString)
+        }
+    }
+
     var body: some View {
         PerfProbe.body("chat")
         return ScrollViewReader { proxy in
@@ -809,83 +894,7 @@ struct ChatView: View {
                             .disabled(loadingEarlier)
                             .frame(maxWidth: .infinity)
                         }
-                        let hitIds = searchHitIds
-                        let pieces = searchPieces
-                        let currentHit = currentSearchHitId
-                        let relayMerged = self.relayMerged
-                        ForEach(relayMerged.items) { item in
-                            switch item {
-                            case .message(let message):
-                                MessageRow(client: client, pane: pane, message: message,
-                                           highlighted: hitIds.contains(message.id),
-                                           highlightPieces: hitIds.contains(message.id)
-                                               ? pieces : [],
-                                           highlightStrong: message.id == currentHit,
-                                           onEdit: { draft = $0 },
-                                           onQuote: { insertQuote($0) },
-                                           translation: replyTranslations[message.id],
-                                           translationSource: replyTranslationSources[message.id],
-                                           translationHidden: replyTranslationHidden.contains(message.id),
-                                           translationBusy: translatingReplies.contains(message.id),
-                                           translationView: translateEffective.view,
-                                           sentOriginal: originalsByMessage[message.id],
-                                           sentView: translateEffective.sentView,
-                                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
-                                           onTranslate: { toggleReplyTranslation(message) },
-                                           onWidgetTap: { widgetTap(text: $0) },
-                                           onWidgetSuccess: {
-                                               widgetTapSucceeded(token: $0)
-                                           },
-                                           onWidgetFailure: {
-                                               widgetTapFailed(token: $0,
-                                                               message: $1)
-                                           })
-                                    // Typing mutates `draft` on this
-                                    // view, re-running body per
-                                    // keystroke; equatable rows skip
-                                    // re-rendering unchanged messages
-                                    // (Markdown + UITextView blocks).
-                                    .equatable()
-                                    .id(message.id)
-                                    .onAppear {
-                                        visibleBox.ids.insert(message.id)
-                                    }
-                                    .onDisappear {
-                                        visibleBox.ids.remove(message.id)
-                                    }
-                            case .relay(let call):
-                                RelayLedgerCard(client: client, pane: pane, call: call)
-                                    .id(item.id)
-                            }
-                        }
-                        if !relayMerged.unplaced.isEmpty {
-                            let waiting = relayMerged.unplaced
-                                .filter(RelayTimeline.awaiting).count
-                            DisclosureGroup(
-                                isExpanded: $unplacedExpanded) {
-                                ForEach(relayMerged.unplaced) { call in
-                                    RelayLedgerCard(client: client,
-                                                    pane: pane, call: call)
-                                        .id("unplaced:\(call.id)")
-                                }
-                            } label: {
-                                Text("其他协作记录 · \(relayMerged.unplaced.count)"
-                                     + (waiting > 0 ? " · \(waiting) 待处理" : ""))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 12)
-                        }
-                        ForEach(relayMerged.pending) { bubble in
-                            OptimisticRow(
-                                bubble: bubble,
-                                onResend: { resendBubble(bubble) },
-                                onRemove: bubble.direct == nil ? nil : {
-                                    directStore.remove(
-                                        paneId: pane.id, id: bubble.id)
-                                })
-                            .id(bubble.id.uuidString)
-                        }
+                        timelineRows
                         ForEach(openQuestions) { question in
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "questionmark.circle")
