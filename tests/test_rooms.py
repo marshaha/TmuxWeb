@@ -359,6 +359,31 @@ class RoomStoreTests(unittest.TestCase):
             room_id, rooms.HUMAN, seq, "%5", "skip")
         self.assertEqual(resolved["delivery"]["state"], "skipped")
 
+    def test_restart_during_checks_requeues_but_never_replays_after_send_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "rooms.db")
+            store = rooms.RoomStore(path)
+            rid = store.create_room(OWNER, "r", members=[PEER])["room"]["id"]
+            store.join_room(rid, PEER)
+            store.send(rid, OWNER, "work", mentions=["%5"])
+            batch = next(b for b in store.pending_batches() if b["member"]["member_ref"] == "%5")
+            ids = batch["delivery_ids"]
+            self.assertTrue(store.claim(ids, claim_id="old"))
+            def states(db):
+                return {d["state"] for d in db.deliveries(rid) if d["member_ref"] == "%5"}
+            self.assertEqual(states(store), {"dispatching"})
+            fresh = rooms.RoomStore(path)
+            self.assertEqual(states(fresh), {"pending"})
+            self.assertTrue(fresh.claim(ids, claim_id="new"))
+            with self.assertRaises(rooms.DeliveryFailed):
+                store.check_wake(rid, "%5", batch["messages"], claim_id="old")
+            store.settle(dict(batch, claim_id="old"), "failed")
+            fresh.check_wake(rid, "%5", batch["messages"], claim_id="new")
+            restarted = rooms.RoomStore(path)
+            self.assertEqual(states(restarted), {"uncertain"})
+            fresh.settle(dict(batch, claim_id="new"), "submitted")
+            self.assertEqual(states(restarted), {"uncertain"})
+
     def test_crash_recovery_dispatching_becomes_uncertain(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "rooms.db")

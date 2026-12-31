@@ -14695,7 +14695,7 @@ def create_app(
                  if key != "caller"}
         return await room_tool(actor, name, clean, grant=grant)
 
-    async def room_deliver(room, member, messages, text):
+    async def room_deliver(room, member, messages, text, *, claim_id):
         """Dispatch one envelope to a pane, or refuse.
 
         Never inject into an unknown destination (#413): capture
@@ -14849,7 +14849,7 @@ def create_app(
             raise room_mod.DeliveryDefer(
                 5.0, "pane has a pending permission/form prompt")
         # State may have changed during network and transcript reads.
-        managed = await room_op(room_store.check_wake, room["id"], ref, messages)
+        managed = await room_op(room_store.check_wake, room["id"], ref, messages, claim_id=claim_id)
         if managed:
             text += room_access.hint(managed, [m["seq"] for m in messages],
                                      member.get("state") == "invited")
@@ -14878,7 +14878,7 @@ def create_app(
                            error="" if state == "submitted" else state)
 
     room_dispatcher = room_mod.RoomDispatcher(
-        room_store, room_deliver, relay_locks, audit=room_audit,
+        room_store, room_deliver, relay_locks, audit=room_audit, preflight=True,
         poll=float(os.environ.get("TMUX_WEB_ROOM_POLL") or 1))
     app.state.room_dispatcher = room_dispatcher
 

@@ -378,7 +378,7 @@ class RoomStore:
             for table, additions in (
                     ("room_grants", {"managed": "INTEGER NOT NULL DEFAULT 0"}),
                     ("room_messages", {"attachments": "TEXT NOT NULL DEFAULT '[]'"}),
-                    ("room_deliveries", {"started_at": "REAL"}),
+                    ("room_deliveries", {"started_at": "REAL", "claim_id": "TEXT"}),
                     ("session_idempotency",
                      {"scope": "TEXT NOT NULL DEFAULT ''",
                       "state": "TEXT NOT NULL DEFAULT 'created'",
@@ -426,6 +426,11 @@ class RoomStore:
             self._db.execute(
                 "UPDATE room_members SET role='observer' WHERE observer=1"
                 " AND role='member'")
+            # Checking identity/readiness cannot send anything. Release just
+            # these claims. An old worker cannot pass the final claim check.
+            self._db.execute(
+                "UPDATE room_deliveries SET state='pending',claim_id=NULL,"
+                " updated_at=? WHERE state='checking'", (time.time(),))
             # A dispatch interrupted by a restart may already have pasted:
             # mark it uncertain rather than delivering twice.
             self._db.execute(
@@ -507,8 +512,10 @@ class RoomStore:
 
     @staticmethod
     def _delivery_dict(row) -> dict:
+        # Keep the wire contract stable while a read-only check is in flight.
+        state = "dispatching" if row["state"] == "checking" else row["state"]
         return {**({"started_at": row["started_at"]} if row["started_at"] else {}),
-                "member_ref": row["member_ref"], "state": row["state"],
+                "member_ref": row["member_ref"], "state": state,
                 "attempts": row["attempts"], "error": row["error"],
                 "next_at": row["next_at"], "updated_at": row["updated_at"]}
 
@@ -915,7 +922,7 @@ class RoomStore:
             self._db.execute("UPDATE rooms SET archived=1 WHERE id=?", (room_id,))
             self._db.execute(
                 "UPDATE room_deliveries SET state='skipped', updated_at=?"
-                " WHERE room_id=? AND state IN ('pending','dispatching')",
+                " WHERE room_id=? AND state IN ('pending','checking','dispatching')",
                 (now, room_id))
             self._db.execute(
                 "UPDATE room_grants SET revoked_at=? WHERE room_id=?"
@@ -1150,7 +1157,7 @@ class RoomStore:
     def _skip_pending(self, room_id, member_ref, now):
         self._db.execute(
             "UPDATE room_deliveries SET state='skipped', updated_at=?"
-            " WHERE room_id=? AND member_ref=? AND state='pending'",
+            " WHERE room_id=? AND member_ref=? AND state IN ('pending','checking')",
             (now, room_id, member_ref))
 
     def _revoke_member_grants(self, room_id, member_ref, now):
@@ -1802,7 +1809,7 @@ class RoomStore:
                 " FROM room_deliveries d"
                 " JOIN room_messages m ON m.room_id=d.room_id AND m.seq=d.seq"
                 " JOIN rooms r ON r.id=d.room_id AND r.archived=0"
-                " WHERE d.state IN ('pending','dispatching','uncertain')"
+                " WHERE d.state IN ('pending','checking','dispatching','uncertain')"
                 " ORDER BY d.room_id, d.member_ref, d.seq").fetchall()
             groups: dict[tuple, list] = {}
             for row in rows:
@@ -1846,9 +1853,9 @@ class RoomStore:
                     "delivery_ids": [item["delivery_id"] for item in head]})
             return batches
 
-    def check_wake(self, room_id, ref, messages):
-        """Final guard against membership or pause changes while awaiting IO."""
-        with self._lock:
+    def check_wake(self, room_id, ref, messages, *, claim_id=None):
+        """Commit the send boundary only after identity and access checks."""
+        with self._lock, self._db:
             room = self._db.execute("SELECT * FROM rooms WHERE id=? AND archived=0",
                                     (room_id,)).fetchone()
             member = self._member_row(room_id, ref)
@@ -1866,22 +1873,32 @@ class RoomStore:
                 raise DeliveryDefer(10.0, "waiting for room read grant")
             if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
                 raise DeliveryDefer(5.0, "agent delivery paused")
+            if claim_id:
+                seqs = [m["seq"] for m in messages]
+                marks = ",".join("?" for _ in seqs)
+                changed = self._db.execute(
+                    "UPDATE room_deliveries SET state='dispatching', updated_at=?"
+                    " WHERE room_id=? AND member_ref=? AND state='checking'"
+                    f" AND claim_id=? AND seq IN ({marks})",
+                    (time.time(), room_id, ref, claim_id, *seqs))
+                if changed.rowcount != len(seqs):
+                    raise DeliveryFailed("delivery claim expired before submission")
             return next((r["id"] for r in readers if r["managed"]), None)
 
-    def claim(self, delivery_ids) -> bool:
+    def claim(self, delivery_ids, *, claim_id=None) -> bool:
         now = time.time()
         with self._lock, self._db:
             marks = ",".join("?" * len(delivery_ids))
-            pending = self._db.execute(
-                f"SELECT COUNT(*) FROM room_deliveries"
-                f" WHERE id IN ({marks}) AND state='pending'",
-                delivery_ids).fetchone()[0]
-            if pending != len(delivery_ids):
-                return False  # another dispatcher took (part of) this batch
-            self._db.execute(
-                f"UPDATE room_deliveries SET state='dispatching', attempts=attempts+1,"
+            # Legacy callers without a check_wake boundary remain conservative.
+            state = "checking" if claim_id else "dispatching"
+            self._db.execute("BEGIN IMMEDIATE")
+            changed = self._db.execute(
+                f"UPDATE room_deliveries SET state=?, claim_id=?, attempts=attempts+1,"
                 f" updated_at=? WHERE id IN ({marks}) AND state='pending'",
-                (now, *delivery_ids))
+                (state, claim_id, now, *delivery_ids))
+            if changed.rowcount != len(delivery_ids):
+                self._db.rollback()
+                return False
             return True
 
     def settle(self, batch: dict, state: str, *, error: str = "",
@@ -1900,10 +1917,14 @@ class RoomStore:
                 else:
                     delay = min(60.0, max(1.0, delay) *
                                 (2 ** min(max(attempts - 1, 0), 4)))
-            self._db.execute(
-                f"UPDATE room_deliveries SET state=?, error=?, next_at=?, updated_at=?"
-                f" WHERE id IN ({marks})",
-                (state, error[:300], now + delay, now, *batch["delivery_ids"]))
+            # Late work from a retired dispatcher must not settle a new claim.
+            changed = self._db.execute(
+                f"UPDATE room_deliveries SET state=?, error=?, next_at=?, updated_at=?, claim_id=NULL"
+                f" WHERE id IN ({marks}) AND claim_id IS ?"
+                " AND state IN ('pending','checking','dispatching')",
+                (state, error[:300], now + delay, now, *batch["delivery_ids"], batch.get("claim_id")))
+            if not changed.rowcount:
+                return
             if state == "submitted":
                 self._db.execute(
                     "UPDATE room_members SET roster_seen=?"
@@ -2031,7 +2052,8 @@ class RoomDispatcher:
     DeliveryDefer / DeliveryUncertain / DeliveryFailed, or returns."""
 
     def __init__(self, store: RoomStore, deliver, locks: dict, *,
-                 audit=None, poll: float = 1.0):
+                 audit=None, poll: float = 1.0, preflight=False):
+        self.preflight = preflight
         self.store = store
         self.deliver = deliver
         self.locks = locks
@@ -2051,13 +2073,17 @@ class RoomDispatcher:
         if lock.locked():
             return "deferred"
         async with lock:
-            if not await asyncio.to_thread(self.store.claim, batch["delivery_ids"]):
+            options = {}
+            if self.preflight:
+                batch["claim_id"] = secrets.token_hex(16)
+                options["claim_id"] = batch["claim_id"]
+            if not await asyncio.to_thread(self.store.claim, batch["delivery_ids"], **options):
                 return "skipped"
             text = envelope(batch["room"], member, batch["members"],
                             batch["messages"])
             state, error, delay = "submitted", "", 0.0
             try:
-                await self.deliver(batch["room"], member, batch["messages"], text)
+                await self.deliver(batch["room"], member, batch["messages"], text, **options)
             except DeliveryDefer as exc:
                 state, error, delay = "pending", str(exc), exc.delay
             except DeliveryUncertain as exc:
