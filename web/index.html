@@ -47,7 +47,7 @@
       const mode=params.get('mode')||(Array.isArray(saved)&&saved.find(tab=>tab?.id===pane)?.mode);
       // With a saved copy the console only asks whether it changed; without one it needs the page of messages.
       if(pane&&!/^(dsh|muse|workbuddy):/.test(pane)&&mode==='chat'&&!localStorage.getItem('tmuxweb.cache.tx.'+pane))
-        ask('/api/panes/'+encodeURIComponent(pane)+'/transcript?limit=300');
+        ask('/api/panes/'+encodeURIComponent(pane)+'/transcript?limit=40&windowed=1');
     }catch{}
   })();</script>
 </head>

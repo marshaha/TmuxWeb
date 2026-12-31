@@ -19,6 +19,7 @@ import select
 import shutil
 import socket
 import subprocess
+import sys
 import time
 
 import terminal_selection
@@ -333,7 +334,7 @@ def _codex_window(path, end, limit, window):
                 if history_bytes > 2 * 1024 * 1024:
                     break
             rows.append(encoded)
-            if len(seen) >= max(500, limit) + 1 and not recent:
+            if len(seen) >= limit + 1:
                 break
         elif recent:
             if kind == "event_msg" and item not in ("task_started", "task_complete", "turn_aborted", "item_completed"):
@@ -375,7 +376,7 @@ header() {
     # 会话文件里最后一条 model：模型选择器要显示"现在跑的是哪个"。
     # 只对 jsonl 做：hermes 走 state.db（二进制，且会话行里有 model，别去 grep 整个库）。
     if [ "$2" = jsonl ] && [ "$provider" != codex ]; then
-      model=$(grep -o '"model"[[:space:]]*:[[:space:]]*"[^"]*"' -- "$3" 2>/dev/null \
+      model=$(tail -c 262144 -- "$3" 2>/dev/null | grep -o '"model"[[:space:]]*:[[:space:]]*"[^"]*"' \
         | tail -1 | sed 's/.*"\([^"]*\)"$/\1/')
       printf 'TMUXWEB_MODEL%s%s\n' "$sep" "$model"
     fi
@@ -767,6 +768,10 @@ if [ "$provider" = kimi ]; then
   exit 0
 fi
 
+# One extra visible row proves has_more, including on older sqlite CLIs.
+limit=$((limit + 1))
+history_id=${3:-0}
+case "$history_id" in *[!0-9]*) exit 24;; esac
 # hermes: prefer the per-session jsonl the CLI keeps, else query state.db
 pane_pid=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
 sid=$(session_hint "$pane_pid") || sid=""
@@ -845,12 +850,12 @@ if [ -n "$sqlite_bin" ] && [ -f "$HOME/.hermes/state.db" ] \
   # Filter the short activity hints on the source host, before transport.
   # Without Python the sqlite CLI below still returns categorical metadata.
   if command -v python3 >/dev/null 2>&1; then
-    if rows=$(python3 - "$HOME/.hermes/state.db" "$sid" "$limit" <<'PREVIEW'
+    if rows=$(python3 - "$HOME/.hermes/state.db" "$sid" "$limit" "$history_id" <<'PREVIEW'
 __HERMES_PYTHON__
 import json, sqlite3, sys
 db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=5)
 db.row_factory = sqlite3.Row
-print(json.dumps([dict(r) for r in hermes_rows(db, sys.argv[2], int(sys.argv[3]))], ensure_ascii=False))
+print(json.dumps([dict(r) for r in hermes_rows(db, sys.argv[2], int(sys.argv[3]), int(sys.argv[4] or 0))], ensure_ascii=False))
 PREVIEW
     ); then
       printf '%s' "$rows" | emit
@@ -861,7 +866,10 @@ PREVIEW
   if "$sqlite_bin" -readonly "$HOME/.hermes/state.db" 'select finish_reason,tool_calls from messages limit 0' >/dev/null 2>&1; then
     final_expr="(finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]'))"
   fi
-  if "$sqlite_bin" -readonly "$HOME/.hermes/state.db" "select tool_name,tool_call_id,tool_calls,json_valid('[]') from messages limit 0" >/dev/null 2>&1; then
+  if [ "${history_id:-0}" -gt 0 ]; then
+    "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" \
+      "select id, role, content, timestamp from messages where session_id='$sid' and active=1 and id<=$history_id and role in ('user','assistant') and coalesce(content,'')<>'' order by id desc limit $limit" 2>/dev/null | emit
+  elif "$sqlite_bin" -readonly "$HOME/.hermes/state.db" "select tool_name,tool_call_id,tool_calls,json_valid('[]') from messages limit 0" >/dev/null 2>&1; then
     "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" "__HERMES_STEPS__" 2>/dev/null | emit
   else
     "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" \
@@ -882,7 +890,7 @@ else
   done
 fi
 if [ -n "$py" ] && [ -f "$HOME/.hermes/state.db" ]; then
-  exec "$py" - "$HOME/.hermes/state.db" "$cwd" "$sid" "$limit" "$started_at" <<'PYTHON'
+  exec "$py" - "$HOME/.hermes/state.db" "$cwd" "$sid" "$limit" "$started_at" "$history_id" <<'PYTHON'
 __HERMES_PYTHON__
 import json
 import os
@@ -915,7 +923,7 @@ try:
     if not sid:
         sys.stdout.write("TMUXWEB_ERROR%sthis session has no messages yet\n" % sep)
         sys.exit(23)
-    rows = [dict(row) for row in hermes_rows(con, sid, limit)]
+    rows = [dict(row) for row in hermes_rows(con, sid, limit, int(sys.argv[6]) if len(sys.argv)>6 else None)]
 except Exception as exc:  # noqa: BLE001 - report and let the caller fall back
     sys.stderr.write("hermes transcript export failed: %s\n" % exc)
     sys.exit(4)
@@ -1050,10 +1058,11 @@ def transcript_state(host_id: str, pane_id: str) -> dict | None:
 def store_transcript_state(host_id: str, pane_id: str, state: dict) -> None:
     with TRANSCRIPT_STATE_LOCK:
         TRANSCRIPT_STATE[(host_id, pane_id)] = state
-        if len(TRANSCRIPT_STATE) > TRANSCRIPT_STATE_SIZE:
-            oldest = sorted(TRANSCRIPT_STATE.items(), key=lambda item: item[1].get("at", 0))
-            for old_key, _value in oldest[:len(TRANSCRIPT_STATE) - TRANSCRIPT_STATE_SIZE]:
-                TRANSCRIPT_STATE.pop(old_key, None)
+        used = 0
+        for index, (k, v) in enumerate(sorted(TRANSCRIPT_STATE.items(), key=lambda item: -item[1].get("at", 0))):
+            used += sys.getsizeof(v.get("buffer")) + sys.getsizeof(v.get("remainder"))
+            if index >= TRANSCRIPT_STATE_SIZE or used > 64 * 1024 * 1024:
+                TRANSCRIPT_STATE.pop(k, None)
 
 
 def drop_transcript_state(host_id: str, pane_id: str) -> None:
@@ -1067,12 +1076,22 @@ def cache_entry(key: tuple):
 
 
 def store_cache_entry(key: tuple, entry: dict) -> None:
+    # Count retained text and nested tool/widget payloads once at insertion.
+    def weight(value):
+        if isinstance(value, dict):
+            return sys.getsizeof(value) + sum(weight(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return sys.getsizeof(value) + sum(weight(v) for v in value)
+        return sys.getsizeof(value)
+
+    entry["weight"] = weight(entry["data"])
     with TRANSCRIPT_CACHE_LOCK:
         TRANSCRIPT_CACHE[key] = entry
-        if len(TRANSCRIPT_CACHE) > TRANSCRIPT_CACHE_SIZE:
-            oldest = sorted(TRANSCRIPT_CACHE.items(), key=lambda item: item[1].get("at", 0))
-            for old_key, _value in oldest[:len(TRANSCRIPT_CACHE) - TRANSCRIPT_CACHE_SIZE]:
-                TRANSCRIPT_CACHE.pop(old_key, None)
+        used = 0
+        for index, (k, v) in enumerate(sorted(TRANSCRIPT_CACHE.items(), key=lambda item: -item[1].get("at", 0))):
+            used += v.get("weight", 0)
+            if index >= TRANSCRIPT_CACHE_SIZE or used > 32 * 1024 * 1024:
+                TRANSCRIPT_CACHE.pop(k, None)
 
 
 def _parse_info_output(text: str) -> dict:
@@ -2538,9 +2557,10 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             return sleep_bundle.invoke(self, pane, "read", pane["sleep_session"], limit)
         limit = max(1, min(int(limit), 1000))
         host_id = self.host.get("id") or ""
+        history_id = int((pane or {}).get("_history_id") or 0)
         key = (host_id, pane_id, limit)
-        state = transcript_state(host_id, pane_id)
-        entry = cache_entry(key)
+        state = None if history_id else transcript_state(host_id, pane_id)
+        entry = None if history_id else cache_entry(key)
         now = time.monotonic()
         # A file stat alone cannot detect /resume or a reused pane. Invalidate
         # every page size together, even when the old wire file never changes.
@@ -2576,6 +2596,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         # 跟读只对纯文本 transcript 有效：hermes-rows 的 primary 是 SQLite 库，
         # tail 它会把二进制页追加进 JSON 缓冲，下一次解析必坏。
         if (state and state.get("primary")
+                and (not state.get("codex_window") or limit <= state.get("window_limit", 0))
                 and state.get("format") in TAILABLE_TRANSCRIPT_FORMATS):
             try:
                 header, payload, state = self._follow_transcript(host_id, pane_id, state)
@@ -2586,7 +2607,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                 header, payload = {}, b""
         if not header:
             command = (f"sh -c {shlex.quote(REMOTE_TRANSCRIPT_SCRIPT)} "
-                       f"sh {shlex.quote(pane_id)} {limit}")
+                       f"sh {shlex.quote(pane_id)} {limit}" + (f" {history_id}" if history_id else ""))
             started_at = time.monotonic()
             try:
                 completed = self.run(command, timeout=self.transcript_timeout)
@@ -2607,7 +2628,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                     if detail:
                         raise RuntimeError(detail) from None
                 raise
-            drop_transcript_state(host_id, pane_id)
+            if not history_id:
+                drop_transcript_state(host_id, pane_id)
             state = {
                 "provider": header.get("TMUXWEB_PROVIDER", ""),
                 "bound": header.get("TMUXWEB_BOUND", "0"),
@@ -2617,19 +2639,20 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                 "session": header.get("TMUXWEB_SESSION", ""),
                 "primary": header.get("TMUXWEB_PRIMARY", ""),
                 "offset": self._stamp_size(header.get("TMUXWEB_STAMP", "")),
-                "buffer": payload,
+                "buffer": "" if header.get("TMUXWEB_FORMAT") == "hermes-rows" else payload,
                 "codex_window": header.get("TMUXWEB_WINDOW") == "codex",
+                "window_limit": limit,
                 "at": now,
                 "pane": pane_id,
                 "title": header.get("TMUXWEB_TITLE", ""),
                 "relocated_at": now,
             }
-            if state["primary"]:
+            if state["primary"] and not history_id:
                 store_transcript_state(host_id, pane_id, state)
         try:
             data = transcript_reader.parse_remote_payload(
                 header.get("TMUXWEB_PROVIDER", ""), header.get("TMUXWEB_FORMAT", "jsonl"),
-                state.get("buffer", payload), limit, header.get("TMUXWEB_SESSION", ""), 0,
+                state.get("buffer") or payload, limit, header.get("TMUXWEB_SESSION", ""), 0,
             )
         except transcript_reader.TranscriptError:
             # hermes-rows 才有这个回退：取坏的包（比如传输中途截断）不该直接把
@@ -2656,6 +2679,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         probe = [primary] if primary else []
         if primary and header.get("TMUXWEB_FORMAT") == "hermes-rows":
             probe.append(primary + "-wal")
+        if history_id:
+            return data
         store_cache_entry(key, {"data": copy.deepcopy(data), "at": now, "probe": probe, "stamp": stamp,
                                 "marker": state.get("marker", "")})
         return data

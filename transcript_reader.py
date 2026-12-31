@@ -224,7 +224,7 @@ def limit_cap(limit, ceiling=None):
     return max(1, min(int(limit), max(1, ceiling)))
 
 
-def reverse_lines(path, chunk_size=64 * 1024, max_line=8 * 1024 * 1024, *, end=None):
+def reverse_lines(path, chunk_size=64 * 1024, max_line=8 * 1024 * 1024, *, end=None, budget=16 * 1024 * 1024):
     """Yield non-empty lines from the end of a file without reading all of it."""
     with Path(path).open("rb") as handle:
         handle.seek(0, os.SEEK_END)
@@ -233,36 +233,41 @@ def reverse_lines(path, chunk_size=64 * 1024, max_line=8 * 1024 * 1024, *, end=N
             if not 0 <= end <= position:
                 raise ValueError("transcript changed during read")
             position = end
+        floor = max(0, position - budget)
         remainder = b""
-        while position > 0:
-            size = min(chunk_size, position)
+        skipping = False
+        while position > floor:
+            size = min(chunk_size, position - floor)
             position -= size
             handle.seek(position)
-            block = handle.read(size) + remainder
-            parts = block.split(b"\n")
+            block = handle.read(size)
+            if skipping:
+                cut = block.rfind(b"\n")
+                if cut < 0:
+                    continue
+                block = block[:cut]
+                skipping = False
+            parts = (block + remainder).split(b"\n")
             remainder = parts[0]
             if len(remainder) > max_line:
                 remainder = b""
+                skipping = True
             for raw in reversed(parts[1:]):
                 if raw and len(raw) <= max_line:
                     yield raw.decode(errors="replace")
-        if remainder and len(remainder) <= max_line:
+        if not floor and remainder and not skipping:
             yield remainder.decode(errors="replace")
 
 
 def file_contains(path, needle):
+    # Titles tend to occur near the beginning, screen text near the end.
     target = needle.encode()
-    overlap = max(0, len(target) - 1)
-    previous = b""
     with Path(path).open("rb") as handle:
-        while True:
-            block = handle.read(64 * 1024)
-            if not block:
-                return False
-            data = previous + block
-            if target in data:
-                return True
-            previous = data[-overlap:] if overlap else b""
+        if target in handle.read(256 * 1024):
+            return True
+        end = handle.seek(0, os.SEEK_END)
+        handle.seek(max(0, end - 512 * 1024))
+        return target in handle.read(512 * 1024)
 
 
 def content_text(content, allowed_types):
@@ -298,13 +303,11 @@ def tail_model(path, tail: int = 262144) -> str:
         size = os.path.getsize(path)
         with open(path, "rb") as handle:
             handle.seek(max(0, size - tail))
-            chunk = handle.read().decode("utf-8", "replace")
+            chunk = handle.read(tail).decode("utf-8", "replace")
         found = MODEL_RE.findall(chunk)
         if not found:
-            # 尾部可能全是工具输出（没有 "model" 字段），退回读全文；只在一次
-            # 取不到时才付这个代价，且文件通常几十 MB 以内
             with open(path, "rb") as handle:
-                found = MODEL_RE.findall(handle.read().decode("utf-8", "replace"))
+                found = MODEL_RE.findall(handle.read(min(65536, tail)).decode("utf-8", "replace"))
     except OSError:
         return ""
     return found[-1].strip() if found else ""
@@ -872,7 +875,7 @@ def parse_claude(lines, limit, session_id="", mtime=0):
         if batch:
             seen.add(uuid)
             records.extend(reversed(batch))
-        if len(records) >= max_records:
+        if len(records) > max_records:
             has_more = True
             break
     records = records[:max_records]
@@ -956,13 +959,14 @@ def _codex_session_path(home, cwd, title, hint=None):
     session_id = None
     index_path = codex_home / "session_index.jsonl"
     if index_path.exists() and title:
-        for line in index_path.read_text(errors="replace").splitlines():
+        for line in reverse_lines(index_path, budget=1024 * 1024):
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue
             if entry.get("thread_name") == title:
                 session_id = entry.get("id")
+                break
     files = list((codex_home / "sessions").rglob("*.jsonl"))
     if hint:
         # the pane's own argv beats both the title index and the cwd guess
@@ -978,7 +982,7 @@ def _codex_session_path(home, cwd, title, hint=None):
     for path in sorted(files, key=_mtime, reverse=True):
         try:
             with path.open(errors="replace") as handle:
-                first = json.loads(handle.readline())
+                first = json.loads(handle.readline(262144))
         except (OSError, ValueError):
             continue
         payload = first.get("payload") or {}
@@ -1171,7 +1175,7 @@ def _codex_appends(handle, remaining, history_only=False):
 def _codex_cold_tail(handle, end, capacity, session_id, mtime):
     """Start at a complete row near EOF. Only page backwards when the
     suffix is self-contained for tool calls, model and outstanding questions.
-    Otherwise the caller must use the ordinary forward reader.
+    Otherwise the caller uses a bounded suffix aligned to a record boundary.
     """
     block = 8 * 1024 * 1024
     if end <= 2 * block:
@@ -1197,7 +1201,7 @@ def _codex_cold_tail(handle, end, capacity, session_id, mtime):
     records = state["records"]
     # Older calls cannot affect the latest user turn. Parse each older block
     # once and retain just the missing messages. No tool output is cached.
-    while start and len(records) < capacity + 1:
+    while start and end - start < 16 * 1024 * 1024 and len(records) < capacity + 1:
         stop = start
         start = boundary(stop)
         if start is None:
@@ -1216,6 +1220,7 @@ def _codex_cold_tail(handle, end, capacity, session_id, mtime):
             if len(records) == capacity + 1:
                 break
     handle.seek(offset)
+    state["truncated"] = bool(start)
     return state
 
 
@@ -1250,12 +1255,12 @@ def _codex_page(path, session_id, limit):
         with _CODEX_LOCK:
             cached = _CODEX_CACHE.pop(key, None)
         state = {}
-        capacity = max(cap, limit_cap(500))
+        capacity = cap
         if cached:
             old, offset, anchor, previous, weight = cached
             appended = stamp[:2] == old[:2] and stat.st_size > old[2] and stat.st_mtime_ns >= old[3]
             if (stamp == old or appended) and previous["records"].maxlen > cap:
-                if stamp == old or _codex_anchor(handle, offset) == anchor:
+                if stamp == old or (stat.st_size - offset <= 16 * 1024 * 1024 and _codex_anchor(handle, offset) == anchor):
                     state = previous
                     handle.seek(offset)
                     capacity = previous["records"].maxlen - 1
@@ -1265,9 +1270,12 @@ def _codex_page(path, session_id, limit):
             with _CODEX_COLD:
                 state = _codex_cold_tail(handle, stat.st_size, capacity, session_id, stat.st_mtime)
                 if state is None:
-                    handle.seek(0)
-                    state = {}
-                    lines = _codex_appends(handle, stat.st_size)
+                    start = max(0, stat.st_size - 16 * 1024 * 1024)
+                    handle.seek(start)
+                    if start:
+                        handle.readline(stat.st_size - start)
+                    state = {"truncated": bool(start)}
+                    lines = _codex_appends(handle, stat.st_size - handle.tell())
                 else:
                     lines = ()
                 page = parse_codex(lines, capacity, session_id, stat.st_mtime, state)
@@ -1292,7 +1300,7 @@ def _codex_page(path, session_id, limit):
                 used = sum(entry[-1] for entry in _CODEX_CACHE.values())
                 while len(_CODEX_CACHE) > 64 or used > _CODEX_CACHE_BYTES:
                     used -= _CODEX_CACHE.popitem(last=False)[1][-1]
-        page["has_more"] = page["has_more"] or len(page["messages"]) > cap
+        page["has_more"] = bool(state.get("truncated") or page["has_more"] or len(page["messages"]) > cap)
         page["messages"] = page["messages"][-cap:]
         if page.get("tool_steps"):
             recent = list(visible["records"])[-cap-1:]
@@ -1483,7 +1491,7 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             step_parts[step_id].append(text)
         else:
             continue
-        if len(items) + len(step_parts) >= max_records:
+        if len(items) + len(step_parts) > max_records:
             break
 
     for step_id in step_order:
@@ -1500,8 +1508,9 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
         seen.add(record["id"])
         record.pop("_seq", None)
         records.append(record)
-        if len(records) >= max_records:
+        if len(records) > max_records:
             has_more = True
+            records.pop()
             break
     records.reverse()
     return {"provider": "kimi", "session_id": session_id, "messages": records, **steps.attach(records),
@@ -1530,8 +1539,8 @@ def _hermes_session(connection, cwd, hint):
             return row
     query = (
         "SELECT s.id AS id FROM sessions s WHERE s.cwd = ? "
-        "ORDER BY (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.active = 1 "
-        "          AND COALESCE(m.content, '') <> '') = 0, "
+        "ORDER BY NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.active = 1 "
+        "          AND COALESCE(m.content, '') <> ''), "
         "         COALESCE(s.last_activity_at, s.started_at) DESC LIMIT 1"
     )
     try:
@@ -1606,7 +1615,14 @@ ORDER BY id DESC, idx DESC
 """.replace("__PROGRAMS__", str(tuple(PROGRAMS))).replace("__ACTIONS__", str(tuple(PROCESS_ACTIONS)))
 
 
-def hermes_rows(connection, sid, limit):
+def hermes_rows(connection, sid, limit, history_id=None):
+    if history_id:
+        # Include only the boundary and the next older page. Activity is
+        # requested separately on the live tail, never on a history page.
+        return connection.execute(
+            "SELECT id, role, content, timestamp FROM messages "
+            "WHERE session_id=? AND active=1 AND id<=? AND role IN ('user','assistant') "
+            "AND coalesce(content,'')<>'' ORDER BY id DESC LIMIT ?", (sid, int(history_id), limit)).fetchall()
     columns = {r[1] for r in connection.execute("PRAGMA table_info(messages)")}
     final = ("(finish_reason IN ('stop','end_turn') AND COALESCE(tool_calls,'') IN ('','null','[]'))"
              if {"finish_reason", "tool_calls"} <= columns else "0")
@@ -1625,7 +1641,7 @@ def hermes_rows(connection, sid, limit):
         "AND coalesce(content,'')<>'' ORDER BY id DESC LIMIT ?", (sid, limit)).fetchall()
 
 
-def read_hermes(home, cwd, limit, hint=None):
+def read_hermes(home, cwd, limit, hint=None, history_id=None):
     db_path = Path(home) / ".hermes" / "state.db"
     if not db_path.exists():
         raise TranscriptError("Hermes state database not found")
@@ -1635,7 +1651,7 @@ def read_hermes(home, cwd, limit, hint=None):
         if session is None:
             raise TranscriptError("Hermes session not found")
         session_id = session["id"]
-        rows = hermes_rows(connection, session_id, max(1, min(int(limit), 1000)))
+        rows = hermes_rows(connection, session_id, max(1, min(int(limit), 1000)) + 1, history_id)
     return parse_hermes_rows([dict(row) for row in rows], limit, session_id, _mtime(db_path))
 
 
@@ -1768,7 +1784,7 @@ PROVIDERS = tuple(adapter.name for adapter in adapters())
 AGENT_NAMES = agent_names()
 
 
-def read_transcript(provider, cwd, title, limit=200, home=None, hint=None, screen=None, kimi_home=None):
+def read_transcript(provider, cwd, title, limit=200, home=None, hint=None, screen=None, kimi_home=None, history_id=None):
     """Read a provider transcript for one pane.
 
     Everything provider-specific comes from the adapter: which function reads,
@@ -1780,6 +1796,8 @@ def read_transcript(provider, cwd, title, limit=200, home=None, hint=None, scree
         raise TranscriptError("structured transcript is not supported for this pane")
     home = Path(home) if home is not None else Path.home()
     kwargs = {}
+    if provider == "hermes" and history_id:
+        kwargs["history_id"] = history_id
     if provider == "kimi" and kimi_home:
         kwargs["kimi_home"] = kimi_home
     if adapter.takes_hint:

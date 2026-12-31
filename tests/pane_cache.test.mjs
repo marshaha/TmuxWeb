@@ -65,7 +65,7 @@ test('条数超出上限时先丢最久没看的', () => {
     // 让 at 递增，避免同一毫秒内排序不稳
     const key = `tmuxweb.cache.tx.%${i}`;
     const value = JSON.parse(store.get(key));
-    value.at = 1000 + i;
+    value.at = Date.now() - 1000 + i;
     store.set(key, JSON.stringify(value));
   }
   const keys = [...store.keys()].filter(k => k.startsWith('tmuxweb.cache.tx.'));
@@ -92,4 +92,18 @@ test('skill snapshots keep host contexts apart, preserve empty results and clear
   assert.equal(cache.readSkills('local'), null);
   cache.clear();
   assert.equal(cache.readSkills('remote'), null);
+});
+
+test('large rows cannot bypass either budget and old copies expire', () => {
+  const {cache, store}=load();
+  const put=(id,text)=>cache.saveTranscript(id,{messages:[{id:'a',text}]});
+  for(let n=0;n<12;n++)put('%'+n,'中'.repeat(125000));
+  assert.ok([...store.values()].reduce((n,s)=>n+s.length,0)<=1024*1024);
+  assert.ok(cache.readTranscript('%11'));
+  assert.equal(put('%11','a'.repeat(140000)),false);
+  assert.equal(cache.readTranscript('%11'),null);
+  assert.equal(put('%12','data:image/png;base64,1234567890'),false);
+  store.set('tmuxweb.cache.tx.%13',JSON.stringify({at:1,messages:[{id:'old'}]}));
+  assert.equal(cache.readTranscript('%13'),null);
+  assert.ok(!store.has('tmuxweb.cache.tx.%13'));
 });

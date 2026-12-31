@@ -2,7 +2,7 @@ import {AnsiUp} from '/assets/ansi_up.js?v=1';
 import {marked} from '/assets/marked.esm.js?v=1';
 (() => {
   const ansi=new AnsiUp();
-  const state={hosts:[],panes:[],treeOpen:new Set(),pendingMessages:new Map(),chatReceipts:new Map(),transcripts:new Map(),transcriptsEdit:new Map(),drafts:new Map(),transcriptMessages:[],transcriptLimit:300,hasMore:false,loadingEarlier:false,selected:null,ws:null,termWs:null,stick:true,mode:'chat',xterm:null,fit:null,resizeObserver:null,hiddenTimer:null,transcriptTimer:null,transcriptFailures:0,transcriptMtime:null,transcriptSig:null,filesPane:null,filesPicked:new Set(),filesAnchor:null,terminalMods:{ctrl:false,alt:false},kbShift:false,kbSymbols:false,viewportFitTimers:[],paneState:new Map(),stateAt:0,filesMode:false,filesPath:null,filesData:null,filesHidden:false,favorites:new Set(),capturePending:null,captureTimer:null,capturePainted:0,captureFitWidth:0,captureFitSize:0,serverVersion:'',versionToast:{shownFor:'',dismissedFor:'',visible:false},versionPollRound:0};
+  const state={hosts:[],panes:[],treeOpen:new Set(),pendingMessages:new Map(),chatReceipts:new Map(),transcripts:new Map(),transcriptsEdit:new Map(),drafts:new Map(),transcriptMessages:[],transcriptLimit:40,beforeCursor:null,hasMore:false,loadingEarlier:false,selected:null,ws:null,termWs:null,stick:true,mode:'chat',xterm:null,fit:null,resizeObserver:null,hiddenTimer:null,transcriptTimer:null,transcriptFailures:0,transcriptMtime:null,transcriptSig:null,filesPane:null,filesPicked:new Set(),filesAnchor:null,terminalMods:{ctrl:false,alt:false},kbShift:false,kbSymbols:false,viewportFitTimers:[],paneState:new Map(),stateAt:0,filesMode:false,filesPath:null,filesData:null,filesHidden:false,favorites:new Set(),capturePending:null,captureTimer:null,capturePainted:0,captureFitWidth:0,captureFitSize:0,serverVersion:'',versionToast:{shownFor:'',dismissedFor:'',visible:false},versionPollRound:0};
   const $=id=>document.getElementById(id),list=$('pane-list'),term=$('terminal'),scroll=$('scroll'),input=$('input'),send=$('send');
   try{const saved=JSON.parse(localStorage.getItem('tmux-tree-open')||'[]');if(Array.isArray(saved))state.treeOpen=new Set(saved.filter(key=>typeof key==='string'));}catch{localStorage.removeItem('tmux-tree-open');}
   function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -4525,7 +4525,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   document.addEventListener('keydown',event=>{if(event.key==='Escape' && !$('md-viewer').hidden)closeMarkdownViewer();});
   // Keep every loaded message mounted. Rich blocks fall back to readable source
   // when necessary to leave room for the rest of the page within the DOM budget.
-  const TRANSCRIPT_PAGE=300,TRANSCRIPT_PAGE_MAX=500;
+  const TRANSCRIPT_PAGE=40,TRANSCRIPT_PAGE_MAX=500;
   function sinceSeconds(value){if(!value)return 0;let seconds=0;
     if(typeof value==='number')seconds=value>1e12?value/1000:value;
     else{const parsed=Date.parse(String(value));if(!Number.isNaN(parsed))seconds=parsed/1000;
@@ -4637,7 +4637,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     bar.hidden=!(state.hasMore&&state.mode==='chat'&&state.selected);
     button.disabled=!!state.loadingEarlier||capped;
     button.textContent=state.loadingEarlier?'加载中…':(capped?`只保留最近 ${TRANSCRIPT_PAGE_MAX} 条`:'加载更早的消息');
-    button.title=capped?`一次最多展开 ${TRANSCRIPT_PAGE_MAX} 条（性能预算：约 12k 节点封顶），再多就卡了`:'把上一次的 300 条再接上来';}
+    button.title=capped?`一次最多展开 ${TRANSCRIPT_PAGE_MAX} 条（性能预算：约 12k 节点封顶），再多就卡了`:'每次最多读取 40 条';}
   // The message at the top of the viewport, with its distance from the
   // viewport top. Used to keep the reader's place across a rebuild: a
   // scrollHeight delta cannot do that under content-visibility, where
@@ -4658,19 +4658,29 @@ import {marked} from '/assets/marked.esm.js?v=1';
   async function loadEarlier(){const id=state.selected;
     if(!id||!state.hasMore||state.loadingEarlier||state.transcriptLimit>=TRANSCRIPT_PAGE_MAX)return;
     state.loadingEarlier=true;syncEarlierBar();
-    const selection=paneSelection,previous=state.transcriptMessages.length;
-    const limit=Math.min(TRANSCRIPT_PAGE_MAX,state.transcriptLimit*2);
+    const selection=paneSelection,session=state.transcriptSession,cursor=state.beforeCursor;
+    if(!session||!cursor){state.loadingEarlier=false;syncEarlierBar();toast('请刷新最近消息后重试。');return;}
+    const limit=Math.min(TRANSCRIPT_PAGE,TRANSCRIPT_PAGE_MAX-state.transcriptMessages.length);
     const controller = new AbortController();
     earlierRead = controller;
-    try{const d=await api(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${limit}`,{signal:controller.signal});
+    try{const d=await api(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${limit}&windowed=1&before=${encodeURIComponent(cursor)}&cached_session=${encodeURIComponent(session)}`,{signal:controller.signal});
       if(controller !== earlierRead || selection!==paneSelection||state.selected!==id||state.mode!=='chat')return;
-      const messages=d.messages||[];
+      if(session!==state.transcriptSession||session!==d.session_id||cursor!==state.beforeCursor)return;
+      const current=state.transcriptMessages,known=new Set(current.map(m=>String(m.id)));
+      const older=(d.messages||[]).filter(m=>!known.has(String(m.id)));
+      if(!older.length||older.length>limit)throw new Error('历史记录已变化，请刷新后重试。');
+      const messages=older.concat(current).slice(-TRANSCRIPT_PAGE_MAX);
       // The reader can keep scrolling while a remote answers, including back to the live end.
       const follow=state.stick && atBottom() && !relayView;
       const anchor=follow ? null : firstVisibleMessage();
-      state.transcriptLimit=limit;
-      state.hasMore=!!d.has_more&&messages.length>previous;
-      rememberTranscript(id,d);state.transcriptSig=d.signature||transcriptSignature(d);state.transcriptMtime=d.mtime;
+      state.transcriptLimit=messages.length;
+      state.beforeCursor=d.before_cursor||null;
+      state.hasMore=!!d.has_more;
+      const entry=state.transcripts.get(id);
+      if(entry&&entry.session===session){
+        Object.assign(entry,{messages,limit:messages.length,hasMore:state.hasMore,beforeCursor:state.beforeCursor});
+        pruneMemoryTails(id);
+      }
       renderTranscriptNow(messages);
       // The earlier-history bar can disappear when this batch reaches the start.
       // Finish its layout before restoring the reader, including in WebKit.
@@ -4684,23 +4694,58 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(state.loadingEarlier){state.loadingEarlier=false;syncEarlierBar();}
       }
     }}
+  // Retain previously loaded pages only when a fresh tail overlaps the
+  // same native session. A rotation or missed burst must never bridge a gap.
+  function acceptTail(d){
+    const rows=d.messages||[],prior=state.transcriptMessages;
+    if(d.session_id&&d.session_id===state.transcriptSession&&rows.length&&state.beforeCursor){
+      const idx=prior.findIndex(m=>m.id===rows[0].id);
+      if(idx>0&&d.has_more&&idx+rows.length<=TRANSCRIPT_PAGE_MAX){
+        d.messages=prior.slice(0,idx).concat(rows);
+        d.before_cursor=state.beforeCursor;
+        d.has_more=state.hasMore;
+      }
+    }
+    state.beforeCursor=d.before_cursor||null;
+    state.transcriptLimit=Math.max(TRANSCRIPT_PAGE,d.messages?.length||0);
+  }
+  const messageSizes=new WeakMap();
+  function pruneMemoryTails(id){
+    let left=8*1024*1024;
+    const entries=[...state.transcripts.entries()].sort((a,b)=>b[1].at-a[1].at);
+    for(const [key,item] of entries){
+      if(key===id||!item.bytes){
+        item.bytes=0;
+        for(const row of item.messages||[]){
+          let size=messageSizes.get(row);
+          if(size==null){size=2*JSON.stringify(row).length;messageSizes.set(row,size);}
+          item.bytes+=size;
+        }
+      }
+      if(item.bytes>left||(item.at&&Date.now()-item.at>60000))state.transcripts.delete(key);
+      else left-=item.bytes;
+    }
+  }
   function cachedTranscript(id){
     const memory=state.transcripts.get(id);
-    if(memory)return memory;
+    if(memory&&(!memory.at||Date.now()-memory.at<=60000))return memory;
+    if(memory)state.transcripts.delete(id);
     if(!window.TmuxPaneCache)return null;
     const disk=TmuxPaneCache.readTranscript(id,7*24*3600*1000);
     if(!disk)return null;
     // 从磁盘读出来的也放进内存工作集，后面 refresh 会就地覆盖
     state.transcripts.set(id,{...disk,at:0,mode:'transcript'});
+    pruneMemoryTails(id);
     return state.transcripts.get(id);
   }
   function rememberTranscript(id,d){if(!id||!d||!Array.isArray(d.messages))return;const previous=cachedTranscript(id)||{};
     const panePid=state.panes.find(p=>p.id===id)?.pane_pid||'';
     const session=d.session_id||'';
     const relay=previous.session===session && previous.panePid===panePid?previous.relay:null;
-    state.transcripts.set(id,{...previous,session,relay,limit:state.transcriptLimit,model:d.model||'',hasMore:!!d.has_more,
+    state.transcripts.set(id,{...previous,session,relay,beforeCursor:state.beforeCursor,limit:state.transcriptLimit,model:d.model||'',hasMore:!!d.has_more,
       messages:d.messages,toolSteps:d.tool_steps||null,provider:d.provider||previous.provider||'',
       mode:d.mode||'transcript',panePid,mtime:d.mtime,sig:d.signature||transcriptSignature(d),at:Date.now()});
+    pruneMemoryTails(id);
     if(window.TmuxPaneCache && !d.stepsOnly)TmuxPaneCache.saveTranscript(id,{messages:d.messages,panePid,session,provider:d.provider||'',mtime:d.mtime,sig:d.signature||transcriptSignature(d)});
     // keep the working set small: eight panes is more than a human switches between
     if(state.transcripts.size>8){const stale=[...state.transcripts.entries()].filter(([key])=>key!==id&&key!==state.selected)
@@ -4738,6 +4783,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
     }
     state.transcriptLimit=entry.limit;
+    state.beforeCursor=entry.beforeCursor||null;
     state.transcriptSession=entry.session;
     state.transcriptSig=entry.sig;
     state.transcriptMtime=entry.mtime;
@@ -4779,6 +4825,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const recent=recentTranscript(id);
     if(recent){
       state.transcriptLimit=recent.limit;
+      state.beforeCursor=recent.beforeCursor||null;
       state.transcriptSession=recent.session;
       state.hasMore=recent.hasMore;
       syncEarlierBar();
@@ -4899,7 +4946,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     syncAttachTitle(id);
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
-    $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');renderUnplacedReceipts([]);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
+    $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');renderUnplacedReceipts([]);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.beforeCursor=null;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
       const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('handoff-open').disabled=!selectedCaps().handoff_source||!!window.TmuxShare;$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!harnessPane(id))TmuxAgents.refresh();
     const searchBtn=$('chat-search-button');if(searchBtn)searchBtn.disabled=false;syncFavButton();
     queueState.items=[];renderQueueStrip();
@@ -4927,7 +4974,6 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(state.mode==='terminal'){connectTerminal(id);}
     else if(relayView?.pane===id){
       state.stick=false;
-      state.transcriptLimit=TRANSCRIPT_PAGE_MAX;
       connectTranscript(id,true,paintCachedRelay(relayView));
     }
     else if(paintCachedTranscript(id)){clientTrace(null,'sel:cached',id);
@@ -5693,17 +5739,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
         (kind === 'poll' || transcriptRead.kind === 'refresh' || transcriptRead.kind === kind)) return;
     const read = beginTranscriptRead(selection,kind);
     const fullFirst=!!state.needsFullTranscript;state.needsFullTranscript=false;
-    const limit=state.transcriptLimit;
+    const limit=TRANSCRIPT_PAGE;
     // 缓存只画了最后 40 条，全量补齐后内容会变长：读者原本就在最底部，补完也得还在底部
     const first=state.transcriptMtime===null;
     // 稳态轮询才挂长轮询：force/手动刷新走全量立即回；有基线（sig 或 since）才有得等
-    const steady=!force&&!refresh,longPoll=steady&&(!!state.transcriptSig||state.transcriptMessages.length>0);
+    const steady=!force&&!refresh&&!fullFirst,longPoll=steady&&(!!state.transcriptSig||state.transcriptMessages.length>0);
     const sinceId=(!force&&!refresh&&!fullFirst&&state.transcriptMessages.length)?String(state.transcriptMessages[state.transcriptMessages.length-1].id):'';
     let nextDelay=null;const asked=Date.now();
     try{const sig=!fullFirst&&state.transcriptSig?`&sig=${encodeURIComponent(state.transcriptSig)}`:'';
       const since=sinceId?`&since=${encodeURIComponent(sinceId)}`:'';
       const wait=longPoll?'&wait=20':'';
-      const d=await api(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${limit}${refresh?'&refresh=1':''}${sig}${since}${wait}`,{signal:read.controller.signal});if(read !== transcriptRead || selection!==paneSelection||state.selected!==id||state.mode!=='chat'||state.transcriptLimit!==limit)return;
+      const d=await api(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${limit}&windowed=1${refresh?'&refresh=1':''}${sig}${since}${wait}`,{signal:read.controller.signal});if(read !== transcriptRead || selection!==paneSelection||state.selected!==id||state.mode!=='chat')return;
       // 后台重试的状态也走这条轮询：必须在 unchanged 早退之前同步，否则
       // transcript 不动时气泡永远收不到终态。
       if (d.error && !d.messages?.length && !d.unchanged) throw new Error(d.error);
@@ -5721,10 +5767,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
         leaveRelayView();
         toast('会话记录已切换。');
       }
+      if(!d.incremental)acceptTail(d);
       if(d.session_id)state.transcriptSession=d.session_id;
       state.hibernated=!!d.hibernated;
       const signature=d.signature||transcriptSignature(d),changed=force||signature!==state.transcriptSig;
-      state.hasMore=!!d.has_more;syncEarlierBar();
+      if(!d.incremental)state.hasMore=!!d.has_more;
+      syncEarlierBar();
       if(d.model){modelState.current=d.model;$('model-current').textContent=modelLabel();}
       if(d.provider&&/^(codex|claude|hermes|kimi|agy)$/.test(d.provider))$('model-pick-wrap').hidden=false;
       state.transcriptProvider=d.provider||'';state.waiting=!!d.waiting;state.waitingSince=d.waiting_since||null;syncProgress();
@@ -5732,7 +5780,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(d.incremental){
         const merged=mergeIncrementalMessages(state.transcriptMessages,d.messages,sinceId);
         if(!merged){await refreshTranscript(id,{force:true});return;}
-        rememberTranscript(id,{...d,messages:merged,stepsOnly:!d.messages.length});
+        state.transcriptLimit=Math.max(TRANSCRIPT_PAGE,merged.length);
+        if(merged.length===TRANSCRIPT_PAGE_MAX)state.hasMore=true;
+        rememberTranscript(id,{...d,has_more:state.hasMore,messages:merged,stepsOnly:!d.messages.length});
         if(changed){state.lastTranscriptChange=Date.now();state.transcriptSig=signature;state.transcriptMtime=d.mtime;applyTranscriptUpdate(id,merged,follow||first,!d.waiting);syncProgress();}
         else {refreshSenderLedger();syncProgress();}
       }else{
@@ -6056,7 +6106,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       $('status-dot').className='status-dot live';$('status-text').textContent='正在读取对话…';
     }
     $('message-shell').hidden=true;$('transcript').classList.add('active');
-    try{const d=await apiProgress(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${state.transcriptLimit||TRANSCRIPT_PAGE}${senderParam}${validate}`,info=>{if(!retrying && read===transcriptRead)updateLoadCard(info);},read.controller.signal);if(read!==transcriptRead||selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
+    try{const d=await apiProgress(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${TRANSCRIPT_PAGE}&windowed=1${senderParam}${validate}`,info=>{if(!retrying && read===transcriptRead)updateLoadCard(info);},read.controller.signal);if(read!==transcriptRead||selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
       if (d.error && !d.messages?.length && !d.unchanged) throw new Error(d.error);
       clearReadRecovery();
       syncQuestionNotice(id,d);
@@ -6078,6 +6128,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         Object.assign(view,{history:null,sender:null,call:null,previous:null,following:null,offset:0,pending:atAnchor});
         if(d.session_id!==cached.session)view.pending=true;
       }
+      acceptTail(d);
       state.hasMore=!!d.has_more;syncEarlierBar();
       if(!d.messages||!d.messages.length){
         state.transcriptSession=d.session_id;
@@ -7569,7 +7620,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       bottomSwipeUntil = 0;
       restoreChatNavigation();
     }
-    if(scroll.scrollTop<32&&state.hasMore&&!state.loadingEarlier&&state.transcriptLimit<TRANSCRIPT_PAGE_MAX)loadEarlier();
+    if(scroll.scrollTop<32&&state.hasMore&&state.beforeCursor&&!state.loadingEarlier&&!state.stick&&state.transcriptLimit<TRANSCRIPT_PAGE_MAX&&scroll.scrollHeight>scroll.clientHeight+32)loadEarlier();
   };
   function chatNavigationHidden() {
     return state.mode === 'chat' && isMobile() && $('main').closest('.app').classList.contains('mobile-chat-compact');

@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -138,12 +138,19 @@ def main():
                     if path == "/api/hosts":
                         return r.fulfill(json={"hosts":[{"id":"localhost","name":"开发服务器","panes":[first,second]}]})
                     if path.endswith("/transcript"):
-                        if "limit=500" in url.query and "sig=" not in url.query and "since=" not in url.query:
-                            pending.append(r)
-                            return
+                        q = parse_qs(url.query)
+                        assert q.get("windowed") == ["1"] and int(q["limit"][0]) <= 40, url.query
+                        if "before" in q:
+                            depth = int(q["before"][0])
+                            if depth == 40:
+                                pending.append(r)
+                                return
+                            count = min(500-depth,40)
+                            return r.fulfill(json={"provider":"codex","session_id":"reader",
+                                "messages":messages[-depth-count:-depth],"has_more":True,"before_cursor":str(depth+count)})
                         if "since=" in url.query or "sig=" in url.query:
                             return r.fulfill(json={"unchanged":True,"has_more":True})
-                        return r.fulfill(json={"provider":"codex","session_id":"reader","messages":messages[-300:],
+                        return r.fulfill(json={"provider":"codex","session_id":"reader","messages":messages[-40:],"before_cursor":"40",
                                                "signature":"initial","mtime":1,"has_more":True})
                     return r.fulfill(json={"items":[],"panes":[],"messages":[],"prefs":{},"hosts":[]})
 
@@ -151,12 +158,12 @@ def main():
                 page.route_web_socket("**/*",lambda ws:None)
                 page.goto("http://tmuxweb.test/?pane=%254")
                 rows = page.locator("#transcript-messages .chat-message")
-                expect(rows).to_have_count(300)
+                expect(rows).to_have_count(40)
                 check_notice_navigation(page, width)
                 box = page.locator("#scroll")
                 jump = page.locator("#jump")
                 # Fetch older rows, then continue reading lower down while the server is busy.
-                with page.expect_request(lambda r: "/transcript?limit=500" in r.url):
+                with page.expect_request(lambda r: "before=40" in r.url):
                     box.evaluate("""el=>{
                         el.scrollTop=0;
                         document.getElementById('load-earlier').click();
@@ -166,7 +173,7 @@ def main():
                         break
                     page.wait_for_timeout(25)
                 assert pending, "earlier-page request did not start"
-                reading = page.locator('#transcript-messages [data-id="357"]')
+                reading = page.locator('#transcript-messages [data-id="497"]')
                 reading.evaluate("el=>el.scrollIntoView({block:'center'})")
                 expect(jump).to_be_visible()
                 offset = lambda: reading.evaluate("el=>el.getBoundingClientRect().top")
@@ -179,11 +186,15 @@ def main():
                     assert jump_box["y"] + jump_box["height"] + 4 <= status_box["y"], (width,size,jump_box,status_box)
                 progress.evaluate("el=>el.style.removeProperty('font-size')")
                 before = offset()
-                pending.pop(0).fulfill(json={"provider":"codex","session_id":"reader","messages":messages[-500:],
-                                             "signature":"older","mtime":2,"has_more":False})
-                expect(rows).to_have_count(500)
+                pending.pop(0).fulfill(json={"provider":"codex","session_id":"reader","messages":messages[-80:-40],
+                                             "before_cursor":"80","has_more":True})
+                expect(rows).to_have_count(80)
                 page.evaluate("()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
                 assert abs(before-offset())<=2, (width,before,offset())
+                for count in [*range(120,500,40),500]:
+                    page.locator("#load-earlier").evaluate("b=>b.click()")
+                    expect(rows).to_have_count(count)
+                expect(page.locator("#load-earlier")).to_be_disabled()
                 assert page.locator("*").count() <= 12000
                 composer = page.locator("#input")
                 composer.fill("正在打字的草稿")

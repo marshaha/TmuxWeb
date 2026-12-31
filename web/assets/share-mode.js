@@ -55,7 +55,7 @@
     let saved = false;
     try { saved = !!localStorage.getItem('tmuxweb.cache.tx.' + share.slug + '~' + opening); } catch {}
     // With a saved copy the console asks only whether it changed; without one it needs the page of messages.
-    if (!saved) ahead('/api/panes/' + encodeURIComponent(opening) + '/transcript?limit=300');
+    if (!saved) ahead('/api/panes/' + encodeURIComponent(opening) + '/transcript?limit=40&windowed=1');
   }
   window.fetch = async (input,init) => {
     const target = typeof input === 'string' || input instanceof URL ? scoped(String(input)) : null;

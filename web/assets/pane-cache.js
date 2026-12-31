@@ -21,8 +21,8 @@
   const MODELS_KEY = 'tmuxweb.cache.models.v1' + scope;
   const TX_PREFIX = 'tmuxweb.cache.tx.' + (share ? share + '~' : '');
   const MAX_TX = 12;
-  const PER_TX_CHARS = 400_000;
-  const TOTAL_CHARS = 3_000_000;
+  const PER_TX_CHARS = 128 * 1024;
+  const TOTAL_CHARS = 1024 * 1024;
   const TX_MESSAGES = 40;
 
   function readJSON(key) {
@@ -51,26 +51,27 @@
     return keys;
   }
 
-  // 按体积 + 条数收一遍；keepKey 那条不动
-  function prune(keepCount, keepKey) {
-    const entries = txKeys().map(key => {
-      const value = readJSON(key) || {};
-      return {key, at: value.at || 0, size: (localStorage.getItem(key) || '').length};
-    }).sort((left, right) => left.at - right.at);
-
-    let total = entries.reduce((sum, item) => sum + item.size, 0);
-    while (entries.length > Math.max(0, keepCount)) {
-      const oldest = entries.shift();
-      if (!oldest) break;
-      if (oldest.key === keepKey) continue;
-      localStorage.removeItem(oldest.key);
-      total -= oldest.size;
+  // Entries start with the timestamp. Eviction must not decode all cached
+  // conversations on each append. Reserve room for the replacement first.
+  function prune(keepCount, keepKey, incoming=0) {
+    const entries=[];
+    let total=incoming;
+    for(const key of txKeys()){
+      if(key===keepKey)continue;
+      const raw=localStorage.getItem(key)||'';
+      const at=Number(/^\{"at":(\d+)/.exec(raw.slice(0,36))?.[1]||0);
+      if(!at||raw.length>PER_TX_CHARS||Date.now()-at>7*86400000){
+        localStorage.removeItem(key);
+        continue;
+      }
+      entries.push({key,at,size:raw.length});
+      total+=raw.length;
     }
-    while (total > TOTAL_CHARS && entries.length) {
-      const oldest = entries.shift();
-      if (oldest.key === keepKey) continue;
+    entries.sort((a,b)=>b.at-a.at);
+    while(entries.length&&(entries.length>keepCount||total>TOTAL_CHARS)){
+      const oldest=entries.pop();
       localStorage.removeItem(oldest.key);
-      total -= oldest.size;
+      total-=oldest.size;
     }
   }
 
@@ -114,24 +115,27 @@
   // ---------------------------------------------------------------- transcripts
   function saveTranscript(id, data) {
     if (!id || !data || !Array.isArray(data.messages) || !data.messages.length) return false;
-    const messages = data.messages.slice(-TX_MESSAGES);
-    const panePid = data.panePid || '';
-    let payload = JSON.stringify({
-      at: Date.now(),
-      mtime: data.mtime || null,
-      provider: data.provider || '', panePid, session:data.session,
-      sig: data.sig || '',
-      messages,
-    });
-    if (payload.length > PER_TX_CHARS) {          // 单条就超标：从最早的开始丢
-      while (payload.length > PER_TX_CHARS && messages.length > 4) {
-        messages.shift();
-        payload = JSON.stringify({at: Date.now(), mtime: data.mtime || null,
-                                  provider: data.provider || '', panePid, session:data.session, sig: data.sig || '', messages});
+    try {
+      const key=TX_PREFIX+id,rows=[];
+      const head=JSON.stringify({at:Date.now(),mtime:data.mtime||null,provider:data.provider||'',
+        panePid:data.panePid||'',session:data.session,sig:data.sig||''}).slice(0,-1)+',"messages":[';
+      let remaining=PER_TX_CHARS-head.length-2;
+      for(let i=data.messages.length-1;i>=0&&rows.length<TX_MESSAGES;i--){
+        const row=data.messages[i];
+        if(row.text?.length>remaining)break;
+        const part=JSON.stringify(row);
+        remaining-=part.length+(rows.length?1:0);
+        if(remaining<0||/data:[^",]{1,100};base64,/i.test(part))break;
+        rows.push(part);
       }
-    }
-    prune(MAX_TX - 1, TX_PREFIX + id);
-    return writeJSON(TX_PREFIX + id, JSON.parse(payload));
+      if(!rows.length){forgetTranscript(id);return false;}
+      const payload=head+rows.reverse().join(',')+']}';
+      const old=localStorage.getItem(key);
+      if(old&&old.slice(old.indexOf(','))===payload.slice(payload.indexOf(',')))return true;
+      prune(MAX_TX-1,key,payload.length);
+      localStorage.setItem(key,payload);
+      return true;
+    } catch {return false;}
   }
 
   function forgetTranscript(id) {
@@ -140,10 +144,16 @@
 
   function readTranscript(id, maxAge) {
     if (!id) return null;
-    const data = readJSON(TX_PREFIX + id);
+    let data;
+    try {
+      const raw=localStorage.getItem(TX_PREFIX+id);
+      if(!raw)return null;
+      if(raw.length>PER_TX_CHARS){forgetTranscript(id);return null;}
+      data=JSON.parse(raw);
+    } catch {forgetTranscript(id);return null;}
     if (!data || !Array.isArray(data.messages) || !data.messages.length) return null;
     const age = Date.now() - (data.at || 0);
-    if (maxAge && age > maxAge) return null;
+    if (age > Math.min(maxAge||Infinity,7*86400000)||data.messages.length>TX_MESSAGES) {forgetTranscript(id);return null;}
     return {messages: data.messages, mtime: data.mtime, provider: data.provider,
             sig: data.sig, session:data.session, age, cachedAt:data.at, panePid:data.panePid || ''};
   }
@@ -180,6 +190,7 @@
     }
   }
 
+  try { prune(MAX_TX); } catch { /* no local storage */ }
   window.TmuxPaneCache = {saveHosts, readHosts, saveTranscript, readTranscript, forgetTranscript, saveSkills, readSkills,
     readModels: key => readSkills(key, MODELS_KEY), saveModels: (key,data) => saveSkills(key,data,MODELS_KEY), clear};
 })();

@@ -23,7 +23,7 @@ def main():
                 delivered = False
                 historical = False
                 unplaced = False
-                latest = 80
+                latest = 36
                 context_reads = []
                 held_validations = []
                 delay_validation = False
@@ -159,7 +159,7 @@ def main():
                 assert context_reads==[], (width,context_reads)
                 latest+=1
                 page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-                expect(page.locator('[data-id="reply-80"]')).to_have_count(1)
+                expect(page.locator('[data-id="reply-36"]')).to_have_count(1)
                 expect(anchor).to_be_in_viewport()
                 delivered=True
                 back.click()
@@ -167,9 +167,9 @@ def main():
                 expect(sent.locator('footer span')).to_have_text('目标会话已接收')
                 expect(sent).to_be_in_viewport()
                 expect(page.locator('[data-id="reply-0"]')).to_be_visible()
-                page.locator('[data-id="reply-40"]').scroll_into_view_if_needed()
+                page.locator('[data-id="reply-18"]').scroll_into_view_if_needed()
                 page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-                expect(page.locator('[data-id="reply-40"]')).to_be_in_viewport()
+                expect(page.locator('[data-id="reply-18"]')).to_be_in_viewport()
                 expect(page.locator('.composer')).to_be_visible()
                 assert page.evaluate('window.originalChatDocument===true')
                 assert sent.evaluate("el=>el.previousElementSibling.dataset.id==='q' && el.nextElementSibling.dataset.id==='reply-0'")
@@ -190,6 +190,8 @@ def main():
                 page.locator('[data-id="reply-249"]').scroll_into_view_if_needed()
                 expect(page.locator('[data-id="reply-499"]')).to_have_count(1)
                 page.locator('[data-id="reply-499"]').scroll_into_view_if_needed()
+                expect(page.locator('[data-id="reply-749"]')).to_have_count(1)
+                page.locator('[data-id="reply-749"]').scroll_into_view_if_needed()
                 expect(page.locator('[data-id="reply-799"]')).to_have_count(1)
                 expect(page.locator('.composer')).to_be_visible()
                 assert ('received',250) in context_reads

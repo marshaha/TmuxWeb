@@ -3,7 +3,7 @@
 // 背景：当年照 Open WebUI 的做法给离屏消息挂 content-visibility:auto 省绘制，
 // 结果 WebKit 上留下空白消息（#26712），Windows Chrome 更狠 —— 侧边栏点开 #378
 // 直接 STATUS_BREAKPOINT 整页崩（2026-11-20，?nocv=1 关掉就正常）。
-// 转录最多 300 条、每条几 KB，省下来的绘制时间不值这个风险。
+// 转录最多 500 条、每条几 KB，省下来的绘制时间不值这个风险。
 //
 // 运行：node --test tests/js/content-visibility.test.mjs
 import test from 'node:test';
@@ -40,7 +40,7 @@ test('加载更早消息按"可见消息"锚定，而不是按 scrollHeight 差'
 
 test('展开历史有条数上限，到顶后按钮变禁用并说明原因', () => {
   // 没有虚拟化之后，DOM 就是实打实的节点：上限按节点预算算（约 24 节点/条，12k 封顶 → 500）。
-  assert.match(page, /TRANSCRIPT_PAGE=300,TRANSCRIPT_PAGE_MAX=500/,
+  assert.match(page, /TRANSCRIPT_PAGE=40,TRANSCRIPT_PAGE_MAX=500/,
     '上限为 500 条');
   assert.ok(page.includes('const capped=state.transcriptLimit>=TRANSCRIPT_PAGE_MAX;'),
     '到顶要能被识别出来');

@@ -236,6 +236,60 @@ def transcript_widget_digest(messages) -> str:
     ).hexdigest()[:16]
 
 
+# The cursor is a position hint, never an authorization token. Every request
+# goes through the same pane lookup and share checks as a normal tail read.
+CHAT_PAGE_ROWS = 40
+CHAT_HISTORY_ROWS = 500
+CHAT_PAGE_BYTES = 1024 * 1024
+
+
+def page_anchor(pane_id, session, provider, row):
+    fields = (pane_id, session, provider, row.get("id"), row.get("role"),
+              row.get("timestamp"), row.get("text"))
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, default=str).encode()).hexdigest()[:32]
+
+
+def transcript_window(data, pane_id, count, cursor, session, previous_depth=0):
+    rows = data.get("messages") or []
+    sid = data.get("session_id") or ""
+    provider = data.get("provider")
+    stop = len(rows)
+    if cursor:
+        if not session or sid != session:
+            raise HTTPException(409, "transcript_session_changed")
+        matches = [i for i, row in enumerate(rows)
+                   if page_anchor(pane_id, sid, provider, row) == cursor]
+        if len(matches) != 1 or not matches[0]:
+            raise HTTPException(409, "transcript_cursor_stale")
+        stop = matches[0]
+    # Bound the serialized rows too. Never cache or return half a message.
+    remaining = CHAT_PAGE_BYTES
+    start = stop
+    while start > max(0, stop - count):
+        row = rows[start-1]
+        if len(row.get("text") or "") > remaining:
+            break
+        remaining -= len(PlainJSONResponse(row).body) + 1
+        if remaining < 0:
+            break
+        start -= 1
+    if stop and start == stop:
+        raise HTTPException(413, "transcript_message_too_large")
+    depth = previous_depth + stop - start if previous_depth else len(rows) - start
+    more = bool(start or data.get("has_more"))
+    token = None
+    if more and sid and start < stop and depth < CHAT_HISTORY_ROWS:
+        token = f"{depth}." + page_anchor(pane_id, sid, provider, rows[start])
+        row_id = str(rows[start].get("id") or "")
+        if provider == "hermes" and re.fullmatch(r"[1-9][0-9]{0,17}", row_id):
+            token += "." + row_id
+    window = dict(messages=rows[start:stop], has_more=more, before_cursor=token,
+                  session_id=sid, provider=provider)
+    if cursor:
+        return window
+    return dict(data, **window)
+
+
 def transcript_signature(mtime, messages) -> str:
     """Poll signature; last ``|`` segment stays the tail message id
     (clients extract it as the ``since`` anchor)."""
@@ -1162,6 +1216,7 @@ class TmuxBackend:
                 provider, cwd, "" if bound else pane.get("title", ""), limit,
                 home=home, hint=hint, screen=lambda: self.capture(pane_id, 80, pane=pane),
                 **({"kimi_home":binding["home"]} if managed_kimi else {}),
+                **({"history_id":pane["_history_id"]} if provider == "hermes" and pane.get("_history_id") else {}),
             )
         except transcript_reader.TranscriptError as exc:
             raise TmuxError(str(exc)) from exc
@@ -9258,7 +9313,7 @@ def create_app(
             return await read()
         # A federated viewer must pass its own grants check first. Never join
         # another transport, a previous pane incarnation or an owner request.
-        key = (pane_id, limit, transcript_binding(pane), fed_agent)
+        key = (pane_id, limit, transcript_binding(pane), fed_agent, pane.get("_history_id"))
         task = transcript_reads.get(key)
         if task is None:
             async def shared_read():
@@ -9547,7 +9602,8 @@ def create_app(
 
     @app.get("/api/panes/{pane_id}/transcript")
     async def transcript(request: Request, pane_id: str, limit: int = 200, refresh: int = 0,
-                         sig: str = "", since: str = "", wait: float = 0, sent_relay: str = "", cached_session: str = ""):
+                         sig: str = "", since: str = "", wait: float = 0, sent_relay: str = "", cached_session: str = "",
+                         windowed: bool = False, before: str = ""):
         """Structured messages; ``sig`` lets an unchanged poll return a stub.
 
         The console polls this while a turn runs.  Sending 300 messages of JSON
@@ -9563,11 +9619,28 @@ def create_app(
         the baseline still matches, the request hangs until the session file
         moves, the agent's running state flips, or the deadline passes.
         ``refresh=1`` never hangs — a manual refresh answers immediately.
+        windowed=1 limits live reads to 40 messages. For older rows pass
+        before_cursor as before together with cached_session. A 409 requires
+        a new baseline for that pane.
+
         Remote panes keep the old behaviour for waiting (no local session
         file to probe, no stat to wait on); ``since`` still slices their
         already-read messages.
         """
         require_auth(request)
+        depth, cursor, history_id = 0, "", None
+        if before:
+            match = re.fullmatch(r"([1-9][0-9]{0,2})\.([0-9a-f]{32})(?:\.([1-9][0-9]{0,17}))?", before)
+            if (not match or not cached_session or int(match[1]) >= CHAT_HISTORY_ROWS
+                    or sig or since or wait or refresh or sent_relay):
+                raise HTTPException(422, "invalid_transcript_cursor")
+            depth, cursor = int(match[1]), match[2]
+            history_id = int(match[3]) if match[3] else None
+            windowed = True
+        if windowed:
+            limit = max(1, min(limit, CHAT_PAGE_ROWS, CHAT_HISTORY_ROWS - depth))
+            if "page-" not in sig:
+                sig = since = ""
         transport, actual, pane = await lookup_chat_target(pane_id)
         if (pane.get("sleep_session") and hasattr(transport, "wake_sleeping")
                 and request.scope.get("tmuxweb.share_wake", True)):
@@ -9611,7 +9684,13 @@ def create_app(
                             return PlainJSONResponse(await unchanged_stub(
                                 pane, hit, sig or hit["signature"], resend=resend_state))
         try:
-            data = await read_pane_transcript(pane_id, pane, limit, bool(refresh), target=(transport, actual))
+            # SQLite can seek directly to the previous page. Include the boundary
+            # row for identity validation. Other transports use a bounded suffix.
+            direct = (history_id and type(transport) in (TmuxBackend, SSHRunner)
+                      and not pane.get("sleep_session"))
+            source = dict(pane, _history_id=history_id) if direct else pane
+            size = limit + (1 if direct else depth)
+            data = await read_pane_transcript(pane_id, source, size, bool(refresh), target=(transport, actual))
             if request.scope.get("tmuxweb.share"):
                 data = without_step_previews(data)
             if cached_session and cached_session != data.get("session_id"):
@@ -9632,6 +9711,12 @@ def create_app(
                         m = dict(m, relay_receipt=route)
                     annotated.append(m)
                 data = dict(data, messages=annotated)
+            if windowed:
+                data = await asyncio.to_thread(transcript_window, data, pane_id, limit, cursor,
+                                               cached_session, depth if direct else 0)
+                if cursor:
+                    return PlainJSONResponse(data)
+                messages = data["messages"]
             signature = transcript_signature(data.get("mtime"), messages)
             route_tag = ""
             if routes or returned:
@@ -9662,6 +9747,9 @@ def create_app(
                 prefix = "steps-" + digest.hexdigest()[:24] + "-"
                 same_text = sig.startswith(route_tag + prefix)
                 signature = prefix + hashlib.sha256(repr(steps).encode()).hexdigest()[:16] + ";" + signature
+            if windowed:
+                # Separate page signatures from legacy windows and reused pane IDs.
+                route_tag += "page-" + hashlib.sha256(str(data.get("session_id")).encode()).hexdigest()[:20] + ";"
             signature = route_tag + signature
             last_role, last_user_ts = waiting_facts(messages)
             source_path = data.get("path")

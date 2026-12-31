@@ -38,8 +38,11 @@ def exercise(page, base_url, pane, result):
             route.fulfill(json={"unchanged": True, "has_more": False, "mtime": 1})
             return
         limit = int(query.get("limit", [300])[0])
-        route.fulfill(json={"provider": "hermes", "messages": messages[-limit:],
-                            "mtime": 1, "has_more": limit < len(messages)})
+        assert 0 < limit <= 40
+        depth = int(query.get("before", ["0"])[0])
+        route.fulfill(json={"provider":"hermes", "session_id":"batch",
+                            "messages":messages[max(0,500-depth-limit):500-depth],
+                            "before_cursor":str(depth+limit),"mtime":1,"has_more":depth+limit<500})
     page.route("**/transcript?*", transcript)
     page.goto(base_url + "/?" + urlencode({"pane": pane}), wait_until="domcontentloaded")
     inspect = page.locator("#inspect-interaction")
@@ -71,8 +74,9 @@ def exercise(page, base_url, pane, result):
             break
         time.sleep(.05)
     assert result.with_suffix(".ready").exists()
-    page.locator("#load-earlier").click()
-    expect(page.locator("#transcript-messages .chat-message")).to_have_count(500)
+    for count in [*range(80,500,40),500]:
+        page.locator("#load-earlier").evaluate("b=>b.click()")
+        expect(page.locator("#transcript-messages .chat-message")).to_have_count(count)
     placement.select_option("inline")
     # Manual display reads are briefly shared; an action always re-reads the hook.
     for _ in range(10):

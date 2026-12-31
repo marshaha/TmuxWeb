@@ -133,7 +133,7 @@ class HermesSessionChoiceTests(unittest.TestCase):
         self.assertIn("select s.id from sessions s where coalesce(s.started_at,0) between "
                       "$started_at - 5 and $started_at + 120 order by", self.script)
         self.assertNotIn("select s.id from sessions s order by", self.script)
-        self.assertIn('"$limit" "$started_at" <<\'PYTHON\'', self.script)
+        self.assertIn('"$limit" "$started_at" "$history_id" <<\'PYTHON\'', self.script)
 
 
 class RemoteTranscriptEncodingTests(unittest.TestCase):
@@ -1800,6 +1800,19 @@ class RemoteHostTests(unittest.TestCase):
         runner = self.make_runner()
         runner.run = fake_run
         return runner, calls
+
+    def test_hermes_older_page_isolated_from_live_tail(self):
+        def body(ids):
+            return self._rows_body(json.dumps([
+                dict(id=i, role="user", content=str(i), timestamp=i) for i in ids
+            ]))
+        runner, calls = self._hermes_rows_runner([body([9,8,7]), body([5,4,3])])
+        self.assertEqual(runner.transcript("%9", 2)["messages"][-1]["text"], "9")
+        old = runner.transcript("%9", 2, pane={"_history_id":5})
+        self.assertEqual([m["text"] for m in old["messages"]], ["4","5"])
+        self.assertTrue(calls[-1].endswith(" 2 5"))
+        self.assertEqual(runner.transcript("%9", 2)["messages"][-1]["text"], "9")
+        self.assertEqual(len(calls), 2)
 
     def test_hermes_rows_never_tails_the_database(self):
         """#57：跟读把 state.db 的二进制页追加进 JSON 缓冲，下一轮解析必坏。
