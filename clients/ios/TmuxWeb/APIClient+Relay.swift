@@ -268,34 +268,6 @@ struct AgentEvent: Decodable, Identifiable, Hashable {
     }
 }
 
-/// Arbitrary JSON rendered as pretty text for the operation
-/// log detail (request/result payloads have no fixed schema).
-struct RawJSONText: Decodable, Hashable {
-    var text: String
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            text = ""
-        } else if let value = try? container.decode(String.self) {
-            text = value
-        } else if let value = try? container.decode(Double.self) {
-            text = value == value.rounded()
-                ? String(Int(value)) : String(value)
-        } else if let value = try? container.decode(Bool.self) {
-            text = value ? "true" : "false"
-        } else if let value = try? container.decode([RawJSONText].self) {
-            text = "[" + value.map(\.text).joined(separator: ", ") + "]"
-        } else if let value = try? container.decode([String: RawJSONText].self) {
-            text = value.keys.sorted()
-                .map { "\($0): \(value[$0]?.text ?? "")" }
-                .joined(separator: "\n")
-        } else {
-            text = ""
-        }
-    }
-}
-
 struct AgentEventDetail: Decodable {
     var request: RawJSONText?
     var result: RawJSONText?

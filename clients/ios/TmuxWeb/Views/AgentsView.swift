@@ -26,9 +26,31 @@ struct AgentsView: View {
     @State private var callDetails: [String: RelayCall] = [:]
     @State private var expandedEvents: Set<String> = []
     @State private var eventDetails: [String: AgentEventDetail] = [:]
-    @State private var inFlight: Set<Segment> = []
-    @State private var generation = 0
+    /// Load gate: profile+pane+segment identity and
+    /// generation checked before every write (#413).
+    @State private var gate = AgentsPanelLogic.Gate()
+    @State private var detailTasks: [String: Task<Void, Never>] = [:]
+    @State private var detailGeneration = 0
+    @State private var sceneActive = true
+    /// Segment as last reported by onChange; load closures
+    /// capture a stale view struct, so identity checks read
+    /// this instead of the captured `segment`.
+    @State private var visibleSegment: Segment = .history
     @Environment(\.scenePhase) private var scenePhase
+
+    private var profileKey: String {
+        api.config.profileId + "|" + api.config.baseURL.absoluteString
+    }
+    /// Account+pane scope; a change invalidates every cache.
+    private var scopeKey: String { profileKey + "|" + (paneId ?? "") }
+    private func identity(for target: Segment)
+        -> AgentsPanelLogic.Identity {
+        AgentsPanelLogic.Identity(profile: profileKey, pane: paneId,
+                                  segment: target.rawValue)
+    }
+    private var currentIdentity: AgentsPanelLogic.Identity {
+        identity(for: visibleSegment)
+    }
 
     /// Settings/global (no pane) has no partners tab: globally
     /// it would duplicate history (#413 direction).
@@ -64,6 +86,7 @@ struct AgentsView: View {
     }
 
     var body: some View {
+        let byRef = paneIndex
         VStack(spacing: 0) {
             Picker("", selection: $segment) {
                 ForEach(visibleSegments, id: \.self) { seg in
@@ -100,7 +123,8 @@ struct AgentsView: View {
                                                description: Text("agent 之间往来时会出现在这里"))
                     }
                     ForEach(history) { call in
-                        callRow(call, historyMode: true)
+                        callRow(call, historyMode: true,
+                                byRef: byRef)
                     }
                 case .calls:
                     if calls.isEmpty, loaded.contains(.calls) {
@@ -109,7 +133,8 @@ struct AgentsView: View {
                                                description: Text("当前窗格还没有 relay 问答记录"))
                     }
                     ForEach(calls) { call in
-                        callRow(call, historyMode: false)
+                        callRow(call, historyMode: false,
+                                byRef: byRef)
                     }
                 case .events:
                     if events.isEmpty, loaded.contains(.events) {
@@ -129,17 +154,51 @@ struct AgentsView: View {
         .refreshable { await load(segment) }
         // Web parity: refresh on open/tab switch, then poll
         // every 4s while the panel stays open; the task is
-        // cancelled on dismiss or segment change.
-        .task(id: segment) {
-            await load(segment)
+        // cancelled on dismiss or identity change (profile,
+        // pane or segment), so A -> B -> A starts fresh.
+        .task(id: scopeKey + "|" + segment.rawValue) {
+            let target = segment
+            await load(target)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 if Task.isCancelled { break }
                 // Web document.hidden parity: no requests
                 // while backgrounded.
-                guard scenePhase == .active else { continue }
-                await load(segment)
+                guard sceneActive else { continue }
+                await load(target)
             }
+        }
+        .onAppear { sceneActive = scenePhase == .active }
+        .onChange(of: scenePhase) { _, phase in
+            sceneActive = phase == .active
+        }
+        .onChange(of: segment) { _, newSegment in
+            // The old segment's load and detail fetches may
+            // no longer write; cached details stay.
+            visibleSegment = newSegment
+            gate.invalidateStale(current: identity(for: newSegment))
+            cancelDetailTasks()
+        }
+        .onChange(of: scopeKey) { _, _ in
+            // Profile/pane changed under the panel: nothing
+            // cached or in flight may write into the new
+            // scope.
+            gate.invalidateStale(current: currentIdentity)
+            cancelDetailTasks()
+            history = []
+            calls = []
+            events = []
+            loaded = []
+            error = nil
+            refreshFailed = false
+            expandedCalls = []
+            callDetails = [:]
+            expandedEvents = []
+            eventDetails = [:]
+        }
+        .onDisappear {
+            gate.invalidate()
+            cancelDetailTasks()
         }
         .sheet(item: $selectedCall) { call in
             NavigationStack {
@@ -153,16 +212,54 @@ struct AgentsView: View {
         }
     }
 
+    /// Pane lookup by exact id and by Web label (old#32
+    /// distinct from #32); first pane wins a duplicate key.
+    private var paneIndex: [String: Pane] {
+        var index: [String: Pane] = [:]
+        for pane in panes {
+            if index[pane.id] == nil { index[pane.id] = pane }
+            let label = Self.paneLabel(pane)
+            if index[label] == nil { index[label] = pane }
+        }
+        return index
+    }
+
+    /// Web findPane: exact id first, then the normalized
+    /// ref (bare number = local #N, host:N = host#N).
+    private func resolvePane(_ ref: String?,
+                             byRef: [String: Pane]) -> Pane? {
+        guard let ref = AgentsPanelLogic.firstLabel([ref])
+        else { return nil }
+        if let exact = byRef[ref], exact.id == ref {
+            return exact
+        }
+        return byRef[AgentsPanelLogic.normalizedRef(ref)]
+    }
+
+    private func label(of ref: String?,
+                       byRef: [String: Pane]) -> String? {
+        resolvePane(ref, byRef: byRef).map(Self.paneLabel)
+            ?? AgentsPanelLogic.firstLabel([ref])
+    }
+
     @ViewBuilder
-    private func callRow(_ call: RelayCall, historyMode: Bool) -> some View {
-        let peerId = peerId(of: call, historyMode: historyMode)
-        let peerPane = peerId.flatMap { id in panes.first { $0.id == id } }
+    private func callRow(_ call: RelayCall, historyMode: Bool,
+                         byRef: [String: Pane]) -> some View {
+        let peerRef = peerId(of: call, historyMode: historyMode)
+        let peerPane = resolvePane(peerRef, byRef: byRef)
         VStack(alignment: .leading, spacing: 2) {
             Button { toggleCall(call) } label: {
-                RelayCallRow(call: call, historyMode: historyMode,
-                             paneId: paneId,
-                             peerLabel: peerPane.map(Self.paneLabel),
-                             meLabel: meLabel)
+                RelayCallRow(
+                    call: call, historyMode: historyMode,
+                    paneId: paneId,
+                    peerLabel: peerPane.map(Self.paneLabel)
+                        ?? AgentsPanelLogic.firstLabel(
+                            [call.peer, peerRef]),
+                    meLabel: label(of: paneId, byRef: byRef),
+                    parentLabel: label(of: call.parent,
+                                       byRef: byRef),
+                    childLabel: label(of: call.child,
+                                      byRef: byRef))
             }
             .buttonStyle(.plain)
             if expandedCalls.contains(call.id) {
@@ -176,7 +273,9 @@ struct AgentsView: View {
                 Text("结果").font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(full.displayReply
-                     ?? (full.error.map { "（没有回复：\($0)）" } ?? "（还在等）"))
+                     ?? AgentsPanelLogic.firstLabel([full.error])
+                        .map { "（没有回复：\($0)）" }
+                     ?? "（还在等）")
                     .font(.caption).textSelection(.enabled)
                 Button("完整详情") { selectedCall = full }
                     .font(.caption).buttonStyle(.borderless)
@@ -196,17 +295,12 @@ struct AgentsView: View {
         }
     }
 
-    /// Web findPane label: #N when numbered, else title.
-    /// Resolution is exact-id only: never infer an alias
-    /// from a bare pane number (#413 direction).
+    /// Web paneLabel: host prefix preserved (old#32 vs #32).
     private static func paneLabel(_ pane: Pane) -> String {
-        if let number = pane.number { return "#\(number)" }
-        return pane.displayTitle
-    }
-
-    private var meLabel: String? {
-        guard let paneId else { return nil }
-        return panes.first { $0.id == paneId }.map(Self.paneLabel)
+        AgentsPanelLogic.paneLabel(number: pane.number,
+                                   prefix: pane.prefix,
+                                   title: pane.displayTitle,
+                                   id: pane.id)
     }
 
     private func isIncoming(_ call: RelayCall, historyMode: Bool) -> Bool {
@@ -215,8 +309,74 @@ struct AgentsView: View {
     }
 
     private func peerId(of call: RelayCall, historyMode: Bool) -> String? {
-        if let peer = call.peer, !peer.isEmpty { return peer }
+        if let peer = AgentsPanelLogic.firstLabel([call.peer]) {
+            return peer
+        }
         return isIncoming(call, historyMode: historyMode) ? call.parent : call.child
+    }
+
+    // MARK: - detail fetches (cancellable, scope-checked)
+
+    private func cancelDetailTasks() {
+        detailGeneration += 1
+        for task in detailTasks.values { task.cancel() }
+        detailTasks = [:]
+    }
+
+    private func clearDetailTask(_ key: String, generation: Int) {
+        // A superseded task must not clear its replacement.
+        if generation == detailGeneration {
+            detailTasks[key] = nil
+        }
+    }
+
+    private func fetchCallDetail(_ id: String) {
+        let key = "call:" + id
+        guard detailTasks[key] == nil else { return }
+        let generation = detailGeneration
+        let scope = scopeKey
+        detailTasks[key] = Task {
+            defer { clearDetailTask(key, generation: generation) }
+            guard let full = try? await api.agentCall(id: id)
+            else { return }
+            guard !Task.isCancelled,
+                  generation == detailGeneration,
+                  scope == scopeKey,
+                  expandedCalls.contains(id) else { return }
+            if callDetails[id] != full { callDetails[id] = full }
+        }
+    }
+
+    private func fetchEventDetail(_ id: String) {
+        let key = "event:" + id
+        guard detailTasks[key] == nil else { return }
+        let generation = detailGeneration
+        let scope = scopeKey
+        detailTasks[key] = Task {
+            defer { clearDetailTask(key, generation: generation) }
+            guard let full = try? await api.agentEvent(id: id)
+            else { return }
+            guard !Task.isCancelled,
+                  generation == detailGeneration,
+                  scope == scopeKey,
+                  expandedEvents.contains(id) else { return }
+            eventDetails[id] = full
+        }
+    }
+
+    /// After a list write: an expanded call whose detail is
+    /// missing, or was cached while running and has since
+    /// changed status, refetches so the result shows.
+    private func refreshExpandedDetails(from items: [RelayCall]) {
+        for call in items where expandedCalls.contains(call.id) {
+            let cached = callDetails[call.id]
+            if cached == nil
+                || AgentsPanelLogic.detailNeedsRefetch(
+                    cachedStatus: cached?.status,
+                    listStatus: call.status) {
+                fetchCallDetail(call.id)
+            }
+        }
     }
 
     private func toggleCall(_ call: RelayCall) {
@@ -225,12 +385,9 @@ struct AgentsView: View {
             return
         }
         expandedCalls.insert(call.id)
-        guard callDetails[call.id] == nil else { return }
-        Task {
-            if let full = try? await api.agentCall(id: call.id),
-               expandedCalls.contains(call.id) {
-                callDetails[call.id] = full
-            }
+        let cached = callDetails[call.id]
+        if cached == nil || cached?.status == "running" {
+            fetchCallDetail(call.id)
         }
     }
 
@@ -249,7 +406,9 @@ struct AgentsView: View {
                     Text(request).font(.caption.monospaced())
                         .textSelection(.enabled)
                 }
-                let result = detail.error ?? detail.result?.text ?? ""
+                let result = AgentsPanelLogic.eventResultText(
+                    error: detail.error,
+                    result: detail.result?.text)
                 if !result.isEmpty {
                     Text("结果").font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -260,29 +419,50 @@ struct AgentsView: View {
         }
     }
 
+    /// Same completion rule for events: a detail cached
+    /// while the operation ran, still showing no result
+    /// after the list says it finished, refetches.
+    private func refreshExpandedEventDetails(
+        from items: [AgentEvent]) {
+        for event in items where expandedEvents.contains(event.id) {
+            let cached = eventDetails[event.id]
+            let cachedEmpty = cached.map {
+                AgentsPanelLogic.eventResultText(
+                    error: $0.error,
+                    result: $0.result?.text).isEmpty
+            } ?? true
+            if cached == nil
+                || (cachedEmpty && event.status != "running") {
+                fetchEventDetail(event.id)
+            }
+        }
+    }
+
     private func toggleEvent(_ event: AgentEvent) {
         if expandedEvents.contains(event.id) {
             expandedEvents.remove(event.id)
             return
         }
         expandedEvents.insert(event.id)
-        guard eventDetails[event.id] == nil else { return }
-        Task {
-            if let full = try? await api.agentEvent(id: event.id),
-               expandedEvents.contains(event.id) {
-                eventDetails[event.id] = full
-            }
+        if eventDetails[event.id] == nil
+            || event.status == "running" {
+            fetchEventDetail(event.id)
         }
     }
 
     private func load(_ target: Segment) async {
-        // No overlapping fetches for one segment; a late
-        // response for a segment no longer visible is dropped.
-        guard !inFlight.contains(target) else { return }
-        inFlight.insert(target)
-        generation += 1
-        let ticket = generation
-        defer { inFlight.remove(target) }
+        // One in-flight load per identity; a different
+        // identity supersedes it. Every write below checks
+        // cancellation AND identity/generation AND active
+        // scene through the gate -- never an OR.
+        guard let ticket = gate.begin(identity(for: target))
+        else { return }
+        defer { gate.finish(ticket) }
+        func mayWrite() -> Bool {
+            gate.mayWrite(ticket, cancelled: Task.isCancelled,
+                          sceneActive: sceneActive,
+                          current: currentIdentity)
+        }
         do {
             switch target {
             case .history:
@@ -292,29 +472,31 @@ struct AgentsView: View {
                 // displayed in history (Web deletes them too),
                 // so they must not defeat the unchanged guard.
                 for index in items.indices { items[index].duration = nil }
+                guard mayWrite() else { return }
                 if items != history { history = items }
+                refreshExpandedDetails(from: items)
             case .calls:
                 let items = try await api.agentCalls(
                     pane: paneId, limit: 40, relations: true)
+                guard mayWrite() else { return }
                 if items != calls { calls = items }
+                refreshExpandedDetails(from: items)
             case .events:
                 let items = try await api.agentEvents(pane: paneId, limit: 60)
+                guard mayWrite() else { return }
                 if items != events { events = items }
+                refreshExpandedEventDetails(from: items)
             }
-            guard ticket == generation || segment == target else { return }
+            guard mayWrite() else { return }
             loaded.insert(target)
-            if segment == target {
-                error = nil
-                refreshFailed = false
-            }
+            self.error = nil
+            refreshFailed = false
         } catch {
-            if Task.isCancelled { return }
-            if segment == target {
-                if loaded.contains(target) {
-                    refreshFailed = true
-                } else {
-                    self.error = "暂时无法读取，稍后重试"
-                }
+            guard mayWrite() else { return }
+            if loaded.contains(target) {
+                refreshFailed = true
+            } else {
+                self.error = "暂时无法读取，稍后重试"
             }
         }
     }
@@ -329,6 +511,8 @@ struct RelayCallRow: View {
     var paneId: String? = nil
     var peerLabel: String? = nil
     var meLabel: String? = nil
+    var parentLabel: String? = nil
+    var childLabel: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -350,7 +534,8 @@ struct RelayCallRow: View {
                         .background(.quaternary, in: Capsule())
                 }
                 Spacer()
-                if let created = call.created {
+                if let created = AgentsPanelLogic
+                    .saneTimestamp(call.created) {
                     if historyMode {
                         Text(Self.clock.string(
                             from: Date(timeIntervalSince1970: created)))
@@ -396,18 +581,17 @@ struct RelayCallRow: View {
     }
 
     private var directionText: String {
-        let peer = peerLabel ?? call.peer
-            ?? (incoming ? call.parent : call.child) ?? "外部调用"
-        if historyMode {
-            let me = meLabel ?? "当前会话"
-            return incoming ? "\(peer) → \(me)" : "\(me) → \(peer)"
-        }
-        if call.peer != nil || paneId != nil {
-            return (incoming ? "父会话 · " : "子会话 · ") + peer
-        }
-        let from = call.parent ?? "?"
-        let to = call.child ?? "?"
-        return "\(from) → \(to)"
+        AgentsPanelLogic.routeText(
+            historyMode: historyMode, incoming: incoming,
+            paneId: paneId, meLabel: meLabel,
+            peerLabel: peerLabel
+                ?? AgentsPanelLogic.firstLabel(
+                    [call.peer,
+                     incoming ? call.parent : call.child]),
+            parentLabel: parentLabel
+                ?? AgentsPanelLogic.firstLabel([call.parent]),
+            childLabel: childLabel
+                ?? AgentsPanelLogic.firstLabel([call.child]))
     }
 
     /// Web statusText: progress stage wins while running (and
@@ -435,10 +619,10 @@ struct RelayCallRow: View {
         } else {
             text = "已回复"
         }
-        if !historyMode, let duration = call.duration, duration > 0 {
-            text += " · " + (duration < 10
-                ? String(format: "%.1fs", duration)
-                : "\(Int(duration.rounded()))s")
+        if !historyMode,
+           let duration = AgentsPanelLogic
+               .durationText(call.duration) {
+            text += " · " + duration
         }
         return text
     }
@@ -482,7 +666,8 @@ struct AgentEventRow: View {
                         .background(.quaternary, in: Capsule())
                 }
                 Spacer()
-                if let at = event.at {
+                if let at = AgentsPanelLogic
+                    .saneTimestamp(event.at) {
                     Text(Date(timeIntervalSince1970: at), style: .relative)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -498,8 +683,9 @@ struct AgentEventRow: View {
                 if let actor = event.actor, !actor.isEmpty {
                     Text(actor).font(.caption2)
                 }
-                if let duration = event.duration, duration > 0 {
-                    Text(String(format: "%.1fs", duration)).font(.caption2)
+                if let duration = AgentsPanelLogic
+                    .durationText(event.duration) {
+                    Text(duration).font(.caption2)
                 }
             }
             .foregroundStyle(.tertiary)
@@ -540,6 +726,8 @@ struct RelayCallDetailView: View {
     let call: RelayCall
     @State private var detail: RelayCall?
     @State private var error: String?
+    @State private var sceneActive = true
+    @Environment(\.scenePhase) private var scenePhase
 
     private var shown: RelayCall { detail ?? call }
 
@@ -555,12 +743,14 @@ struct RelayCallDetailView: View {
                 if let status = shown.status { LabeledContent("状态", value: status) }
                 if let source = shown.source { LabeledContent("来源", value: source) }
                 if let stage = shown.taskStage { LabeledContent("任务阶段", value: stage) }
-                if let created = shown.created {
+                if let created = AgentsPanelLogic
+                    .saneTimestamp(shown.created) {
                     LabeledContent("创建", value: Date(timeIntervalSince1970: created)
                         .formatted(date: .abbreviated, time: .shortened))
                 }
-                if let duration = shown.duration, duration > 0 {
-                    LabeledContent("耗时", value: String(format: "%.1fs", duration))
+                if let duration = AgentsPanelLogic
+                    .durationText(shown.duration) {
+                    LabeledContent("耗时", value: duration)
                 }
             }
             if let question = shown.question, !question.isEmpty {
@@ -581,11 +771,33 @@ struct RelayCallDetailView: View {
         }
         .navigationTitle("调用详情")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            do {
-                detail = try await api.agentCall(id: call.id)
-            } catch {
-                self.error = error.localizedDescription
+        .onAppear { sceneActive = scenePhase == .active }
+        .onChange(of: scenePhase) { _, phase in
+            sceneActive = phase == .active
+        }
+        .task(id: call.id) {
+            // Refetch until the call leaves running, so a
+            // result arriving while the sheet is open
+            // replaces the stale preview; cancelled with
+            // the sheet, silent while backgrounded.
+            while !Task.isCancelled {
+                do {
+                    let full = try await api.agentCall(id: call.id)
+                    guard !Task.isCancelled else { return }
+                    if detail != full { detail = full }
+                    self.error = nil
+                    if full.status != "running" { return }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if detail == nil {
+                        self.error = error.localizedDescription
+                    }
+                    return
+                }
+                try? await Task.sleep(for: .seconds(4))
+                while !sceneActive, !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                }
             }
         }
     }

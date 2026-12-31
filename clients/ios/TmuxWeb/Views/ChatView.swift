@@ -1575,6 +1575,7 @@ struct ChatView: View {
         }
         .onChange(of: activity, initial: true) { PerfProbe.context(mode: immersive ? "chatImm" : "chat", activity: activity.label) }
         .onChange(of: transcriptSessionId) {
+            syncRelayScope()
             directStore.updateChatKey(paneId: pane.id,
                                       chatKey: translateChatKey)
         }
