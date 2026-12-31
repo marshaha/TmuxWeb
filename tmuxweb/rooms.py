@@ -376,6 +376,7 @@ class RoomStore:
             # reserved/uncertain/created/failed state, reserved before the
             # session exists so a retry reconciles instead of duplicating.
             for table, additions in (
+                    ("room_grants", {"managed": "INTEGER NOT NULL DEFAULT 0"}),
                     ("room_messages", {"attachments": "TEXT NOT NULL DEFAULT '[]'"}),
                     ("room_deliveries", {"started_at": "REAL"}),
                     ("session_idempotency",
@@ -713,8 +714,7 @@ class RoomStore:
                 targets = [m for m in roster if m["state"] == "invited"]
                 self._system(room, f"{actor['display_name']} 创建了聊天室「{name}」"
                                    f"{('：' + topic) if topic else ''}，邀请你加入。"
-                                   "owner 需为你签发 twroom_ grant 并配置到你的 "
-                                   "MCP 环境（TMUXWEB_ROOM_GRANT）后，"
+                                   "房主在成员页授权后，"
                                    f"用 join_room(room={room_id}) 加入，"
                                    f"room_members(room={room_id}) 看名册。",
                              recipients=targets, now=now)
@@ -1008,8 +1008,7 @@ class RoomStore:
                     self._room_row(room_id),
                     f"{actor['display_name']} 邀请你加入聊天室「{room['name']}」"
                     f"{('：' + room['topic']) if room['topic'] else ''}。"
-                    "owner 需为你签发 twroom_ grant 并配置到你的 MCP 环境"
-                    "（TMUXWEB_ROOM_GRANT）后，"
+                    "房主在成员页授权后，"
                     f"用 join_room(room={room_id}) 加入，"
                     f"room_members(room={room_id}) 看名册。",
                     recipients=[member], now=now)
@@ -1427,6 +1426,7 @@ class RoomStore:
     def _grant_dict(row, *, token: str | None = None) -> dict:
         binding = json.loads(row["binding"] or "{}")
         result = {"grant_id": row["id"], "room_id": row["room_id"],
+                  "managed": bool(row["managed"]),
                   "member_ref": row["member_ref"],
                   "ops": json.loads(row["ops"] or "[]"),
                   "binding": {key: binding[key] for key in
@@ -1463,7 +1463,7 @@ class RoomStore:
                 " AND member_ref=?",
                 (json.dumps(merged), room_id, member_ref))
 
-    def issue_grant(self, room_id: str, member_ref: str, ops=None) -> dict:
+    def issue_grant(self, room_id: str, member_ref: str, ops=None, *, provision=None) -> dict:
         """Owner issuance (route enforces human auth).  The member must
         already be invited/joined; the grant snapshots its binding."""
         now = time.time()
@@ -1498,23 +1498,47 @@ class RoomStore:
                                      "owner/coordinator role")
             if "create_room" in ops and row["state"] != "joined":
                 raise RoomError(422, "create_room op requires a joined member")
-            token = GRANT_PREFIX + secrets.token_hex(32)
-            grant_id = "grant_" + secrets.token_hex(8)
+            if provision:
+                grant_id, token, live, previous = provision
+                if "read" not in ops:
+                    raise RoomError(422, "聊天室授权需要读取权限")
+                if row["state"] == "invited" and "join" not in ops:
+                    raise RoomError(422, "受邀成员需要加入权限")
+                self.verify_live(binding, live)
+                active = {item[0] for item in self._db.execute(
+                    "SELECT id FROM room_grants WHERE room_id=? AND member_ref=? AND revoked_at IS NULL",
+                    (room_id, member_ref))}
+                if active != set(previous):
+                    raise RoomError(409, "成员授权已变化，请刷新后重试")
+                binding.update(live)
+                self._revoke_member_grants(room_id, member_ref, now)
+            else:
+                token = GRANT_PREFIX + secrets.token_hex(32)
+                grant_id = "grant_" + secrets.token_hex(8)
             self._db.execute(
                 "INSERT INTO room_grants(id,room_id,member_ref,token_hash,ops,"
-                "binding,created_at) VALUES(?,?,?,?,?,?,?)",
+                "binding,created_at,managed) VALUES(?,?,?,?,?,?,?,?)",
                 (grant_id, room_id, member_ref,
                  hashlib.sha256(token.encode()).hexdigest(),
-                 json.dumps(ops), json.dumps(binding), now))
+                 json.dumps(ops), json.dumps(binding), now, int(bool(provision))))
             stored = self._db.execute(
                 "SELECT * FROM room_grants WHERE id=?", (grant_id,)).fetchone()
-            return {"grant": self._grant_dict(stored, token=token)}
+            return {"grant": self._grant_dict(stored, token=None if provision else token)}
 
-    def list_grants(self, room_id: str) -> dict:
+    @staticmethod
+    def verify_live(binding, live):
+        if not live.get("pane_pid") or not binding.get("pane_pid"):
+            raise RoomError(409, "无法核对成员进程，请重新添加成员")
+        for key in ("pane_pid", "session", "machine", "bot_chat", "provider", "conversation_id"):
+            if binding.get(key) and binding[key] != live.get(key):
+                raise RoomError(409, "会话已变化或暂时不可用，请核对成员")
+
+    def list_grants(self, room_id: str, active_only=False) -> dict:
         with self._lock:
             self._room_row(room_id)
             rows = self._db.execute(
-                "SELECT * FROM room_grants WHERE room_id=? ORDER BY created_at",
+                "SELECT * FROM room_grants WHERE room_id=?" +
+                (" AND revoked_at IS NULL" if active_only else "") + " ORDER BY created_at",
                 (room_id,)).fetchall()
             return {"grants": [self._grant_dict(row) for row in rows]}
 
@@ -1566,7 +1590,7 @@ class RoomStore:
                     "member_ref": row["member_ref"],
                     "ops": json.loads(row["ops"] or "[]"),
                     "binding": json.loads(row["binding"] or "{}"),
-                    "role": self._role(room, actor, member),
+                    "role": self._role(room, actor, member), "managed": bool(row["managed"]),
                     "state": member["state"], "actor": actor}
 
     # ------------------------------------------- harness creation accounting
@@ -1812,14 +1836,14 @@ class RoomStore:
                 raise DeliveryFailed("member no longer eligible for wake")
             # A Bot receives only a pointer. Without permission to fetch it,
             # a successful paste would consume a delivery the Bot cannot read.
-            if json.loads(member["binding"] or "{}").get("bot_chat"):
-                grants = self._db.execute(
-                    "SELECT ops FROM room_grants WHERE room_id=? AND member_ref=?"
-                    " AND revoked_at IS NULL", (room_id, ref))
-                if not any("read" in json.loads(g["ops"]) for g in grants):
-                    raise DeliveryDefer(10.0, "waiting for room read grant")
+            readers = [g for g in self._db.execute(
+                "SELECT id,ops,managed FROM room_grants WHERE room_id=? AND member_ref=?"
+                " AND revoked_at IS NULL", (room_id, ref)) if "read" in json.loads(g["ops"])]
+            if not readers and json.loads(member["binding"] or "{}").get("bot_chat"):
+                raise DeliveryDefer(10.0, "waiting for room read grant")
             if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
                 raise DeliveryDefer(5.0, "agent delivery paused")
+            return next((r["id"] for r in readers if r["managed"]), None)
 
     def claim(self, delivery_ids) -> bool:
         now = time.time()

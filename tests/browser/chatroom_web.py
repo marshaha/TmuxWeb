@@ -207,17 +207,17 @@ def main():
                             return r.fulfill(json={"resolved": True})
                         if rest == ["grants"] and method == "GET":
                             return r.fulfill(json={"grants": state["grants"][room_id]})
-                        if rest == ["grants"] and method == "POST":
+                        if rest == ["access"] and method == "POST":
                             body = r.request.post_data_json
                             writes.append((path, body))
                             grant = {"id": f"g{len(state['grants'][room_id]) + 1}",
                                      "member_ref": body["member_ref"],
-                                     "ops": body.get("ops", []),
+                                     "ops": body.get("ops", []), "managed":True,
                                      "state": "active", "active": True,
                                      "created_at": 1700002000}
                             state["grants"][room_id].append(grant)
                             return r.fulfill(json={"grant": dict(
-                                grant, token="tok-secret-once")})
+                                grant, managed=True)})
                         if len(rest) == 2 and rest[0] == "grants" and method == "DELETE":
                             writes.append((path, {}))
                             for g in state["grants"][room_id]:
@@ -555,7 +555,7 @@ def main():
                     assert role_writes == [{"target": "%9",
                                             "role": "coordinator"}], role_writes
                     page.locator(
-                        '.room-member[data-ref="%9"] .room-member-grant').click()
+                        '.room-member[data-ref="%9"] .room-member-access').click()
                     expect(page.locator("#room-grant-ops")).to_be_visible()
                     page.locator(
                         '#room-grant-ops-list input[data-op="create_room"]'
@@ -564,25 +564,20 @@ def main():
                         '#room-grant-ops-list input[data-op="create_harness"]'
                     ).check()
                     page.locator("#room-grant-issue").click()
-                    expect(page.locator("#room-grant-token")).to_be_visible()
-                    expect(page.locator("#room-grant-token-value")).to_have_text(
-                        "tok-secret-once")
-                    expect(page.locator("#room-members-status")).to_contain_text(
-                        "TMUXWEB_ROOM_GRANT")
-                    expect(page.locator(".room-grant")).to_contain_text("评审会话")
-                    expect(page.locator(".room-grant")).to_contain_text(
-                        "create_harness")
-                    page.locator("#room-grant-close").click()
-                    expect(page.locator("#room-grant-token")).to_be_hidden()
-                    expect(page.locator("#room-grant-token-value")).to_have_text("")
+                    control = page.locator('.room-member[data-ref="%9"] .room-member-grant')
+                    expect(control).to_have_text("已授权")
+                    expect(page.locator("#room-grant-token")).to_have_count(0)
+                    assert "TMUXWEB_ROOM_GRANT" not in page.locator("#room-overlay").inner_text()
+                    control.click()
+                    expect(page.locator('#room-grant-ops-list input[data-op="create_harness"]')).to_be_checked()
                     revoke = page.locator(".room-grant .room-member-remove")
                     revoke.scroll_into_view_if_needed()
                     revoke.click()
-                    expect(page.locator(".room-grant")).to_contain_text("revoked")
+                    expect(control).to_have_text("授权")
                     expect(page.locator(
                         ".room-grant .room-member-remove")).to_have_count(0)
-                    grant_writes = [(pth, b) for pth, b in writes if "/grants" in pth]
-                    assert grant_writes[0][0] == "/api/rooms/r1/grants", grant_writes
+                    grant_writes = [(pth, b) for pth, b in writes if "/grants" in pth or "/access" in pth]
+                    assert grant_writes[0][0] == "/api/rooms/r1/access", grant_writes
                     assert grant_writes[0][1]["member_ref"] == "%9", grant_writes
                     assert {"create_room", "create_harness"} <= \
                         set(grant_writes[0][1]["ops"]), grant_writes
@@ -659,7 +654,7 @@ def main():
                         page.locator("#room-members-toggle").click()
                         creator_grant = page.locator(
                             f'.room-member[data-ref="{pane["id"]}"] '
-                            '.room-member-grant')
+                            '.room-member-access')
                         expect(creator_grant).to_be_visible()
                         creator_grant.click()
                         expect(page.locator("#room-grant-ops")).to_be_visible()
@@ -667,8 +662,7 @@ def main():
                             '#room-grant-ops-list input[data-op="create_harness"]'
                         ).check()
                         page.locator("#room-grant-issue").click()
-                        expect(page.locator("#room-grant-token")).to_be_visible()
-                        page.locator("#room-grant-close").click()
+                        expect(page.locator("#room-access-status")).to_contain_text("已授权")
                         page.locator("#room-chat-close").click()
                         sidebar.locator('.room-row[data-room="r1"]').click()
                         page.locator("#room-settings-toggle").click()

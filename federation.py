@@ -796,6 +796,21 @@ class FedClient:
     def remove_bot(self, ident):
         return self._write_once("DELETE", "/api/fed/bots/" + urllib.parse.quote(ident, safe=""), None, 30)
 
+    def room_access(self, ident, config):
+        # Never forward credentials through a redirect or insecure fallback.
+        if not self.base_url.startswith("https://"):
+            raise FederationAccessError("room access requires an HTTPS child endpoint")
+        request = urllib.request.Request(self.base_url + "/api/fed/room-access",
+            data=json.dumps({"id":ident,"config":config}).encode(),
+            headers={"Content-Type":"application/json", "Authorization":"Bearer "+self.token,
+                     "User-Agent":USER_AGENT})
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+            if json.load(response).get("installed") is not True:
+                raise FederationError("room access unavailable")
+
     def bot_document(self, ident, kind, payload=None):
         path = f"/api/fed/bots/{urllib.parse.quote(ident, safe='')}/{urllib.parse.quote(kind, safe='')}"
         if payload is None:

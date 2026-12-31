@@ -45,7 +45,9 @@ def main():
         rooms_db=":memory:", home_db=":memory:",
         remote_store=FakeRemoteStore(),
         remote_runner_factory=FakeSSHRunner)
-    with TestClient(app) as client:
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as home, patch.dict("os.environ", {"HOME":home}), TestClient(app) as client:
         login = client.post(
             "/login", data={"password": "unit-test-admin-password"},
             follow_redirects=False)
@@ -202,8 +204,27 @@ def main():
                 expect(page.locator("#md-body")).to_contain_text("Sample preview")
                 page.locator("#md-close").click()
                 expect(page.locator("#room-overlay")).to_be_visible()
+                if width == 390:
+                    legacy = client.post(f"/api/rooms/{room_id}/grants",json={"member_ref":"%5"})
+                    assert legacy.status_code == 200
                 page.locator("#room-members-toggle").click()
                 face = page.locator('.room-member[data-ref="%5"] .room-face')
+                control = page.locator('.room-member[data-ref="%5"] .room-member-grant')
+                if width == 390:
+                    expect(control).to_have_text("替换授权")
+                    control.click()
+                    expect(page.locator("#room-grant-issue")).to_have_text("应用并替换")
+                with page.expect_response("**/access") as installing:
+                    (page.locator("#room-grant-issue") if width == 390 else control).click()
+                response = installing.value
+                assert response.ok and "twroom_" not in response.text(), response.status
+                expect(control).to_have_text("已授权")
+                control.click()
+                expect(page.locator(".room-grant")).to_contain_text("自动管理")
+                for btn in page.locator("#room-members button:visible").all():
+                    assert btn.evaluate("b => b.scrollWidth <= b.clientWidth + 1"), btn.inner_text()
+                page.locator(".room-grant .room-member-remove").click()
+                expect(control).to_have_text("授权")
                 face.click()
                 page.locator(".avatar-picker button",has_text="🦉").click()
                 expect(face).to_have_text("🦉")
@@ -222,7 +243,7 @@ def main():
                         '.room-member[data-ref="%5"]')).to_contain_text(
                         "coordinator")
                     page.locator(
-                        '.room-member[data-ref="%5"] .room-member-grant'
+                        '.room-member[data-ref="%5"] .room-member-access'
                     ).click()
                     expect(page.locator("#room-grant-ops")).to_be_visible()
                     page.locator(
@@ -232,21 +253,15 @@ def main():
                         '#room-grant-ops-list '
                         'input[data-op="create_harness"]').check()
                     page.locator("#room-grant-issue").click()
-                    expect(page.locator("#room-grant-token")).to_be_visible()
-                    token = page.locator(
-                        "#room-grant-token-value").inner_text()
-                    assert token.startswith("twroom_"), token[:16]
-                    expect(page.locator(".room-grant")).to_contain_text(
-                        "create_harness")
-                    page.locator("#room-grant-close").click()
+                    expect(control).to_have_text("已授权")
+                    control.click()
                     grants = client.get(
                         f"/api/rooms/{room_id}/grants").json()["grants"]
                     assert grants and {"create_room", "create_harness"} \
                         <= set(grants[-1]["ops"]), grants
                     page.locator(
                         ".room-grant .room-member-remove").click()
-                    expect(page.locator(".room-grant")).to_contain_text(
-                        "revoked")
+                    expect(control).to_have_text("授权")
                     page.locator("#room-settings-toggle").click()
                     expect(page.locator(
                         "#room-settings-mention-only")).to_have_count(0)

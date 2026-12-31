@@ -1372,6 +1372,120 @@ class Room413AppTests(unittest.TestCase):
             self.assertEqual(accept(remote)["attachments"][0]["path"],dest)
             self.assertEqual(len(writes),1)
 
+    def test_managed_grants_isolate_rotate_revoke(self):
+        from pathlib import Path
+        from tmuxweb import room_access
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"HOME":folder}):
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            import subprocess
+            import sys
+            import threading
+            client = self.client
+
+            class Bridge(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    response = client.post(self.path, content=self.rfile.read(int(self.headers["Content-Length"])),
+                        headers={"Content-Type":"application/json", "Authorization":self.headers["Authorization"]})
+                    self.send_response(response.status_code)
+                    self.end_headers()
+                    self.wfile.write(response.content)
+
+                def log_message(self, *args):
+                    pass
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Bridge)
+            self.addCleanup(server.server_close)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            os.environ["TMUX_WEB_PORT"] = str(server.server_port)
+
+            def rejected(value):
+                response = client.post("/mcp", headers={"Authorization":"Bearer "+value},
+                    json={"jsonrpc":"2.0","id":1,"method":"tools/list"})
+                self.assertEqual(response.status_code,401)
+
+            rid = self.make_room()
+            other = self.make_room(name="another")
+            path = "/api/rooms/"+rid
+            basic = {"member_ref":"%5","ops":["read","send","join","leave"]}
+            root = Path(folder)/room_access.ROOT
+            self.assertEqual(TestClient(self.app).post(path+"/access",json=basic).status_code,401)
+            old = self.issue(rid,"%5")
+            self.assertEqual(self.client.post(path+"/access",json=basic).status_code,409)
+            replace = dict(basic, replace=[old["grant_id"]])
+            with mock.patch.object(room_access, "configure",side_effect=OSError("offline")):
+                self.assertEqual(self.client.post(path+"/access",json=replace).status_code,503)
+            self.assertFalse(self.grant_mcp(old["token"],"room_members",{"room":rid})[0])
+            response = self.client.post(path+"/access",json=replace)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertNotIn("twroom_",response.text)
+            grant = response.json()["grant"]
+            self.assertTrue(grant["managed"])
+            rejected(old["token"])
+            active = self.client.get(path+"/grants?active_only=true").json()["grants"]
+            self.assertEqual([g["grant_id"] for g in active], [grant["grant_id"]])
+            directory = root/grant["grant_id"]
+            secret = directory/"access.json"
+            self.assertEqual(directory.stat().st_mode & 0o777,0o700)
+            self.assertEqual(secret.stat().st_mode & 0o777,0o600)
+            token = json.loads(secret.read_text())["token"]
+            self.assertNotIn(token,(directory/"client.py").read_text())
+            self.assertFalse(self.grant_mcp(token,"room_members",{"room":rid})[0])
+            self.assertTrue(self.grant_mcp(token,"room_members",{"room":other})[0])
+            self.assertTrue(self.grant_mcp(token,"room_send",{"room":rid,"caller":"%4","text":"no"})[0])
+            self.assertTrue(self.grant_mcp(token,"create_session",{"agent":"kimi"})[0])
+            second = self.client.post("/api/rooms/"+other+"/access",json=basic).json()["grant"]
+            self.assertNotEqual(second["grant_id"], grant["grant_id"])
+            msg = self.client.post(path+"/messages", json={"text":"test", "mentions":["%5"]})
+            seq = msg.json()["message"]["seq"]
+            wake = self.wait_sent("%5", f"seq={seq} ")
+            self.assertIn(grant["grant_id"]+"/client.py room_read",wake)
+            self.assertNotIn(token,wake)
+            self.assertNotIn(second["grant_id"],wake)
+            self.wait_delivery(rid, "%5", {"submitted"})
+            result = subprocess.run([sys.executable, "-I", str(directory/"client.py"),
+                    "room_read", json.dumps({"seqs":[seq],"start":True})],
+                    capture_output=True,env=dict(os.environ,TMUX_PANE="%5"),timeout=8)
+            self.assertEqual(result.returncode,0,result.stderr)
+            received = json.loads(result.stdout)["messages"][0]
+            self.assertEqual(received["seq"],seq)
+            self.assertGreater(received["deliveries"][0]["started_at"],0)
+            self.assertNotIn(token.encode(),result.stderr+result.stdout)
+            self.assertEqual(self.client.delete(path+"/grants/"+grant["grant_id"]).status_code,200)
+            self.assertFalse(directory.exists())
+            self.assertTrue((root/second["grant_id"]).exists())
+            rejected(token)
+            self.tmux.panes[1]["pane_pid"] = "444"
+            self.assertEqual(self.client.post(path+"/access",json=basic).status_code,409)
+
+    def test_managed_remote_installer_and_denied_scope(self):
+        from tmuxweb import room_access
+        from pathlib import Path
+        import subprocess
+        import shlex
+        import sys
+        ident = "grant_"+"a"*16
+        config = dict(token="twroom_"+"a"*64,room="room_"+"b"*12,pane="%4",url="https://example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(command, input_bytes, **kwargs):
+                self.assertNotIn(config["token"],command)
+                return subprocess.run([sys.executable,*shlex.split(command)[1:]],input=input_bytes,
+                                      env=dict(os.environ,HOME=tmp),capture_output=True)
+            transport = mock.Mock(spec=["run"])
+            transport.run.side_effect=run
+            room_access.configure(transport,ident,config)
+            private = Path(tmp)/room_access.ROOT/ident
+            self.assertEqual(json.loads((private/"access.json").read_text()),config)
+            result = subprocess.run([sys.executable,"-I",str(private/"client.py"),"room_read"],
+                       env=dict(os.environ,TMUX_PANE="%99"),capture_output=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertNotIn(config["token"].encode(),result.stderr+result.stdout)
+            room_access.configure(transport,ident)
+            self.assertFalse(private.exists())
+            self.assertFalse(room_access.valid_remote(dict(config,url="http://external")))
+            self.assertFalse(room_access.valid_remote(dict(config,path="/tmp")))
+            self.assertNotEqual(self.client.post("/api/fed/room-access",json={"id":ident,"config":config}).status_code,200)
+
     def test_private_files_and_avatars(self):
         import hashlib
         rid = self.make_room(members=["%5"])

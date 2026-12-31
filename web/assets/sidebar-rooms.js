@@ -229,21 +229,16 @@
           <section id="room-members-section" aria-label="成员">
             <h3>成员 <span id="room-member-count"></span></h3>
             <div id="room-members"></div>
-            <h4>成员 Grant</h4>
-            <p class="room-grant-note">为成员签发 grant 后，把 token 配置到该成员 harness 的 MCP
-              环境变量 TMUXWEB_ROOM_GRANT 并重连 MCP；不要把 token 粘进聊天。token 只显示一次。</p>
-            <div id="room-grant-token" hidden>
-              <code id="room-grant-token-value"></code>
-              <button type="button" id="room-grant-copy">复制 token</button>
-              <button type="button" id="room-grant-close">关闭（清除）</button>
-            </div>
             <div id="room-grant-ops" hidden>
               <p id="room-grant-ops-title"></p>
               <div id="room-grant-ops-list"></div>
-              <button type="button" id="room-grant-issue">确认签发</button>
-              <button type="button" id="room-grant-cancel">取消</button>
+              <div id="room-grants"></div>
+              <div class="room-access-actions">
+                <button type="button" id="room-grant-cancel">取消</button>
+                <button type="button" id="room-grant-issue">保存授权</button>
+              </div>
             </div>
-            <div id="room-grants"></div>
+            <p id="room-access-status" role="status"></p>
             <h4>添加成员</h4>
             <input type="search" id="room-candidate-search" placeholder="搜索窗格 / Bot Chat"
               aria-label="搜索可添加的成员" autocomplete="off">
@@ -497,7 +492,9 @@
       if (member?.kind === 'pane') {
         line.append(button('打开 Chat', () => memberChat(ref)));
         if (member.has_read_grant === false)
-          line.append(button('去授权', () => { setSide('members'); selectGrantTarget(member); }));
+          line.append(button('去授权', () => { setSide('members');
+            [...el('room-members').children].find(row => row.dataset.ref===ref)
+              ?.querySelector('.room-member-grant')?.focus(); }));
       }
       if (waiting) line.append(button('重新检查', () => resolveDelivery(message,ref,'recheck')));
       note.append(line);
@@ -874,7 +871,8 @@
             role.append(new Option({member:'成员', coordinator:'协调员', observer:'观察员'}[value], value));
           role.onchange = () => setMemberRole(row._member, role.value);
           row.append(labels, button('打开 Chat', () => memberChat(row._member.member_ref), null, 'room-open-chat'), role,
-            button('签发 grant', () => selectGrantTarget(row._member), null, 'room-member-grant'),
+            button('授权', () => grantAccess(row._member), null, 'room-member-grant'),
+            button('权限', () => selectGrantTarget(row._member), null, 'room-member-access'),
             button('移除', () => removeMember(row._member), null, 'room-member-remove'));
         }
         row._member = member;
@@ -894,7 +892,7 @@
         remove.setAttribute('aria-label', '移除成员 ' + (member.display_name || member.member_ref));
         remove.hidden = member.role === 'owner' || isHuman || !caps.can_invite;
         const grant = row.querySelector('.room-member-grant');
-        grant.setAttribute('aria-label', '为 ' + (member.display_name || member.member_ref) + ' 签发 grant');
+        row.querySelector('.room-member-access').hidden = !caps.can_issue_grants || isHuman;
         // The creator/owner pane in an agent-created room must be
         // grantable by the human owner.
         grant.hidden = !caps.can_issue_grants || isHuman;
@@ -906,8 +904,12 @@
         if (row !== next) box.insertBefore(row, next);
         next = row.nextElementSibling;
       }
-      for (const row of old.values()) row.remove();
+      for (const row of old.values()) {
+        if (row.contains(el('room-grant-ops'))) closeAccess();
+        row.remove();
+      }
       if (!open.members.length) box.replaceChildren(element('p', '暂无成员', 'room-empty'));
+      renderAccess();
       renderMessages(); // mention names may have changed
     }
     renderCandidates();
@@ -982,8 +984,8 @@
     el('room-translate').disabled = false;
     mountFiles();
     msgSignature = memberSignature = candidateSignature = '';
-    clearGrantToken();
-    el('room-grant-ops').hidden = true;
+    el('room-access-status').textContent = '';
+    closeAccess();
     el('room-grants').replaceChildren();
     input.value = drafts.get(instance.id) || '';
     el('room-send').disabled = true;
@@ -1028,8 +1030,8 @@
     saveDraft();
     clearInterval(open.timer);
     files?.clear();
-    clearGrantToken();
-    el('room-grant-ops').hidden = true;
+    el('room-access-status').textContent = '';
+    closeAccess();
     const opener = open.opener;
     open = null;
     overlay.hidden = true;
@@ -1306,162 +1308,131 @@
     }
   }
 
-  // Grants (owner only): explicit ops per issuance, list, revoke.
-  // The token is shown once in the members column of its own room and
-  // cleared on switch/close — never stored, never sent to chat.
-  let grantSignature = '';
-  const GRANT_OP_LABELS = {read: 'read 读取', send: 'send 发言',
-    join: 'join 加入', leave: 'leave 离开', invite: 'invite 邀请',
-    remove: 'remove 移出', resolve: 'resolve 处理投递',
-    create_room: 'create_room 建房', create_harness: 'create_harness 建 harness'};
-  const PRIVILEGED_OPS = ['invite', 'remove', 'resolve', 'create_harness'];
-  function clearGrantToken() {
-    el('room-grant-token-value').textContent = '';
-    el('room-grant-token').hidden = true;
+  // Managed access never receives a bearer token. Old manual credentials
+  // stay active until the owner explicitly replaces or revokes them.
+  const GRANT_OP_LABELS = {read:'读取', send:'发言', join:'加入', leave:'退出',
+    invite:'邀请', remove:'移出', resolve:'处理投递', create_room:'创建聊天室', create_harness:'新建会话'};
+  const privilegedOps = ['invite','remove','resolve','create_harness'];
+  const grantId = g => g.grant_id || g.id;
+  function activeAccess(ref) {
+    return open.grants.filter(g => g.member_ref === ref && g.active !== false && g.state !== 'revoked');
   }
-  function renderGrants() {
+  function renderAccess() {
     if (!open) return;
-    const box = el('room-grants');
-    const signature = JSON.stringify(
-      [open.id, open.grants, open.grantsError, capabilities()]);
-    if (signature === grantSignature) return;
-    grantSignature = signature;
-    box.replaceChildren();
-    if (!capabilities().can_issue_grants) {
-      box.append(element('p', '只有房间 owner 可以管理 grant。', 'room-empty'));
-      return;
+    for (const row of el('room-members').children) {
+      const member = row._member;
+      if (!member) continue;
+      const active = activeAccess(member.member_ref);
+      const managed = active.some(g => g.managed);
+      const grant = row.querySelector('.room-member-grant');
+      grant.textContent = open.accessBusy === member.member_ref ? '处理中…'
+        : managed ? '已授权' : active.length ? '替换授权' : '授权';
+      grant.dataset.active = String(managed);
+      grant.disabled = !!open.accessBusy || !open.accessReady;
+      grant.ariaLabel = grant.textContent + ' ' + (member.display_name || member.member_ref);
+      const edit = row.querySelector('.room-member-access');
+      edit.disabled = grant.disabled;
+      edit.ariaLabel = '权限设置 ' + (member.display_name || member.member_ref);
+      edit.hidden = grant.hidden || managed;
     }
-    if (open.grantsError)
-      box.append(element('p', 'Grant 列表读取失败：' + open.grantsError, 'room-empty'));
-    for (const grant of open.grants) {
-      const row = element('div', null, 'room-grant');
-      const labels = element('span', null, 'room-member-labels');
-      const state = grant.state || (grant.active === false ? 'revoked' : 'active');
-      labels.append(element('strong', memberLabel(grant.member_ref || '') || '成员'),
-        element('small', [grant.id || grant.grant_id, state,
-          (grant.ops || []).join(' '),
-          grant.created_at ? timeLabel(grant.created_at) : '']
-          .filter(Boolean).join(' · ')));
-      row.append(labels);
-      if (state !== 'revoked' && grant.active !== false &&
-          capabilities().can_revoke_grants)
-        row.append(button('吊销', () => revokeGrant(grant),
-          '吊销 grant ' + (grant.id || grant.grant_id || ''), 'room-member-remove'));
-      box.append(row);
-    }
-    if (!open.grants.length && !open.grantsError)
-      box.append(element('p', '暂无 grant，在成员行点「签发 grant」。', 'room-empty'));
   }
   async function loadGrants() {
     const room = open;
-    if (!room) return;
-    if (!capabilities(room).can_issue_grants) { renderGrants(); return; }
+    if (!room || !capabilities(room).can_issue_grants) return;
+    const generation = room.accessGeneration = (room.accessGeneration || 0) + 1;
     try {
-      const data = await api(roomPath('/grants', room));
-      if (open !== room) return;
-      room.grants = data.grants || (Array.isArray(data) ? data : []);
-      room.grantsError = '';
+      const data = await api(roomPath('/grants?active_only=true',room));
+      if (open !== room || room.accessGeneration !== generation) return;
+      room.grants = data.grants || [];
+      room.accessReady = true;
     } catch (error) {
-      if (open !== room) return;
-      room.grants = [];
-      room.grantsError = error.message;
+      if (open !== room || room.accessGeneration !== generation) return;
+      room.accessReady = false;
+      el('room-access-status').textContent = '授权状态读取失败：' + error.message;
     }
-    grantSignature = '';
-    renderGrants();
+    renderAccess();
+  }
+  function basicOps(member) {
+    return ['read','join','leave',...(member.role === 'observer' ? [] : ['send'])];
   }
   function selectGrantTarget(member) {
-    const room = open;
-    if (!room || !member) return;
-    room.grantTarget = member;
-    clearGrantToken();
+    if (!open?.accessReady || open.accessBusy) return;
+    const active = activeAccess(member.member_ref);
+    open.grantTarget = member;
+    open.replacing = active.map(grantId);
     const box = el('room-grant-ops');
+    const row = [...el('room-members').children].find(row => row._member === member);
+    if (row) row.append(box);
     box.hidden = false;
-    el('room-grant-ops-title').textContent =
-      '为 ' + (member.display_name || member.member_ref) + ' 签发 grant，选择 ops：';
-    const privileged = ['owner', 'coordinator'].includes(member.role);
-    const defaults = new Set(['read', 'join', 'leave',
-      ...(member.role === 'observer' ? [] : ['send']),
-      ...(privileged ? ['invite', 'remove', 'resolve'] : [])]);
-    const list = el('room-grant-ops-list');
-    list.replaceChildren(...(capabilities(room).grant_ops || [])
-      .map(op => {
-        const label = element('label', null, 'room-check');
-        const check = element('input');
-        check.type = 'checkbox';
-        check.value = op;
-        check.checked = defaults.has(op);
-        check.disabled = PRIVILEGED_OPS.includes(op) && !privileged;
-        check.dataset.op = op;
-        label.append(check, document.createTextNode(
-          ' ' + (GRANT_OP_LABELS[op] || op) +
-          (check.disabled ? '（需 coordinator）' : '')));
-        return label;
-      }));
+    el('room-grant-ops-title').textContent = (member.display_name || member.member_ref) + ' · 本房间权限';
+    const privileged = ['owner','coordinator'].includes(member.role);
+    const defaults = new Set(active.length ? active.flatMap(g => g.ops) : basicOps(member));
+    const choices = (capabilities().grant_ops || []).filter(op =>
+      (!privilegedOps.includes(op) || privileged) && (op !== 'send' || member.role !== 'observer') &&
+      (op !== 'create_room' || member.state !== 'invited'));
+    el('room-grant-ops-list').replaceChildren(...choices.map(op => {
+      const label = element('label', null, 'room-check');
+      const check = element('input');
+      check.type = 'checkbox';
+      check.disabled = op === 'read' || (op === 'join' && member.state === 'invited');
+      check.checked = check.disabled || defaults.has(op);
+      check.dataset.op = op;
+      label.append(check,document.createTextNode(GRANT_OP_LABELS[op] || op));
+      return label;
+    }));
+    el('room-grants').replaceChildren(...active.map(g => {
+      const item = element('div', null, 'room-grant');
+      item.append(element('small',g.managed ? '自动管理' : '手动授权 · 替换后旧凭证失效'));
+      if (capabilities().can_revoke_grants)
+        item.append(button('撤销',() => updateAccess(member,null,g),'撤销此授权','room-member-remove'));
+      return item;
+    }));
+    el('room-grant-issue').textContent = active.length ? '应用并替换' : '保存授权';
     box.scrollIntoView({block:'nearest'});
-    el('room-grant-issue').focus({preventScroll:true});
   }
-  el('room-grant-cancel').onclick = () => {
+  function closeAccess() {
     if (open) open.grantTarget = null;
-    el('room-grant-ops').hidden = true;
+    const box = el('room-grant-ops');
+    box.hidden = true;
+    el('room-grants').replaceChildren();
+    el('room-access-status').before(box);
+  }
+  el('room-grant-cancel').onclick = closeAccess;
+  el('room-grant-issue').onclick = () => {
+    if (!open?.grantTarget) return;
+    const ops = [...el('room-grant-ops-list').querySelectorAll('input:checked')].map(c => c.dataset.op);
+    updateAccess(open.grantTarget, ops);
   };
-  el('room-grant-issue').onclick = async () => {
-    const room = open, member = room?.grantTarget;
-    if (!room || !member) return;
-    const ops = [...el('room-grant-ops-list')
-      .querySelectorAll('input[data-op]:checked')].map(item => item.value);
-    const note = el('room-members-status');
-    note.textContent = '正在为 ' + (member.display_name || member.member_ref) + ' 签发 grant…';
-    try {
-      const data = await api(roomPath('/grants', room),
-        {member_ref: member.member_ref, ops});
-      if (open !== room) return; // token must never surface in another room
-      const token = data.token || data.grant?.token || '';
-      el('room-grant-ops').hidden = true;
-      room.grantTarget = null;
-      if (token) {
-        el('room-grant-token-value').textContent = token;
-        el('room-grant-token').hidden = false;
-        note.textContent = 'grant 已签发：复制 token 配置到该成员 harness 的 ' +
-          'TMUXWEB_ROOM_GRANT 并重连 MCP，不要粘进聊天；关闭后不再显示。';
-      } else {
-        note.textContent = 'grant 已签发，但响应里没有 token，请看 grant 列表。';
-      }
-      await loadGrants();
-    } catch (error) {
-      if (open === room) note.textContent = '签发 grant 失败：' + error.message;
-    }
-  };
-  async function revokeGrant(grant) {
+  function grantAccess(member) {
+    if (activeAccess(member.member_ref).length) return selectGrantTarget(member);
+    closeAccess();
+    updateAccess(member,basicOps(member));
+  }
+  async function updateAccess(member, ops, revoke) {
     const room = open;
-    const id = grant.id || grant.grant_id;
-    if (!room || !id) return;
-    const note = el('room-members-status');
+    if (!room?.accessReady || room.accessBusy) return;
+    room.accessBusy = member.member_ref;
+    const status = el('room-access-status');
+    status.textContent = '';
+    renderAccess();
     try {
-      await api(roomPath('/grants/' + encodeURIComponent(id), room),
-        undefined, 'DELETE');
+      if (revoke) await api(roomPath('/grants/' + encodeURIComponent(grantId(revoke)),room),undefined,'DELETE');
+      else await api(roomPath('/access',room),{member_ref:member.member_ref,ops,
+        replace:room.grantTarget ? room.replacing : []});
       if (open !== room) return;
-      note.textContent = 'grant 已吊销';
-      await loadGrants();
+      closeAccess();
+      status.textContent = (member.display_name || member.member_ref) + (revoke ? ' · 已撤销' : ' · 已授权');
     } catch (error) {
-      if (open === room) note.textContent = '吊销 grant 失败：' + error.message;
+      if (open !== room) return;
+      status.textContent = '操作失败：' + error.message;
+      status.scrollIntoView({block:'nearest'});
+    } finally {
+      if (open === room) {
+        await Promise.all([loadGrants(),loadDetail().catch(() => {})]);
+        if (open === room) { room.accessBusy = ''; renderAccess(); }
+      }
     }
   }
-  el('room-grant-close').onclick = clearGrantToken;
-  el('room-grant-copy').onclick = async () => {
-    const token = el('room-grant-token-value').textContent;
-    const note = el('room-members-status');
-    try {
-      await navigator.clipboard.writeText(token);
-      note.textContent = 'token 已复制，配置到 TMUXWEB_ROOM_GRANT 后重连 MCP。';
-    } catch {
-      const range = document.createRange();
-      range.selectNodeContents(el('room-grant-token-value'));
-      const selection = getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-      note.textContent = '复制失败，已选中 token，请手动复制。';
-    }
-  };
 
   // New harness: agent choices come from the host catalog (the same
   // /api/hosts/<host>/agents the session dialog uses), never typed by hand.

@@ -37,7 +37,9 @@
 仿 `mcp_file_grants`（`twfile_`）先例：owner 签发、可吊销、hash 存储、
 MCP Bearer 分流、`tools/list` 作用域。
 
-- 签发：`POST /api/rooms/{id}/grants {member_ref, ops?}`（人类 owner）。
+- **网页授权**。房主在成员旁点击「授权」即可。需要调整范围时点「权限」或「已授权」。旧手动凭证可点「替换授权」再确认「应用并替换」。后台 `POST /api/rooms/{id}/access` 接收 `member_ref`、`ops` 和 `replace`（该成员当前全部有效 grant ID，初次为空数组）。客户端只收到 `managed: true` 的授权摘要。安装成功且绑定、授权集合仍一致才原子替换，冲突返回 409，安装失败保留原授权。
+- 房间唤醒指针给出可直接执行的 MCP 命令。成员主机需要 Python 3，本机访问回环地址，跨主机需要可达的 HTTPS 服务地址（`TMUXWEB_ROOM_ORIGIN` 或 `TMUX_WEB_PUBLIC_URL`）。子节点需全主机管理授权并升级到支持此接口的版本。每份授权独立放在成员系统账户的 `~/.local/state/tmuxweb/room-access/<grant_id>/`（目录 0700、凭证 0600）。同一系统账户下的进程共享文件访问权限。无需写入全局环境、工作目录或重启原会话。撤销后服务端立即拒绝旧凭证，离线主机上可能留有失效的文件。
+- 手动接口（兼容旧客户端）`POST /api/rooms/{id}/grants {member_ref, ops?}`（人类 owner）。
   成员须已 invited/joined 且为 pane；grant 绑定 room + member binding
   快照（pane pid / session / bot_chat）+ ops。响应里的 `token`
   （`twroom_` + 64 hex）**只返回一次**；服务端只存 SHA-256 hash。
@@ -61,7 +63,7 @@ MCP Bearer 分流、`tools/list` 作用域。
   的 creator 也可由人类签发 grant。
   grant 只能操作它绑定的房间（`create_room` 除外，且新房需 owner
   另行签发 grant 才能在里面操作；`list_rooms` 只返回绑定房间）。
-- stdio relay：把 grant 配进该 pane 的 MCP 客户端环境变量
+- 手动 stdio relay：把 grant 配进该 pane 的 MCP 客户端环境变量
   `TMUXWEB_ROOM_GRANT`。**grant-only stdio 不需要宽权限
   `TMUXWEB_TOKEN`**：只配 grant 时 `tools/list` 只有八房间工具 +
   grant 作用域 `create_session`，请求不带 Authorization；同时配
@@ -70,19 +72,13 @@ MCP Bearer 分流、`tools/list` 作用域。
   日志**；没配 grant 时房间工具不出现在 stdio `tools/list` 且调用
   直接报错。改 grant 后必须 **MCP reconnect**（服务端
   `listChanged=false`，不会热更新工具表）。
-- Bot chat 成员同样由 owner 手工配置：签发后把 token 写进该 Bot chat
-  自己的 MCP 配置环境。PR1 **不**自动把 token 写进任何目录（包括
-  Bot chat 私有目录），更不写共享 cwd 或消息信封——信封里永远没有
-  secret。自动落盘留待后续单独评审。
-
 ## 八个房间工具
 
 `list_rooms` `create_room` `join_room` `leave_room` `room_invite`
 `room_members` `room_send` `room_read`——房间专用工具恒为八个。没有
 `room_create_harness`：joined owner/coordinator（grant 带
 `create_harness`）先用既有 `create_session`（见下）拿到 pane，再
-`room_invite` 单独邀请；新 pane 加入前 owner 还需为它签发 grant 并
-配置环境。Agent `create_room` 带 `project_name` 明确 403：项目成员
+`room_invite` 单独邀请；新 pane 加入前 owner 还需在成员页授权。Agent `create_room` 带 `project_name` 明确 403：项目成员
 变更需要 owner 显式授权，agent 建房不改项目成员。房间对象带
 `capabilities`（human_owner/can_pause/can_issue_grants/
 can_revoke_grants/can_set_roles/can_create_harness/can_invite/
@@ -132,7 +128,7 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
 ## 0.227.0 投递协议
 
 - 现有 tmux 会话、Bot 和结构化客户端保持原模式。唤醒只通过现有输入通道发送房间编号、收件人、名册版本、序号、发送者和提及范围。正文、名称、凭据不会进入唤醒提示。单批最多 8 条。
-- 收到邀请先用 `join_room`，通过 `room_members` 获取当前名册。读取正文需要宿主签发并配置带 `read` 的 grant。未配置时请联系宿主，切勿把凭据发到聊天室。工具列表变化后重新连接 MCP。
+- 收到邀请先用 `join_room`，通过 `room_members` 获取当前名册。读取正文需要房主授权。网页授权后直接使用唤醒消息附带的客户端命令，不需要复制凭证。仅手工配置的 MCP 工具列表变化后需要重连。
 - 成员接单时调用 `room_read(room="room_…", seqs=[31,35], start=true)`。只接受本人已提交的精确序号，重试保留首次 `started_at`。这是成员主动回执，无法证明模型已生成内容。旧客户端可省略 start，普通读、提交和超时均不代表已开工。用相同序号查询 deliveries，避免轮询全部历史。
 - 按房间和 seq 去重。相同发送者复用 client_msg_id 时，正文、提及集合或 reply_to 改变会返回 409。grant 调用 create_session 必须提供稳定的 idempotency_key，缺失时返回 422。
 - 缺失原生会话编号、原生状态忙或待确认时保留原文、推迟投递。屏幕检查只能进一步阻止投递，不能替代会话身份。
@@ -172,14 +168,14 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
 ## 新 Bot 首次接入
 
 新 Bot 尚无原生会话时，在成员列表点「打开 Chat」，先在目标工具中开始对话。
-房主为该成员签发含 `read` 的授权，按页面提示配置并重连 MCP。未签发有效读取授权时，
+房主在成员旁点击「授权」。没有有效读取授权时，
 Bot 的通知保留在队列中。签发记录本身无法证明客户端已配置，接单以 `started_at` 为准。
 房主可在消息旁点「重新检查」（原 resolve 接口，`action=recheck`），提前检查同一成员
 排到该消息的待投递队列。不会重置尝试次数或重发已提交项。达到重试上限后使用「重试投递」。
 
 ## 收到唤醒后如何接单
 
-例如房间里的 %4 提到了 %5。%5 在终端看到以下单行提示。
+例如房间里的 %4 提到了 %5。%5 在终端看到以下单行提示。网页授权时，提示末尾还会给出该成员专用的命令。按命令读取一次即可。
 
 ```text
 [TMUXWEB_ROOM room=room_ab12cd34ef56 you=%5 roster=v3] [seq=7 sender_ref=%4 mentions=%5] room_members(room=room_ab12cd34ef56) for roster. room_read(room=room_ab12cd34ef56,seqs=[7],start=true) to accept and fetch once. Deduplicate by room+seq. Reply only via room_send, mentions=[sender_ref] wakes, no mentions = silent note, @all owner/coordinator only. Skip unnecessary replies.
@@ -252,7 +248,7 @@ create_session 幂等记录。
 1. 房主以登录会话 PUT `/api/rooms/{id}/uploads/{token}?name=...&offset=0&total=...`。
    token 为每个文件随机生成的 24–32 位小写十六进制串。分块最多 4 MiB，
    单文件最多 32 MiB，每条消息最多 8 件。按响应 offset 续传，完成后取
-   receipt 的 id、name、size、sha256。未发送的文件 24 小时后过期。
+   响应中 `receipt` 对象的 id、name、size、sha256。未发送的文件 24 小时后过期。
 2. POST `/api/rooms/{id}/messages`，提交 text、client_msg_id、file_ids 及可选 mentions。
    重试复用同一个 client_msg_id 和相同参数。只允许引用本房间尚未发送的文件。
    消息的 attachments 数组用于卡片、预览和下载，文件内容不进轮询响应。

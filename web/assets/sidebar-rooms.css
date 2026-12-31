@@ -137,9 +137,6 @@ body.room-open{overflow:hidden}
 .room-delivery-status{font-variant-numeric:tabular-nums}
 .room-member-grant{flex:none;padding:4px 9px!important;font-size:12px}
 .room-grant-note{font-size:12px;color:var(--muted);line-height:1.5;margin:0 0 8px}
-#room-grant-token{display:grid;gap:8px;padding:10px;margin:0 0 8px;
-  border:1px solid var(--accent);border-radius:10px}
-#room-grant-token-value{overflow-wrap:anywhere;font-size:12px;user-select:all}
 .room-grant{display:flex;align-items:center;gap:8px;padding:6px 2px;border-bottom:1px solid var(--line)}
 .room-pause-setting{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px}
 .room-pause-setting span{flex:1;color:var(--muted)}
@@ -270,3 +267,18 @@ dialog.avatar-picker button:is(:hover,[aria-pressed=true]){outline:2px solid var
 #room-directory-row{display:grid;gap:6px;margin-bottom:12px;color:var(--muted);font-size:13px}
 #room-directory{padding:10px;border-radius:10px;background:var(--card-hover);color:var(--ink);
   user-select:all;overflow-wrap:anywhere;font-size:12px}
+
+#room-side .room-member-grant{color:var(--room-action);background:var(--room-tint);border-color:transparent}
+#room-side .room-member-grant[data-active=true]{color:color-mix(in srgb,var(--green) 60%,var(--ink));
+  background:color-mix(in srgb,var(--green) 10%,var(--card))}
+#room-side .room-member-access{font-size:12px}
+#room-grant-ops{flex-basis:100%;padding:12px;background:var(--card-hover);min-width:0}
+#room-grant-ops-list{grid-template-columns:repeat(auto-fit,minmax(min(112px,100%),1fr))}
+#room-grant-ops-list label{display:flex;align-items:center;gap:6px;font-size:13px}
+#room-grant-ops-list input{width:17px;height:17px;accent-color:var(--accent)}
+.room-access-actions,.room-grant{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+#room-side #room-grant-issue{background:var(--room-action);color:var(--card)}
+#room-access-status{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#room-access-status:empty{display:none}
+#room-grant-ops-title{overflow-wrap:anywhere}
+@media(pointer:coarse){#room-grant-ops-list .room-check{min-height:44px}}

@@ -84,7 +84,7 @@ from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware
                                 request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
 from tmuxweb import bot_activity, bot_mailbox, bot_relay
-from tmuxweb import rooms as room_mod, chunk_uploads
+from tmuxweb import rooms as room_mod, chunk_uploads, room_access
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
@@ -2373,6 +2373,10 @@ class RoomMessageRequest(RoomRequest):
 class RoomGrantRequest(RoomRequest):
     member_ref: str = Field(min_length=1, max_length=160)
     ops: list[str] | None = Field(default=None, max_length=16)
+
+
+class RoomAccessRequest(RoomGrantRequest):
+    replace: list[str] = Field(default_factory=list, max_length=64)
 
 
 class RoomPauseRequest(RoomRequest):
@@ -14125,6 +14129,8 @@ def create_app(
             raise HTTPException(
                 403, "room grant's pane is no longer live; the owner must "
                      "re-invite and re-issue the grant") from exc
+        if grant.get("managed"):
+            await room_op(room_store.verify_live, bound, live["binding"])
         for key in ("pane_pid", "session", "bot_chat", "machine",
                     "conversation_id"):
             if bound.get(key) and live["binding"].get(key) \
@@ -14827,7 +14833,10 @@ def create_app(
             raise room_mod.DeliveryDefer(
                 5.0, "pane has a pending permission/form prompt")
         # State may have changed during network and transcript reads.
-        await room_op(room_store.check_wake, room["id"], ref, messages)
+        managed = await room_op(room_store.check_wake, room["id"], ref, messages)
+        if managed:
+            text += room_access.hint(managed, [m["seq"] for m in messages],
+                                     member.get("state") == "invited")
         try:
             sent = await asyncio.to_thread(transport.send, actual, text, True,
                                            pane=pane)
@@ -15061,6 +15070,81 @@ def create_app(
         require_room_owner(request)
         return {"deliveries": await room_op(room_store.deliveries, room_id)}
 
+    @app.post("/api/fed/room-access")
+    async def fed_room_access(request: Request):
+        full_fed_grant(request, "admin")
+        # Only the locally bundled launcher is installed. A parent cannot
+        # supply executable contents, a destination path or a shell command.
+        try:
+            data = await request.json()
+            config = data.get("config")
+            if config is not None and not room_access.valid_remote(config):
+                raise ValueError()
+            await asyncio.to_thread(room_access.configure, None, data["id"], config)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            raise HTTPException(422, "无法安装聊天室访问工具") from None
+        return {"installed": True}
+
+    async def room_access_target(ref):
+        host, pane = split_pane_ref(ref)
+        if host == "localhost":
+            return None, pane
+        if "~" in pane:
+            raise HTTPException(409, "暂不支持跨两层主机自动授权")
+        transport, actual = await asyncio.to_thread(pane_transport, ref)
+        return transport, actual
+
+    async def retire_room_access(ref, ident):
+        # Revocation in SQLite is authoritative even for disconnected nodes.
+        try:
+            transport, _ = await room_access_target(ref)
+            await asyncio.to_thread(room_access.configure, transport, ident)
+        except Exception:
+            LOGGER.warning("Room launcher cleanup unavailable for %s", ident)
+
+    @app.post("/api/rooms/{room_id}/access")
+    async def manage_room_access(request: Request, room_id: str, payload: RoomAccessRequest):
+        require_room_owner(request)
+        member = await room_op(room_store.find_member, room_id, payload.member_ref)
+        if not member or member["kind"] != "pane" or member["state"] not in ("invited","joined"):
+            raise HTTPException(404, "请选择已加入或受邀的成员")
+        ref = member["member_ref"]
+        live = await room_descriptor(ref, with_conversation=True)
+        await room_op(room_store.verify_live, member["binding"], live["binding"])
+        if live["member_ref"] != ref:
+            raise HTTPException(409, "会话已变化，请刷新成员列表")
+        current = await room_op(room_store.list_grants, room_id, active_only=True)
+        previous = [g for g in current["grants"] if g["active"] and g["member_ref"] == ref]
+        if set(payload.replace) != {g["grant_id"] for g in previous}:
+            raise HTTPException(409, "授权已变化，请刷新成员列表")
+        transport, pane = await room_access_target(ref)
+        try:
+            url = room_access.callback(transport is not None)
+        except ValueError:
+            raise HTTPException(409, "该主机尚未配置可访问的 HTTPS 服务地址") from None
+        ident = "grant_" + secrets.token_hex(8)
+        token = room_mod.GRANT_PREFIX + secrets.token_hex(32)
+        config = dict(token=token, url=url, room=room_id, pane=pane)
+        # A staged credential has no server authority. Publish it and revoke
+        # the exact previous set in one transaction after installation.
+        try:
+            await asyncio.to_thread(room_access.configure, transport, ident, config)
+            fresh = await room_descriptor(ref, with_conversation=True)
+            await room_op(room_store.verify_live, live["binding"], fresh["binding"])
+            result = await room_op(room_store.issue_grant, room_id, ref, payload.ops,
+                                   provision=(ident,token,fresh["binding"],payload.replace))
+        except HTTPException:
+            await retire_room_access(ref, ident)
+            raise
+        except Exception:
+            await retire_room_access(ref, ident)
+            raise HTTPException(503, "成员主机无法安装访问工具，请检查连接、管理权限和 Python 3。原授权保留。") from None
+        for prior in previous:
+            if prior["managed"]:
+                await retire_room_access(ref, prior["grant_id"])
+        room_dispatcher.notify()
+        return room_public(result)
+
     @app.post("/api/rooms/{room_id}/grants")
     async def issue_room_grant_route(request: Request, room_id: str,
                                      payload: RoomGrantRequest):
@@ -15092,16 +15176,18 @@ def create_app(
         return room_public(result)
 
     @app.get("/api/rooms/{room_id}/grants")
-    async def list_room_grants_route(request: Request, room_id: str):
+    async def list_room_grants_route(request: Request, room_id: str, active_only: bool = False):
         require_room_owner(request)
-        return room_public(await room_op(room_store.list_grants, room_id))
+        return room_public(await room_op(room_store.list_grants, room_id, active_only))
 
     @app.delete("/api/rooms/{room_id}/grants/{grant_id}")
     async def revoke_room_grant_route(request: Request, room_id: str,
                                       grant_id: str):
         require_room_owner(request)
-        return room_public(await room_op(room_store.revoke_grant, room_id,
-                                         grant_id))
+        result = await room_op(room_store.revoke_grant, room_id, grant_id)
+        if result["grant"]["managed"]:
+            await retire_room_access(result["grant"]["member_ref"], grant_id)
+        return room_public(result)
 
     @app.post("/api/rooms/{room_id}/create-harness")
     async def create_room_harness_route(request: Request, room_id: str,
