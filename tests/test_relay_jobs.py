@@ -114,6 +114,13 @@ class JobTests(unittest.TestCase):
         jobs = app.state.relay_jobs
         asyncio.run(jobs.process(jobs.store.schedule()[0]))
         key = re.search(r"receipt=([0-9a-f]+)",tm.sent[0][1])[1]
+        self.assertNotIn("task_heartbeat",tm.sent[0][1])
+        init = client.post("/mcp",json=dict(jsonrpc="2.0",id=1,method="initialize")).json()["result"]
+        self.assertIn("task_finish",init["instructions"])
+        import mcp_relay
+        schemas = {t["name"]: t["inputSchema"] for t in mcp_relay.tool_schemas()}
+        for tool in ("send_agent","send_file"):
+            self.assertEqual(schemas[tool]["dependentRequired"]["chat_id"], ["in_reply_to"])
         path = url+"/job-42"
         self.assertEqual(client.post(path+"/heartbeat",json={"receipt":"0"*24}).status_code,403)
         self.assertEqual(mcp("task_heartbeat", request_id="job-42",receipt=key)["status"],"running")
@@ -166,6 +173,46 @@ class JobTests(unittest.TestCase):
                                                   exit_code=0, reply={"build": 1}))
         self.assertEqual(relay_jobs.public(store.lookup("second", "bot"))["queue_position"], 1)
         self.assertEqual(relay_jobs.public(store.lookup("private-id"))["queue_position"], 0)
+
+    def test_bound_server_probe_no_heartbeat_or_replay(self):
+        from unittest.mock import AsyncMock, Mock
+        from collections import deque
+        client = agent_calls.AgentCallStore(str(self.path))
+        self.addCleanup(client.close)
+        transport, transcript = Mock(), AsyncMock()
+        transport.capture.return_value = ""
+        pane = dict(id="%6", pane_pid="401")
+        jobs = relay_jobs.Jobs(client, lambda ref: (transport, ref, pane, "host"),
+                               lambda p: "hermes", transcript, {}, deque(), None)
+        store = jobs.store
+        row = store.create("probe-01", "", "digest", "#6", "%6",
+                           dict(host="host", provider="hermes", pid="401", session="thread"),
+                           "", "", "compile", "relay_cli")
+        store.claim(row)
+        store.defer(row, delivery="submitted")
+        marker = row["receipt"]
+        prompt = dict(role="user",text=relay_jobs.envelope("compile","probe-01",marker,"test"))
+        progress = dict(role="assistant",text="working")
+        def observe(messages,session="thread"):
+            transcript.return_value = dict(session_id=session,waiting=True,messages=messages)
+            asyncio.run(jobs.observe(store.lookup("probe-01")))
+            return relay_jobs.public(store.lookup("probe-01"))
+        with patch.object(time,"time",return_value=time.time()+350):
+            self.assertTrue(observe([prompt])["stale"])
+            self.assertEqual(observe([prompt,progress],"other")["probe_state"], "session_changed")
+            self.assertTrue(observe([prompt,progress,dict(role="user",text="other"),progress])["stale"])
+            active = observe([prompt,progress])
+            self.assertEqual((active["status"],active["probe_state"]),("running","active"))
+            self.assertFalse(active["stale"])
+            self.assertIsNone(active["heartbeat_at"])
+            self.assertEqual(active["last_active_at"],active["probed_at"])
+            self.assertEqual(transcript.call_args.args[2],16)
+            store.write("probe-01",relay_jobs.Receipt(receipt=marker))
+            done = observe([prompt,dict(role="assistant",text="TMUXWEB_REPLY_"+marker+': "ok"')])
+            self.assertEqual(done["reply"],"ok")
+            store.probe(row,"unavailable")
+            self.assertEqual(done,relay_jobs.public(store.lookup("probe-01")))
+        transport.send.assert_not_called()
 
     def test_reconcile_older_structured_receipt_without_replay(self):
         from unittest.mock import AsyncMock, Mock

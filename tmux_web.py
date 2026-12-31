@@ -7524,7 +7524,10 @@ def create_app(
             return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
         if method == "initialize":
+            instructions = (bot_relay.BOT_INSTRUCTIONS if external else
+                            mcp_relay.EXECUTOR_INSTRUCTIONS if grant is None else "")
             return reply({"protocolVersion": MCP_PROTOCOL_VERSION,
+                          **({"instructions": instructions} if instructions else {}),
                           "capabilities": {"tools": {"listChanged": False}},
                           "serverInfo": {"name": "tmuxweb-relay", "version": RELEASE_VERSION}})
         if method == "ping":
@@ -14890,20 +14893,18 @@ def create_app(
         rooms=None)  # ext bots: rooms deferred (403)
 
     @app.get("/bot/{name}/api/requests")
-    async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20, wait: int = 0):
-        """Requests nobody has claimed yet. Reading changes nothing; `next` continues the list."""
+    async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20,
+                                   wait: int = 0, request_id: str | None = None):
+        """Use the same validation and cursors for HTTP, long polling and MCP."""
         row = bot_caller(request, name)
         chat_id = inbox_chat(request)
-        if wait:
-            args = dict(after=after, limit=limit, wait=wait)
-            if chat_id:
-                args["chat_id"] = chat_id
-            result = await external_tool(row, "receive", args)
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
-        if not after.isdigit() or len(after) > 18:
-            raise HTTPException(422, "after 须是上一页返回的 next")
-        items, following = await asyncio.to_thread(mailbox.pending, name, int(after), limit, chat_id)
-        return JSONResponse({"requests": items, "next": following}, headers={"Cache-Control": "no-store"})
+        args = dict(after=after, limit=limit, wait=wait)
+        if chat_id:
+            args["chat_id"] = chat_id
+        if request_id is not None:
+            args["request_id"] = request_id
+        result = await external_tool(row, "receive", args)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/bot/{name}/api/requests/{ident}")
     async def external_bot_request(request: Request, name: str, ident: str):
@@ -14956,6 +14957,10 @@ def create_app(
             "chat_id": {"type": "string"}, "request_id": {"type": "string"},
             "needs_reply": {"type": "boolean"}, "created": {"type": "number"},
             "status": {"type": "string", "enum": ["pending", "claimed", "replied"]},
+            "event": {"type":"string"}, "task_status": {"type":"string"},
+            "reply": {"type":"string"}, "error": {"type":"string"}, "exit_code": {"type":"integer"},
+            "file_id": {"type":"string"}, "sha256": {"type":"string"}, "size": {"type":"integer"},
+            "files": {"type":"array","items":{"type":"object"}},
             "claim_expires": {"type": ["number", "null"],
                               "description": "Unix time the claim on a request that needs a reply lapses; null otherwise."}}}
         chat = {"name": "chat_id", "in": "query", "description": (
@@ -14983,8 +14988,11 @@ def create_app(
                 **bot_relay.bot_files.download_spec(),
                 "/requests": {"get": {
                     "operationId": "listRequests",
-                    "summary": "List pending requests, oldest first. Reading changes nothing.",
+                    "summary": "Pending mail. Sidechats newest first, main FIFO. Follow next until null.",
                     "parameters": [chat,
+                        {"name": "request_id", "in": "query",
+                         "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$"},
+                         "description": "Exact task within chat_id."},
                         {"name": "wait", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 50}},
                         {"name": "after", "in": "query", "required": False, "schema": {"type": "string", "default": "0"},
                          "description": "The `next` value of the previous page."},

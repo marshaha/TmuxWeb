@@ -75,7 +75,7 @@
 
 | 工具 | 参数及行为 |
 | --- | --- |
-| `receive` | `{"wait":45}`，等待 0–50 秒。支持 `limit` 和 `after`。读取不会消费通知。 |
+| `receive` | `{"wait":45}`，等待 0–50 秒。支持 `limit` 和 `after`，传 `chat_id` 时可加 `request_id` 精确查找。读取不会消费通知。 |
 | `claim_request` | `{"id":"请求编号","lease":1800}`。只有一个领取者成功，冲突时跳过。 |
 | `reply` | `{"id":"请求编号","claim_token":"领取凭证","text":"答复"}`。通知只需领取。 |
 | `list_agents` | `{}`。仅返回获授权的目标编号、工具及 harness。 |
@@ -93,6 +93,8 @@
 
 - 用 `send_agent` 提交上面的参数。普通通知省略 `return_result`，提交结果为 `submitted`。需要回传的任务进入 `waiting`。如需短暂等待，改用 `ask_agent`，传 `question` 代替 `text`，不传 `return_result`，`timeout` 为 1–240 秒。
 - 用 `task_status` 传 `{"chat_id":"side:A","request_id":"build-20261222-01"}` 获取结果。使用 `send_agent` 时只有原会话助手以任务专用标记开头的 JSON 答复才能产生 `ready` 和 `reply`。会话改变为 `target_changed`，答复超限为 `invalid_reply`。队列任务的终态见[任务协议](relay-tasks.md)。
+- 从 0.228.0 起，指定 `chat_id` 后最新条目排在首屏。将 `next` 原样作为同一查询的 `after` 直到返回 null，切勿转成数字。下一轮从 0 开始。精确查询可用 `receive({"chat_id":"side:A","request_id":"build-20261222-01"})`。主信箱继续先进先出。先持久化再领取，使用条目 id 去重。领取凭证到期后需重新领取。
+- 新版信箱直接提供 `event`、`task_status`（任务状态）、完整 `reply` 或 `error`，有匹配文件时返回 `file_id`、`size` 和 `sha256`。多个文件请查 `files[]`。外层 `status` 仅表示领取情况。文件晚于结果发布时再次查原任务。
 - 从 0.223.4 起，领取成功后解析信箱条目的 `text` JSON。事件 `task_status` 的 `status` 是任务状态，外层条目的状态只代表领取情况。按原 `chat_id` 和 `request_id` 转发完整 `reply` 或 `error`，无需回信。队列任务还提供 `exit_code`，有产物时提供 `artifact` 和 `sha256`。旧通知缺正文时用原两项标识调用 `task_status`，不要重新建单。
 - 已发布的文件列在 `files[]`。仅有一个文件匹配产物摘要（无摘要时仅有一个文件）时也可直接读 `file_id`。完成后才发布的文件由 `file_ready` 或再次查询取得。把 `file_id` 和原两项标识交给 `get_file`。单独填写 `artifact` 不会发布文件。
 - 提交结果不明时状态为 `uncertain` 或 `dispatching`，请检查原任务。等待超时不取消任务。每次新操作使用唯一的 8–80 位字母、数字、下划线或短横线组成的编号。原样重试同一编号不会重新投递。每个机器人最多同时跟踪 16 条，记录保留 7 天。
@@ -162,7 +164,7 @@
 
 | 调用 | 作用 | 状态码 |
 | --- | --- | --- |
-| `GET <base>/requests?after=<游标>&limit=20` | 列出没人领取的请求，最早的在前。只读，不改变任何东西。返回 `{"requests":[…],"next":…}`；`next` 为 `null` 表示最后一页，否则作为下一次的 `after`。`limit` 1–50。 | 200；401；422（`after` 不是游标） |
+| `GET <base>/requests?after=<游标>&limit=20` | 列出没人领取的请求，主信箱先进先出，指定 chat_id 时最新在前。只读，不改变任何东西。返回 `{"requests":[…],"next":…}`；`next` 为 `null` 表示最后一页，否则作为下一次的 `after`。`limit` 1–50。 | 200；401；422（`after` 不是游标） |
 | `GET <base>/requests/<id>` | 按编号读取一条及其 `status`。读取不等于领取。 | 200；401；404 |
 | `POST <base>/requests/<id>/claim`，可选正文 `{"lease":秒数}` | 领取一条待处理请求。同一条只有第一次调用成功，返回请求本身、`claim_expires` 和 `claim_token`。 | 200；401；404；409（正文 `status` 为 `claimed` 或 `replied`，不要再处理） |
 | `POST <base>/requests/<id>/reply`，正文 `{"text":"…","claim_token":"…"}` | 答复。每条只记一次，返回 `{"status":"recorded","handoff":…,"duplicate":false}`；同样的文字重发返回 `duplicate: true`，不会重复转交。 | 200；401；404；409（已用不同文字答复过；或 `reason: "stale_claim"`，令牌不是当前这次领取的）；422（空答复） |

@@ -194,10 +194,31 @@ def status_of(row):
 
 def item(row):
     status = status_of(row)
-    return {"id": row["id"], "from": row["sender"], "text": row["text"], "needs_reply": bool(row["needs_reply"]),
+    result = {"id": row["id"], "from": row["sender"], "text": row["text"], "needs_reply": bool(row["needs_reply"]),
             **({"chat_id": row["chat_id"], "request_id": row["request_id"]} if row["chat_id"] else {}),
             "created": row["created"], "status": status,
             "claim_expires": row["claim_until"] if status == "claimed" and row["needs_reply"] else None}
+
+    # Only server-authored notifications have notice_grant. Never treat a
+    # user-authored JSON message as a trusted file or completion event.
+    if row["notice_grant"]:
+        try:
+            event = json.loads(row["text"])
+        except (ValueError, RecursionError):
+            return result  # A malformed legacy notice cannot block the whole inbox.
+        if (not isinstance(event, dict) or event.get("event") not in ("task_status", "file_ready")
+                or event.get("request_id") != row["request_id"] or event.get("chat_id") != row["chat_id"]):
+            return result
+        result["event"] = event["event"]
+        if "status" in event:
+            result["task_status"] = event["status"]
+        meta = event["file"] if isinstance(event.get("file"), dict) else event
+        for key in ("file_id", "sha256", "size", "name", "reply", "error", "exit_code", "artifact"):
+            if key in meta:
+                result[key] = meta[key]
+        if event.get("files"):
+            result["files"] = event["files"]
+    return result
 
 
 FREE = "link_sid='' AND (claimed=0 OR (needs_reply=1 AND claim_until<=?))"
@@ -219,6 +240,7 @@ class Mailbox:
                 for column, kind in columns.items():
                     if column not in have:
                         connection.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, kind))
+            connection.execute("CREATE INDEX IF NOT EXISTS ext_inbox_task ON ext_requests(bot,chat_id,request_id) WHERE answered=0")
             connection.execute("CREATE INDEX IF NOT EXISTS ext_inbox ON ext_requests(bot,chat_id) WHERE answered=0")
             connection.commit()
 
@@ -363,16 +385,29 @@ class Mailbox:
             self.db.commit()
         return [item(row) for row in rows]
 
-    def pending(self, bot, after=0, limit=20, chat_id=""):
-        """Requests nobody has claimed, oldest first, without changing them. Returns (items, next cursor or None)."""
+    def pending(self, bot, after=0, limit=20, chat_id="", request_id=""):
+        """Newest scoped reports first. Keep main FIFO and old forward cursors."""
         limit = max(1, min(int(limit), 50))
+        token = str(after)
+        reverse = bool(chat_id) and (token == "0" or token.startswith("older:"))
+        cursor = int(token.removeprefix("older:"))
+        args = [bot, chat_id, time.time()]
+        filters = ""
+        if request_id:
+            filters += " AND request_id=?"
+            args.append(request_id)
+        if cursor:
+            filters += " AND rowid<?" if reverse else " AND rowid>?"
+            args.append(cursor)
+        order = "DESC" if reverse else "ASC"
         with self.lock:
-            rows = self.db.execute("""SELECT rowid AS position, * FROM ext_requests
-                WHERE bot=? AND chat_id=? AND answered=0 AND %s AND rowid>? ORDER BY rowid LIMIT ?""" % FREE,
-                                   (bot, chat_id, time.time(), int(after), limit + 1)).fetchall()
-        more = len(rows) > limit
-        rows = rows[:limit]
-        return [item(row) for row in rows], (str(rows[-1]["position"]) if more else None)
+            rows = self.db.execute(f"""SELECT rowid AS position, * FROM ext_requests
+                WHERE bot=? AND chat_id=? AND answered=0 AND {FREE}{filters}
+                ORDER BY rowid {order} LIMIT ?""", (*args, limit + 1)).fetchall()
+        following = None
+        if len(rows) > limit:
+            following = ("older:" if reverse else "") + str(rows[limit-1]["position"])
+        return [item(row) for row in rows[:limit]], following
 
     def read(self, bot, ident, chat_id=""):
         """One request with its status. Reading changes nothing."""
@@ -443,7 +478,9 @@ class Mailbox:
                 raise ValueError("这条请求已经答复过")
             if row["link_sid"] and not token:
                 raise Stale(ident)
-            if token is not None and token != row["claim_token"]:
+            if token is not None and (token != row["claim_token"] or
+                                      (token and not row["link_sid"] and
+                                       row["claim_until"] <= time.time())):
                 raise Stale(ident)
             now = time.time()
             self.db.execute("UPDATE ext_requests SET answered=?, reply=?, link_sid='', claimed=CASE WHEN claimed=0 THEN ? ELSE claimed END "

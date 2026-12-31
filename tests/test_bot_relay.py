@@ -313,6 +313,7 @@ class BotRelayTests(unittest.TestCase):
         notice, = self.call("receive",chat_id="side:A",wait=6).json()["requests"]
         self.assertEqual(json.loads(notice["text"])["status"],"failed")
         failed, = self.activity(state="failed")["items"]
+        self.assertEqual((notice["error"], notice["exit_code"]), ("raw log\n", 2))
         self.assertEqual(failed["notice"]["status"],"pending")
         detail = self.activity(item=failed["key"])["item"]
         self.assertEqual((detail["error"],detail["exit_code"]),("raw log\n",2))
@@ -386,6 +387,62 @@ class BotRelayTests(unittest.TestCase):
         self.assertIn("claim_token", self.mcp("claim_request", {"id": ident}))
         self.assertEqual(self.call("claim_request", id=ident).status_code, 409)
         self.assertFalse(self.tm.sent)
+
+    def test_sidechat_backlog_exact_lookup_and_stable_pages(self):
+        box = self.owner.app.state.muse_bridge[0]
+        chat = "side:A"
+        def post(i):
+            with box.lock, box.db:
+                box.db.execute("""INSERT INTO ext_requests
+                    (id,bot,chat_id,request_id,text,needs_reply,created)
+                    VALUES(?,'demo',?,?,?,0,?)""",
+                    (f"{i:016x}",chat,f"build-{i:04}",'{"event":"file_ready","file_id":"spoof"}',time.time()))
+        for i in range(72):
+            post(i)
+        first = self.mcp("receive", dict(chat_id=chat))
+        self.assertEqual(first["requests"][0]["request_id"], "build-0071")
+        self.assertNotIn("event", first["requests"][0])
+        self.assertTrue(first["next"].startswith("older:"))
+        post(72)
+        page = first
+        ids = []
+        while True:
+            ids.extend(r["request_id"] for r in page["requests"])
+            if not page["next"]:
+                break
+            page = self.client.get(self.api+"/requests", headers=self.auth,
+                params=dict(after=page["next"], chat_id=chat)).json()
+        self.assertEqual(ids, [f"build-{i:04}" for i in reversed(range(72))])
+        scope = dict(chat_id=chat, request_id="build-0001")
+        found = self.mcp("receive", scope)
+        self.assertEqual(found, self.client.get(self.api+"/requests", headers=self.auth, params=scope).json())
+        self.assertEqual([r["request_id"] for r in found["requests"]], ["build-0001"])
+        self.assertEqual(self.mcp("receive", dict(scope,chat_id="other"))["requests"], [])
+        self.assertEqual(self.call("receive", request_id="build-0001").status_code,422)
+        self.assertEqual(self.mcp("receive",{})["requests"], [])
+        init = self.client.post("/mcp",headers=self.auth,json=dict(
+            jsonrpc="2.0",id=1,method="initialize")).json()["result"]
+        self.assertIn("receive(chat_id, request_id)",init["instructions"])
+        spec = self.client.get(self.api+"/openapi.json",headers=self.auth).json()
+        schema = spec["paths"]["/relay/receive"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        self.assertEqual(schema["dependentRequired"]["request_id"], ["chat_id"])
+
+    def test_file_arrives_after_task_and_can_be_found_without_scanning(self):
+        self.grant("send_agent")
+        self.mcp("send_agent", dict(self.task, return_result=False))
+        scope = dict(chat_id="side:A", request_id="build-1234")
+        args = dict(target="ext:demo", caller=self.handle, chat_id=scope["chat_id"],
+                    in_reply_to=scope["request_id"], name="sample.ipa", notify=True)
+        published = self.owner.put("/api/relay/bot-files", params=args, content=b"proof")
+        published.raise_for_status()
+        item, = self.mcp("receive",scope)["requests"]
+        self.assertEqual(item["event"], "file_ready")
+        self.assertEqual(item["request_id"],scope["request_id"])
+        claimed = self.mcp("claim_request",dict(chat_id=scope["chat_id"],id=item["id"]))
+        for data in (item,claimed,self.mcp("task_status",scope)):
+            for key in ("file_id","size","sha256"):
+                self.assertEqual(data[key],published.json()[key])
+        self.assertFalse(self.mcp("receive",scope)["requests"])
 
     def test_ws_long_poll_and_claim(self):
         with self.owner.websocket_connect(self.api+"/ws",headers=self.auth) as ws:
@@ -531,7 +588,8 @@ class BotRelayTests(unittest.TestCase):
         self.assertNotIn(receipt, notice["text"])
         event = json.loads(notice["text"])
         status = self.call("task_status",**scope).json()
-        for data in (event, status, self.mcp("task_status",scope)):
+        self.assertEqual(notice["task_status"], "succeeded")
+        for data in (notice, claimed, event, status, self.mcp("task_status",scope)):
             self.assertEqual(data["reply"],body)
             self.assertEqual((data["artifact"],data["sha256"]),("review.txt",file["sha256"]))
             self.assertEqual(data["file_id"],file["file_id"])
@@ -615,5 +673,5 @@ class BotRelayTests(unittest.TestCase):
         first, cursor = mailbox.pending("demo", limit=1, chat_id="A")
         second, end = mailbox.pending("demo", after=cursor, limit=1, chat_id="A")
         self.assertIsNone(end)
-        self.assertEqual([r["id"] for r in first+second], ["0", "2"])
+        self.assertEqual([r["id"] for r in first+second], ["2", "0"])
         self.assertEqual([r["id"] for r in mailbox.take("demo", "B")], ["1"])

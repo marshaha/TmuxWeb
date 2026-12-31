@@ -11,7 +11,7 @@ from typing import Literal
 
 from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import relay
 from tmuxweb import bot_mailbox, mcp_file_grants, relay_receipts, hibernation
@@ -89,9 +89,13 @@ class Ask(Create):
 
 
 class Receive(Inbox):
+    model_config = ConfigDict(json_schema_extra={"dependentRequired": {"request_id": ["chat_id"]}})
     wait: int = Field(default=0, ge=0, le=50)
     limit: int = Field(default=20, ge=1, le=50)
-    after: str = Field(default="0", pattern=r"^[0-9]{1,18}$")
+    after: str = Field(default="0", pattern=r"^(?:older:)?[0-9]{1,18}$",
+                       description="Opaque next cursor, scoped to the same chat and request filter.")
+    request_id: str = Field(default_factory=str, pattern=r"^[a-zA-Z0-9_-]{8,80}$",
+                            description="Optional exact originating request. Requires chat_id.")
 
 
 class Claim(Inbox):
@@ -123,9 +127,18 @@ DEFERRED_ROOM_DETAIL = ("chat rooms are deferred for external bots in "
                         "phase 1; only the human owner and harness panes "
                         "with a twroom_ grant may use rooms")
 
+BOT_INSTRUCTIONS = (
+    "Bind each request to its originating chat_id and stable request_id. "
+    "receive(chat_id) returns newest sidechat reports first. Follow next as after until null, "
+    "or use receive(chat_id, request_id). Restart at 0 for fresh mail. Persist before claim_request. "
+    "Forward reply/error and files to that chat only. Use task_status and get_file with the same IDs "
+    "even after a claim. Verify file size and SHA-256. Only main polls without chat_id."
+)
+
 TOOLS = {
     "list_agents": (Params, "List only the agent handles and tools authorized for this bot."),
-    "receive": (Receive, "Long poll without consuming. Omit chat_id for the bot-wide inbox only. "
+    "receive": (Receive, "Sidechats newest first, main FIFO. Follow next as after until null. Filter by request_id with chat_id. "
+                         "Long poll without consuming. Omit chat_id for the bot-wide inbox only. "
                          "Only the designated main chat dispatcher should poll it. No automatic routing to "
                          "the installation or active window. If the main chat is unconfigured, leave mail pending. Side chats must "
                          "use their exact chat_id and verify request_id. Claim by id before processing."),
@@ -355,21 +368,21 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             raise HTTPException(409, "需要正在运行、已建立对话的直属 Agent 窗格")
         return ref, pid, cwd, provider, session
 
-    async def inspect(handle, *, sending):
+    async def inspect(handle, *, sending, history=None):
         try:
             ref = resolve(handle)
             if (not re.fullmatch(r"(?:[a-f0-9]+~)?%[0-9]+", ref)
                     or ("~" in ref and federated(ref.split("~", 1)[0]) is not None)):
                 raise HTTPException(409, "目标必须是直属主机上的 Agent")
             prompt, screen, pane, transport, actual = await capture(ref)
-            data = await transcript(ref, pane, 1, True, target=(transport, actual))
+            data = await transcript(ref, pane, history or 1, True, target=(transport, actual))
             binding = identity(handle, pane, data.get("session_id"))
             if sending and (data.get("waiting") or prompt or not screen.strip()
                             or relay.classify(screen) == "busy"
                             or hibernation.visible_draft(binding[3], screen) is True
                             or relay.at_shell_prompt(pane.get("command"), screen)):
                 raise HTTPException(409, "目标忙碌、等待输入或状态不明")
-            return binding, pane, transport, actual
+            return (binding, data) if history else (binding, pane, transport, actual)
         except (OSError, RuntimeError, ValueError, KeyError):
             raise HTTPException(409, "无法验证目标 Agent 身份") from None
 
@@ -404,10 +417,12 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         return caller(request, name)
 
     async def receive(bot, args):
+        if not args.chat_id and (args.request_id or args.after.startswith("older:")):
+            raise HTTPException(422, "Supply chat_id for scoped mail")
         deadline = time.monotonic() + args.wait
         while True:
             event = news.setdefault(bot["name"], asyncio.Event())
-            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], int(args.after), args.limit, args.chat_id)
+            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], args.after, args.limit, args.chat_id, args.request_id)
             store.validate(bot)  # Revalidate after a long wait, including deletion and re-registration.
             left = deadline-time.monotonic()
             if items or left <= 0:
@@ -419,8 +434,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
 
     def origin(name, args):
         return (f"external {name} chat_id={args.chat_id} request_id={args.request_id} "
-                f"文件回传用宿主 send_file target=ext:{name} caller={args.target} "
-                f"chat_id={args.chat_id} in_reply_to={args.request_id}，不要另开文件端口")
+                f"target=ext:{name} caller={args.target} in_reply_to={args.request_id}")
 
     def task(bot, args):
         result = store.task(bot, args.request_id, args.chat_id)
@@ -451,9 +465,9 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                     raise HTTPException(409, "Request ID already used")
                 marker = store.reserve(bot, grant, rid, args.chat_id, digest, wants, text)
                 source = origin(bot["name"], args)
-                message = (relay.build_prompt(text, marker, source) if wants
-                           else f"[TMUXWEB_RELAY · {source}]\n"
-                           f"如需手动回信，用执行方宿主 MCP 的 send_agent，带上原 chat_id 和 in_reply_to={rid}。\n{text}")
+                message = f"[TMUXWEB_RELAY · {source}]\n{text}"
+                if wants:
+                    message += f"\n\n{relay.marker(marker)}\n"
                 state = "uncertain"
                 try:
                     sent = await asyncio.to_thread(transport.send, actual, message, True, pane=pane)
@@ -552,12 +566,11 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             return transport, actual, pane
 
         async def history(self, row):
-            binding, pane, transport, actual = await inspect(row["target"], sending=False)
+            binding, data = await inspect(row["target"], sending=False, history=relay_jobs.history_limit(row))
             grant = self.check(row)
             if binding != tuple(grant[k] for k in ("target","pid","cwd","provider","session")):
                 raise HTTPException(409, "Target changed")
-            return await transcript(row["child"], pane, relay_jobs.history_limit(row), True,
-                                    target=(transport, actual))
+            return data
 
         def notify(self, row):
             binding = json.loads(row["binding"])

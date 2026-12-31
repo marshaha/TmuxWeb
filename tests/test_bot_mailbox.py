@@ -314,6 +314,9 @@ class BotMailboxTests(unittest.TestCase):
         with patch.object(bot_mailbox.time, "time", return_value=time.time() + 121):
             listed = self.bot.get("/bot/dot/api/requests", headers=auth).json()["requests"]
             self.assertEqual([(r["id"], r["status"], r["claim_expires"]) for r in listed], [(ask, "pending", None)])
+            expired = self.bot.post(f"/bot/dot/api/requests/{ask}/reply", headers=auth,
+                                    json={"text":"expired", "claim_token":held["claim_token"]})
+            self.assertEqual((expired.status_code,expired.json()["reason"]), (409,"stale_claim"))
             # The one overtaken cannot write over the one now working.
             second = self.bot.post(f"/bot/dot/api/requests/{ask}/claim", headers=auth).json()
             self.assertNotEqual(second["claim_token"], held["claim_token"])

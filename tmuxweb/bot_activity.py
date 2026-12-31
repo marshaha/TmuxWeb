@@ -75,7 +75,7 @@ def _records(mailbox, store, name, query):
             WHERE t.bot=:bot AND t.created>=:since AND (:item='' OR :item='send:'||t.request_id)""", args).fetchall()
     with store.lock:
         jobs = store.db.execute("""SELECT j.request_id, json_extract(j.binding,'$.chat_id') AS chat_id,
-            j.created,j.status,j.target,j.updated,j.heartbeat_at,j.delivery,j.started,j.dispatched,
+            j.created,j.status,j.target,j.updated,j.heartbeat_at,j.last_active_at,j.delivery,j.started,j.dispatched,
             CASE WHEN :item='' THEN substr(c.question,1,140) ELSE c.question END AS text,
             CASE WHEN :q='' THEN 1 ELSE instr(lower(c.question),:q) OR instr(lower(j.result),:q) END AS hit
             FROM relay_jobs j JOIN calls c ON c.id=j.call

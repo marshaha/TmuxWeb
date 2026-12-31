@@ -64,6 +64,14 @@ SEND_CHUNK_TIMEOUT = 90.0
 SEND_CHUNK_RETRIES = 3
 
 PROTOCOL_VERSION = "2025-06-18"
+EXECUTOR_INSTRUCTIONS = (
+    "For a Relay task, use its request_id and private receipt with task_finish once. "
+    "Success requires exit_code=0 and reply or artifact + sha256. Failure/cancellation needs the original error "
+    "and exit_code. The server probes liveness. task_heartbeat is optional, never run a heartbeat loop. "
+    "For marker-only requests or when task_finish is unavailable, reply on one line with the supplied TMUXWEB_REPLY_ marker followed by a JSON string or structured result. "
+    "Use send_file for external artifacts and send_agent for separate reports. Copy target, caller, chat_id "
+    "and in_reply_to from the originating envelope. Never echo a receipt or expose a file server."
+)
 SERVER_NAME = "tmuxweb-relay"
 try:
     SERVER_VERSION = Path(__file__).with_name("VERSION").read_text(encoding="ascii").strip()
@@ -926,17 +934,20 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         job("task_create", "Queue a durable agent pane task. Reuse request_id on retry.",
             dict(target=target, caller=caller, question={"type":"string","minLength":1,"maxLength":20000}),
             ["target","question"] + (["caller"] if require_relay_caller else [])),
-        job("task_status", "Read queue_position (1 is head), blocking_reason and result. Poll the same ID while still_running.",
+        job("task_status", "Read queue_position (1 is head), blocking_reason, probe_state, probed_at, last_active_at, reply/error and artifact SHA-256. Poll the same ID while still_running.",
             {}, ["request_id"]),
-        job("task_heartbeat", "Executor accepts or renews a task. Repeat every 60s.",
+        job("task_heartbeat", "Optional explicit acceptance or progress signal. Server probes liveness automatically.",
             dict(receipt=receipt), ["request_id","receipt"]),
         job("task_finish", "Executor writes immutable result. Include reply or artifact + sha256 for success, raw error otherwise.",
             dict(receipt=receipt, status={"type":"string","enum":["succeeded","failed","cancelled"]},
-                 exit_code={"type":"integer"}, reply={"oneOf":[{"type":t} for t in ("string","object","array")]},
-                 **{k:{"type":"string"} for k in ("error","artifact","sha256","status_file","notes")}),
+                 exit_code={"type":"integer","minimum":-2147483648,"maximum":4294967295},
+                 reply={"oneOf":[{"type":"string","maxLength":100000},{"type":"object"},{"type":"array"}]},
+                 sha256={"type":"string","pattern":"^[A-Fa-f0-9]{64}$"},
+                 **{k:{"type":"string","maxLength":v} for k,v in
+                    (("error",500000),("artifact",4096),("status_file",4096),("notes",8192))}),
             ["request_id","receipt","status","exit_code"]),
     ])
-    return projects + [
+    tools = projects + [
         {
             "name": "list_agents",
             "description": ("List agent panes across every host this TmuxWeb server manages: each carries `handle` "
@@ -1208,6 +1219,16 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         },
     ]
 
+    for tool in tools:
+        schema = tool["inputSchema"]
+        if tool["name"] in ("send_agent", "send_file"):
+            schema["dependentRequired"] = {"chat_id":["in_reply_to"], "in_reply_to":["chat_id"]}
+            schema["properties"]["chat_id"]["pattern"] = "^[A-Za-z0-9_.:-]{1,128}$"
+            schema["properties"]["in_reply_to"]["pattern"] = "^[A-Za-z0-9_-]{8,80}$"
+        if tool["name"] == "task_finish":
+            schema["dependentRequired"] = {"artifact":["sha256"], "sha256":["artifact"]}
+    return tools
+
 
 _TOOL_SCHEMAS: list[dict] = tool_schemas()
 
@@ -1270,6 +1291,8 @@ class MCPServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 }
+                if any(t["name"] == "task_finish" for t in self._tools()):
+                    result["instructions"] = EXECUTOR_INSTRUCTIONS
             elif method == "ping":
                 result = {}
             elif method == "tools/list":

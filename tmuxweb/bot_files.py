@@ -71,6 +71,9 @@ def attach(result, files):
         matches = [f for f in files if not digest or f["sha256"] == digest]
         if len(matches) == 1:
             result["file_id"] = matches[0]["file_id"]
+            result["size"] = matches[0]["size"]
+            if not digest:
+                result["sha256"] = matches[0]["sha256"]
 
 
 class Files:

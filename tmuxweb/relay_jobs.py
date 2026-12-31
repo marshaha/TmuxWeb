@@ -69,12 +69,8 @@ class Result(Receipt):
 
 
 def envelope(question, rid, receipt, source):
-    return relay.build_prompt(question + (
-        f"\n\n[Relay task request_id={rid} receipt={receipt}]"
-        "\n接单调用 task_heartbeat，长任务每 60 秒续报。完成必须调用 task_finish，传上述两字段、"
-        "status、exit_code，成功附 reply 或 artifact 和 sha256，failed/cancelled 附 error 原文。"
-        "\n没有这些工具时才使用下面的标记，编译请返回含上述结果字段的 JSON 对象。"
-    ), receipt, source)
+    return (f"[TMUXWEB_RELAY · {source}]\n{question}\n\n"
+            f"[Relay task request_id={rid} receipt={receipt}]\n{relay.marker(receipt)}\n")
 
 
 class Store:
@@ -97,9 +93,12 @@ class Store:
             """)
 
             columns = {col[1] for col in self.db.execute("PRAGMA table_info(relay_jobs)")}
-            for column in ("dispatched", "started"):
+            for column in ("dispatched", "started", "probed_at", "last_active_at"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE relay_jobs ADD COLUMN {column} REAL")
+
+            if "probe_state" not in columns:
+                self.db.execute("ALTER TABLE relay_jobs ADD COLUMN probe_state TEXT")
 
     def has_chat_task(self, owner, child, grant_id, cutoff):
         with self.lock:
@@ -114,7 +113,7 @@ class Store:
             if r:
                 r = dict(r)
                 if r["status"] not in FINAL and r["delivery"] != "revoked":
-                    head = self.db.execute("""SELECT status,delivery,heartbeat_at,updated,note,
+                    head = self.db.execute("""SELECT status,delivery,heartbeat_at,last_active_at,updated,note,
                         count(*) OVER () AS ahead FROM relay_jobs
                         WHERE child=? AND status IN ('queued','running') AND delivery!='revoked'
                         AND rowid<(SELECT rowid FROM relay_jobs WHERE request_id=?)
@@ -168,6 +167,18 @@ class Store:
             return self.db.execute("""UPDATE relay_jobs SET delivery='dispatching',updated=?1,dispatched=?1,note=''
                 WHERE call=? AND delivery='pending' AND status='queued'""",
                 (time.time(), row["call"])).rowcount
+
+    def probe(self, row, state):
+        # Probe evidence is separate from executor receipts. Never advance
+        # an unrelated turn or reopen a task which finished during inspection.
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute("""UPDATE relay_jobs SET probed_at=?1,probe_state=?2,
+                last_active_at=CASE WHEN ?2='active' THEN ?1 ELSE last_active_at END,
+                status=CASE WHEN ?2='active' THEN 'running' ELSE status END,
+                started=CASE WHEN ?2='active' THEN coalesce(started,?1) ELSE started END
+                WHERE call=?3 AND status IN ('queued','running') AND delivery NOT IN ('pending','revoked')""",
+                (now, state, row["call"]))
 
     def defer(self, row, note="", delay=4, delivery=None):
         with self.lock, self.db:
@@ -233,7 +244,7 @@ class Store:
 
 def stale(row):
     return (row["status"] not in FINAL and row["delivery"] not in ("pending", "revoked")
-            and time.time() - (row["heartbeat_at"] or row["updated"]) > STALE)
+            and time.time() - max(row["heartbeat_at"] or row["updated"], row["last_active_at"] or 0) > STALE)
 
 
 def blocking_reason(row):
@@ -249,7 +260,7 @@ def blocking_reason(row):
         return row["delivery"]
     if stale(row):
         return "stale_heartbeat" if row["heartbeat_at"] else "stale_receipt"
-    return "" if row["heartbeat_at"] else "awaiting_receipt"
+    return "" if row["heartbeat_at"] or row["last_active_at"] else "awaiting_receipt"
 
 
 def public(row):
@@ -258,6 +269,8 @@ def public(row):
     binding = json.loads(row["binding"])
     status = row["status"]
     out = {k: row[k] for k in ("request_id","target","status","delivery","created","heartbeat_at","updated","note")}
+    out.update(probed_at=row.get("probed_at"), probe_state=row.get("probe_state"),
+               last_active_at=row.get("last_active_at"))
     out.update(stale=stale(row), still_running=status not in FINAL, **json.loads(row["result"]),
                queue_position=row.get("queue_position", 0), blocking_reason=blocking_reason(row))
     if binding.get("chat_id"):
@@ -274,7 +287,9 @@ def digest(*fields):
 
 def history_limit(row):
     # Small fresh reads while active, wider recovery after a service interruption.
-    age = time.time() - row["updated"]
+    age = time.time() - (row.get("probed_at") or row.get("dispatched") or row["updated"])
+    if row.get("note") == "invalid_receipt":
+        return 500
     return 500 if age >= STALE else 64 if age >= 30 else 16
 
 
@@ -363,8 +378,10 @@ class Jobs:
                     await self.dispatch(row)
                 if row["delivery"] == "pending":
                     return
-            await self.observe(row)
+            await asyncio.wait_for(self.observe(row), timeout=30)
         except Exception as exc:
+            if row["delivery"] != "pending":
+                self.store.probe(row, "unavailable")
             if row["owner"] and isinstance(exc, HTTPException) and exc.status_code in (401, 403):
                 self.store.defer(row, "grant revoked", delivery="revoked")
                 return
@@ -413,13 +430,6 @@ class Jobs:
         b = json.loads(row["binding"])
         age = time.time() - row["created"]
         raw = None
-        # Active tool clients write their own result. Avoid scraping the TUI while
-        # heartbeats are current (especially important on SSH and federated nodes).
-        if row["heartbeat_at"] and time.time() - row["heartbeat_at"] < STALE:
-            if row["owner"]:
-                self.external.check(row)
-            self.store.defer(row, delay=60)
-            return
         data = None
         if row["owner"]:
             self.external.check(row)
@@ -432,8 +442,22 @@ class Jobs:
                                              target=(transport, actual))
         if data is not None:
             if not b.get("session") or data.get("session_id") != b["session"]:
+                self.store.probe(row, "session_changed")
                 self.store.defer(row, "session changed", 30)
                 return
+            messages = data.get("messages") or []
+            user = next((i for i in range(len(messages)-1, -1, -1)
+                         if messages[i].get("role") == "user"), None)
+            tag = f'[Relay task request_id={row["request_id"]} receipt={row["receipt"]}]'
+            # Some readers default waiting=True for a trailing user prompt.
+            # Require an actual executor turn after this exact envelope too.
+            state = "unverified"
+            if user is not None and tag in str(messages[user].get("text") or ""):
+                if not data.get("waiting"):
+                    state = "idle"
+                elif any(m.get("role") in ("assistant", "tool") for m in messages[user+1:]):
+                    state = "active"
+            self.store.probe(row, state)
             match = relay_receipts.match_reply(dict(marker=row["receipt"], target_session=b["session"]),
                                                 data, limit=650000, newest=True)
             if match and match[0] == "ready":
@@ -441,7 +465,10 @@ class Jobs:
             elif match:
                 self.store.defer(row, "invalid_receipt", 30)
                 return
-        if not raw and not row["owner"]:
+        else:
+            self.store.probe(row, "unverified")
+        fresh = row["heartbeat_at"] and time.time() - row["heartbeat_at"] < STALE
+        if not raw and not row["owner"] and not fresh:
             text = await asyncio.to_thread(transport.capture, actual, 120, pane=pane)
             # Prefer an intact structured result, even if it also contains a reply field.
             prefix = relay.marker(row["receipt"])
@@ -464,7 +491,7 @@ class Jobs:
                     raise
                 self.store.defer(row, "invalid_receipt", 30)
         else:
-            self.store.defer(row, delay=2 if age < 30 else 10 if age < 600 else 60,
+            self.store.defer(row, delay=30 if fresh else 2 if age < 30 else 10 if age < 600 else 60,
                              delivery="uncertain" if row["delivery"] == "dispatching" else None)
 
     def finish(self, rid, payload):
