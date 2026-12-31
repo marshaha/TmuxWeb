@@ -219,7 +219,8 @@ final class APIClient {
     }
 
     func transcript(pane: Pane, signature: String?, since: String?,
-                    wait: Int = 20, limit: Int = 200) async throws -> TranscriptResponse {
+                    wait: Int = 20,
+                    limit: Int = TailSwitchLogic.initialLimit) async throws -> TranscriptResponse {
         var q = [URLQueryItem(name: "limit", value: String(limit)),
                  URLQueryItem(name: "wait", value: String(wait))]
         if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }
@@ -247,6 +248,14 @@ final class APIClient {
     func paneStatuses() async throws -> [PaneStatus] {
         let resp: PaneStatusResponse = try await send(try request("/api/panes/status"))
         return resp.panes ?? []
+    }
+
+    /// Same sweep with ?sender= so the response also carries
+    /// that pane's outbound relay snapshot (Web refreshPaneStates).
+    func paneStatusSweep(sender: String) async throws -> PaneStatusResponse {
+        try await send(try request(
+            "/api/panes/status",
+            query: [URLQueryItem(name: "sender", value: sender)]))
     }
 
     func prompt(pane: Pane) async throws -> PromptResponse {

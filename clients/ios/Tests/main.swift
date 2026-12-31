@@ -9,6 +9,9 @@
 //          clients/ios/TmuxWeb/SplashQuoteLogic.swift \
 //          clients/ios/TmuxWeb/WorkspaceTabsLogic.swift \
 //          clients/ios/TmuxWeb/RoomLogic.swift \
+//          clients/ios/TmuxWeb/RelayTimelineLogic.swift \
+//          clients/ios/TmuxWeb/TailSwitchLogic.swift \
+//          clients/ios/TmuxWeb/AgentsLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -1384,6 +1387,454 @@ check(decodedGrant.id == "g1"
       && decodedGrant.memberRef == "%2"
       && decodedGrant.token == "tok",
       "room: grant tolerant decode")
+
+
+// Relay timeline (#225 review): receipt validity, merge
+// ordering, dedupe, 500-row cap, scope gate. Fixtures are
+// deterministic; delayed responses are simulated by
+// capturing a generation, changing scope, then delivering.
+struct RelayMsgFixture: RelayTimelineMessage {
+    var id: String
+    var timestamp: String? = nil
+    var text: String? = nil
+    var role: String? = "user"
+}
+struct RelayCallFixture: RelayTimelineCall {
+    var id: String
+    var created: Double? = nil
+    var receivedAt: Double? = nil
+    var status: String? = nil
+    var progress: String? = nil
+    var returnState: String? = nil
+    var taskStage: String? = nil
+    var source: String? = nil
+    var relayAsk: Bool? = nil
+    var reply: String? = nil
+    func withoutReply() -> RelayCallFixture {
+        var copy = self; copy.reply = nil; return copy
+    }
+}
+func relayIds(
+    _ items: [RelayTimelineItem<RelayMsgFixture, RelayCallFixture>]
+) -> [String] { items.map(\.id) }
+
+// received_at=0 is the server default, not a receipt.
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, progress: "submitted"))
+      == "已提交 · 尚未确认接收", "relay: received_at 0 not received")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", progress: "submitted"))
+      == "已提交 · 尚未确认接收", "relay: received_at nil not received")
+for bad in [Double.nan, .infinity, -5.0] {
+    check(RelayTimeline.statusText(RelayCallFixture(
+            id: "a", receivedAt: bad, progress: "submitted"))
+          == "已提交 · 尚未确认接收",
+          "relay: non-finite/negative receipt ignored")
+}
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 1_700_000_000, progress: "submitted"))
+      == "目标会话已接收", "relay: positive receipt confirmed")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, status: "error"))
+      == "发送失败", "relay: failure beats zero receipt")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, returnState: "submitted"))
+      == "回复已提交给发送方", "relay: returned reply submitted")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 0, returnState: "received"))
+      == "发送方已接收回复", "relay: returned reply received")
+check(RelayTimeline.statusText(RelayCallFixture(
+        id: "a", receivedAt: 1_700_000_000, status: "ok",
+        relayAsk: true))
+      == "已回复", "relay: relay-ask terminal keeps reply label")
+
+// Epoch validity: 0/negative/inf/nan are untimed, ms and
+// ISO parse.
+check(RelayTimeline.epoch("0") == nil
+      && RelayTimeline.epoch("-5") == nil
+      && RelayTimeline.epoch("inf") == nil
+      && RelayTimeline.epoch("nan") == nil
+      && RelayTimeline.epoch("") == nil
+      && RelayTimeline.epoch(nil) == nil,
+      "relay: invalid epochs are untimed")
+check(RelayTimeline.epoch("1700000000000") == 1_700_000_000,
+      "relay: epoch milliseconds")
+check(RelayTimeline.epoch("2023-11-14T22:13:20Z") == 1_700_000_000,
+      "relay: ISO epoch")
+
+// Untimed native row must not flush a later receipt early;
+// strict tie lands after the message.
+let untimed = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "10"),
+               RelayMsgFixture(id: "m2"),
+               RelayMsgFixture(id: "m3", timestamp: "30")],
+    history: [RelayCallFixture(id: "c20", created: 20),
+              RelayCallFixture(id: "c30", created: 30)],
+    outbound: [])
+check(relayIds(untimed.items)
+      == ["msg:m1", "msg:m2", "relay:c20", "msg:m3", "relay:c30"],
+      "relay: untimed row does not flush, strict tie after")
+check(untimed.unplaced.isEmpty, "relay: placed history not unplaced")
+
+// Dedupe by call id across history/outbound and within
+// each; history copy wins.
+let deduped = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "10")],
+    history: [RelayCallFixture(id: "dup", created: 11, reply: "hist"),
+              RelayCallFixture(id: "dup", created: 12, reply: "copy")],
+    outbound: [RelayCallFixture(id: "dup", created: 11, reply: "out"),
+               RelayCallFixture(id: "solo", created: 13),
+               RelayCallFixture(id: "solo", created: 13)])
+check(relayIds(deduped.items)
+      == ["msg:m1", "relay:dup", "relay:solo"],
+      "relay: dedupe by call id")
+if case .relay(let kept) = deduped.items[1] {
+    check(kept.reply == "hist", "relay: history owns deduped call")
+} else { check(false, "relay: history owns deduped call") }
+
+// Unknown-time and out-of-range receipts stay distinct in
+// unplaced (timed first, unknown last); settled
+// out-of-range outbound is dropped.
+let distinct = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "100")],
+    history: [RelayCallFixture(id: "hist-unknown", created: 0)],
+    outbound: [
+        RelayCallFixture(id: "early-waiting", created: 50,
+                         status: "running"),
+        RelayCallFixture(id: "early-settled", created: 60,
+                         status: "ok"),
+        RelayCallFixture(id: "no-time"),
+        RelayCallFixture(id: "nan-time", created: .nan),
+    ])
+check(relayIds(distinct.items) == ["msg:m1"],
+      "relay: unknown/out-of-range not flushed into timeline")
+check(distinct.unplaced.map(\.id)
+      == ["early-waiting", "hist-unknown", "nan-time", "no-time"],
+      "relay: unplaced timed first, unknown distinct last")
+
+// No timed message: outbound cannot be placed, history
+// still trails the transcript.
+let noAnchor = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1")],
+    history: [RelayCallFixture(id: "hist", created: 10)],
+    outbound: [RelayCallFixture(id: "out", created: 11)])
+check(relayIds(noAnchor.items) == ["msg:m1", "relay:hist"]
+      && noAnchor.unplaced.map(\.id) == ["out"],
+      "relay: no timed anchor keeps outbound unplaced")
+
+// Already-rendered reverse reply is stripped from the
+// outbound card; other replies stay.
+let returned = RelayTimeline.merge(
+    messages: [
+        RelayMsgFixture(id: "m1", timestamp: "10",
+                        text: "[TmuxWeb 委派结果 abc123]\nthe answer"),
+        RelayMsgFixture(id: "m2", timestamp: "40")],
+    history: [RelayCallFixture(id: "abc123", created: 20,
+                               reply: "the answer"),
+              RelayCallFixture(id: "other", created: 21,
+                               reply: "kept")],
+    outbound: [])
+let returnedReplies = returned.items.compactMap { item -> String? in
+    if case .relay(let call) = item { return call.reply ?? "<nil>" }
+    return nil
+}
+check(returnedReplies == ["<nil>", "kept"],
+      "relay: rendered reverse reply not duplicated in card")
+
+// 500 combined cap incl. ledger + pending, anchor and
+// newest preserved.
+let bigMessages = (0 ..< 600).map {
+    RelayMsgFixture(id: "m\($0)", timestamp: "\($0 + 1)")
+}
+let bigHistory = (0 ..< 10).map {
+    RelayCallFixture(id: "c\($0)", created: Double(590 + $0))
+}
+let capped = RelayTimeline.merge(
+    messages: bigMessages, history: bigHistory, outbound: [],
+    pendingCount: 5)
+check(capped.items.count + capped.unplaced.count + 5
+      <= RelayTimeline.visibleLimit,
+      "relay: combined rows capped at 500 incl pending")
+check(capped.items.first?.id == "msg:m0",
+      "relay: cap preserves history anchor")
+check(capped.items.last?.id == "msg:m599",
+      "relay: cap preserves newest row")
+check(relayIds(capped.items).contains("relay:c9"),
+      "relay: cap preserves newest ledger card")
+
+// Cap also bounds a flood of unplaced receipts.
+let flood = RelayTimeline.merge(
+    messages: [RelayMsgFixture(id: "m1", timestamp: "100")],
+    history: [],
+    outbound: (0 ..< 600).map {
+        RelayCallFixture(id: "u\($0)", created: Double($0) / 10,
+                         status: "running")
+    })
+check(flood.items.count + flood.unplaced.count
+      <= RelayTimeline.visibleLimit
+      && flood.items.first?.id == "msg:m1",
+      "relay: unplaced flood capped, anchor kept")
+
+// Large history: merge stays linearithmic and capped
+// (deterministic completion, elapsed printed for perf).
+let hugeMessages = (0 ..< 20_000).map {
+    RelayMsgFixture(id: "h\($0)", timestamp: "\($0 + 1)")
+}
+let hugeHistory = (0 ..< 5_000).map {
+    RelayCallFixture(id: "hc\($0)", created: Double($0 * 4 + 1))
+}
+let mergeStart = Date()
+let huge = RelayTimeline.merge(
+    messages: hugeMessages, history: hugeHistory, outbound: [])
+print("relay: large merge 20000+5000 in "
+      + "\(Date().timeIntervalSince(mergeStart))s")
+check(huge.items.count <= RelayTimeline.visibleLimit
+      && huge.items.first?.id == "msg:h0",
+      "relay: large history capped with anchor")
+
+// Scope gate: delayed response from a previous
+// account/pane/session scope is discarded; re-entering
+// the same scope does not invalidate.
+var gate = RelayScopeGate()
+check(gate.enter("acctA|pane1|session1"), "relay: scope enter")
+let delayedGeneration = gate.generation
+let delayedScope = gate.scope
+check(!gate.enter("acctA|pane1|session1"),
+      "relay: same scope does not invalidate")
+check(gate.accepts(generation: delayedGeneration,
+                   scope: delayedScope),
+      "relay: current scope result accepted")
+check(gate.enter("acctA|pane1|session2"),
+      "relay: native session change invalidates")
+check(!gate.accepts(generation: delayedGeneration,
+                    scope: delayedScope),
+      "relay: delayed old-session result discarded")
+check(gate.enter("acctB|pane1|session2")
+      && gate.enter("acctB|pane2|session2"),
+      "relay: account/pane change invalidates")
+
+
+// Tail switch: entry limit 40, explicit steps, cap, seed has_more.
+check(TailSwitchLogic.initialLimit == 40, "tail: initial 40")
+check(TailSwitchLogic.nextLimit(after: 40) == 80
+      && TailSwitchLogic.nextLimit(after: 80) == 160
+      && TailSwitchLogic.nextLimit(after: 160) == 320
+      && TailSwitchLogic.nextLimit(after: 320) == 500
+      && TailSwitchLogic.nextLimit(after: 500) == nil,
+      "tail: explicit steps to cap")
+check(TailSwitchLogic.seedHasMore(serverHasMore: false, total: 200, kept: 40)
+      && !TailSwitchLogic.seedHasMore(serverHasMore: false, total: 40, kept: 40),
+      "tail: truncated seed has earlier")
+
+// 15. Collaboration panel (#224 review): safe numbers,
+//     identity/generation gate with delayed responses,
+//     host-prefix labels, global route, empty labels,
+//     mixed timestamps, large histories.
+check(AgentsPanelLogic.numberText(1e30) == "1e+30",
+      "agents: 1e30 formats without trapping")
+check(AgentsPanelLogic.numberText(-1e30) == "-1e+30",
+      "agents: -1e30 formats without trapping")
+check(AgentsPanelLogic.numberText(42) == "42"
+      && AgentsPanelLogic.numberText(-7) == "-7"
+      && AgentsPanelLogic.numberText(1.5) == "1.5",
+      "agents: ordinary numbers exact")
+check(AgentsPanelLogic.numberText(9_223_372_036_854_775_808.0)
+        == "9223372036854775808",
+      "agents: 2^63 uses UInt64, not a trapping Int")
+check(AgentsPanelLogic.durationText(1e30) == "1e+30s",
+      "agents: huge duration formats without trapping")
+check(AgentsPanelLogic.durationText(9.94) == "9.9s"
+      && AgentsPanelLogic.durationText(61.6) == "62s"
+      && AgentsPanelLogic.durationText(0) == nil
+      && AgentsPanelLogic.durationText(-3) == nil
+      && AgentsPanelLogic.durationText(.infinity) == nil
+      && AgentsPanelLogic.durationText(.nan) == nil
+      && AgentsPanelLogic.durationText(nil) == nil,
+      "agents: duration bounds")
+func rawJSON(_ json: String) -> String {
+    try! JSONDecoder().decode(RawJSONText.self,
+                              from: Data(json.utf8)).text
+}
+check(rawJSON(#"{"n":1e30}"#) == "n: 1e+30",
+      "agents: receipt {n:1e30} decodes safely")
+check(rawJSON(#"{"n":9223372036854775807}"#)
+        == "n: 9223372036854775807",
+      "agents: receipt Int64 max keeps every digit")
+check(rawJSON(#"{"n":-9223372036854775808}"#)
+        == "n: -9223372036854775808",
+      "agents: receipt Int64 min keeps every digit")
+check(rawJSON(#"{"n":18446744073709551615}"#)
+        == "n: 18446744073709551615",
+      "agents: receipt UInt64 max keeps every digit")
+check(rawJSON(#"{"n":1.5,"ok":true,"items":[1,2]}"#)
+        == "items: [1, 2]\nn: 1.5\nok: true",
+      "agents: receipt mixed payload renders")
+check(rawJSON(#"{"n":1e400}"#).hasPrefix("n: "),
+      "agents: overflow exponent never traps")
+
+// Delayed responses: A begins, B supersedes, A's late
+// success/error writes are dropped; A again is fresh and
+// the first A's ticket stays dead. Duplicate begin for
+// the in-flight identity is refused (no overlap).
+func agentsIdentity(_ pane: String?, _ segment: String,
+                    profile: String = "p1")
+    -> AgentsPanelLogic.Identity {
+    AgentsPanelLogic.Identity(profile: profile, pane: pane,
+                              segment: segment)
+}
+do {
+    var gate = AgentsPanelLogic.Gate()
+    let idA = agentsIdentity("#32", "往来记录")
+    let idB = agentsIdentity("old#32", "往来记录")
+    let ticketA = gate.begin(idA)!
+    check(gate.begin(idA) == nil,
+          "agents gate: duplicate begin refused, no overlap")
+    check(gate.mayWrite(ticketA, cancelled: false,
+                        sceneActive: true, current: idA),
+          "agents gate: current ticket may write")
+    check(!gate.mayWrite(ticketA, cancelled: true,
+                         sceneActive: true, current: idA),
+          "agents gate: cancelled write dropped (AND)")
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: false, current: idA),
+          "agents gate: backgrounded write dropped (AND)")
+    let ticketB = gate.begin(idB)!
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: true, current: idB),
+          "agents gate: delayed A dropped after B begins")
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: delayed A dropped even back on A identity")
+    gate.finish(ticketA)
+    check(gate.mayWrite(ticketB, cancelled: false,
+                        sceneActive: true, current: idB),
+          "agents gate: stale finish does not clear newer ticket")
+    let ticketA2 = gate.begin(idA)!
+    check(ticketA2.generation > ticketB.generation
+          && gate.mayWrite(ticketA2, cancelled: false,
+                           sceneActive: true, current: idA)
+          && !gate.mayWrite(ticketB, cancelled: false,
+                            sceneActive: true, current: idA),
+          "agents gate: A->B->A fetches fresh, B late dropped")
+    gate.invalidateStale(current: idA)
+    check(gate.mayWrite(ticketA2, cancelled: false,
+                        sceneActive: true, current: idA),
+          "agents gate: invalidateStale keeps current ticket")
+    gate.invalidateStale(current: idB)
+    check(!gate.mayWrite(ticketA2, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: invalidateStale kills stale ticket")
+    let ticketSeg = gate.begin(
+        agentsIdentity("#32", "操作"))!
+    check(!gate.mayWrite(ticketSeg, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: segment identity must match")
+    let ticketProfile = gate.begin(
+        agentsIdentity("#32", "操作", profile: "p2"))!
+    check(!gate.mayWrite(ticketSeg, cancelled: false,
+                         sceneActive: true,
+                         current: agentsIdentity("#32", "操作")),
+          "agents gate: profile switch supersedes")
+    _ = ticketProfile
+}
+check(AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: "running", listStatus: "ok"),
+      "agents: running detail refetches on completion")
+check(!AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: "ok", listStatus: "ok")
+      && !AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: nil, listStatus: "ok"),
+      "agents: settled detail not refetched")
+check(AgentsPanelLogic.eventResultText(error: "",
+                                       result: "done")
+        == "done",
+      "agents: empty error never hides a valid result")
+check(AgentsPanelLogic.eventResultText(error: "boom",
+                                       result: "done")
+        == "boom"
+      && AgentsPanelLogic.eventResultText(error: nil,
+                                          result: nil) == "",
+      "agents: event result precedence")
+
+// Host prefix preserved; empty labels fall back.
+check(AgentsPanelLogic.paneLabel(number: 32, prefix: "old",
+                                 title: "t", id: "%9")
+        == "old#32",
+      "agents: host prefix preserved old#32")
+check(AgentsPanelLogic.paneLabel(number: 32, prefix: "",
+                                 title: "t", id: "%9") == "#32"
+      && AgentsPanelLogic.paneLabel(number: 32, prefix: nil,
+                                    title: "t", id: "%9")
+            == "#32",
+      "agents: local pane stays #32")
+check(AgentsPanelLogic.paneLabel(number: nil, prefix: "old",
+                                 title: "  ", id: "%9") == "%9",
+      "agents: empty title falls back to id, never blank")
+check(AgentsPanelLogic.normalizedRef("old#32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("#32") == "#32"
+      && AgentsPanelLogic.normalizedRef("32") == "#32"
+      && AgentsPanelLogic.normalizedRef("@32") == "#32"
+      && AgentsPanelLogic.normalizedRef("old:32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("old/32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("localhost~%9") == "%9"
+      && AgentsPanelLogic.normalizedRef("%9") == "%9",
+      "agents: ref normalization keeps old#32 distinct")
+check(AgentsPanelLogic.firstLabel([nil, "", "  ", "x"]) == "x"
+      && AgentsPanelLogic.firstLabel([nil, ""]) == nil,
+      "agents: empty peer labels treated as absent")
+
+// Global history: actual parent -> child, never 当前会话.
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: false, paneId: nil,
+        meLabel: nil, peerLabel: "old#32",
+        parentLabel: "#7", childLabel: "old#32")
+        == "#7 → old#32",
+      "agents: global history shows parent -> child")
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: true, paneId: nil,
+        meLabel: "当前会话", peerLabel: nil,
+        parentLabel: "", childLabel: nil)
+        == "外部调用 → 外部调用",
+      "agents: global empty labels never fabricate a session")
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: true, paneId: "%1",
+        meLabel: "#32", peerLabel: "old#32",
+        parentLabel: "old#32", childLabel: "#32")
+        == "old#32 → #32",
+      "agents: scoped incoming route keeps prefix")
+check(AgentsPanelLogic.routeText(
+        historyMode: false, incoming: false, paneId: "%1",
+        meLabel: "#32", peerLabel: "",
+        parentLabel: "#32", childLabel: nil)
+        == "子会话 · 外部调用",
+      "agents: partners empty peer falls back")
+
+// Mixed timestamps: only sane wall-clock values render.
+let mixedStamps: [Double?] = [nil, -1, 0, 1_700_000_000,
+                              1e30, .nan, .infinity,
+                              4_102_444_800, 4_102_444_801]
+check(mixedStamps.map(AgentsPanelLogic.saneTimestamp)
+        == [nil, nil, 0, 1_700_000_000, nil, nil, nil,
+            4_102_444_800, nil],
+      "agents: mixed timestamps filtered to sane range")
+
+// Large history: label/route derivation stays exact and
+// the unchanged comparison the poll relies on holds.
+do {
+    let large = (0..<5000).map { index in
+        AgentsPanelLogic.routeText(
+            historyMode: true, incoming: index % 2 == 0,
+            paneId: nil, meLabel: nil, peerLabel: nil,
+            parentLabel: "#\(index)",
+            childLabel: "old#\(index)")
+    }
+    check(large.count == 5000
+          && large.first == "#0 → old#0"
+          && large.last == "#4999 → old#4999"
+          && large == large.map { $0 },
+          "agents: large history routes exact, unchanged equal")
+}
+
 
 if failures > 0 {
     print("\(failures) FAILURES")

@@ -6261,6 +6261,7 @@ struct PaneDetailView: View {
                     if showsWorkspaceTabs {
                         WorkspaceTabsToggleButton()
                     }
+                    agentsButton
                     handoffButton
                     toolsMenu
                 }
@@ -6374,8 +6375,24 @@ struct PaneDetailView: View {
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
-                AgentsView(api: client, paneId: currentPane.id)
-                    .navigationTitle("Agent 调用")
+                AgentsView(api: client, paneId: currentPane.id,
+                           panes: detailPanes + [currentPane],
+                           onOpenPane: { paneId in
+                               showAgents = false
+                               // Let the sheet finish dismissing
+                               // before swapping the pane under it.
+                               // 打开对方 Chat always lands in
+                               // Chat, even when the peer's saved
+                               // mode is Terminal (#413).
+                               DispatchQueue.main.async {
+                                   if let pane = (detailPanes
+                                       + [currentPane]).first(
+                                       where: { $0.id == paneId }) {
+                                       switchTo(pane, forceChat: true)
+                                   }
+                               }
+                           })
+                    .navigationTitle("协作记录")
                     .toolbar { closeButton { showAgents = false } }
             }
             .presentationDetents([.large])
@@ -6416,12 +6433,24 @@ struct PaneDetailView: View {
             if showsWorkspaceTabs {
                 WorkspaceTabsToggleButton()
             }
+            agentsButton
             // 0.119: 🤝🏻 handoff sits in the top bar (web:
             // right of share, which lives in … here); the
             // same entry stays in … for compact 更多操作.
             handoffButton
             toolsMenu
         }
+    }
+
+    /// Web #agents-button: one-tap collaboration panel
+    /// （往来记录/协作对象/操作） from the top bar.
+    private var agentsButton: some View {
+        Button { showAgents = true } label: {
+            CompactBarIcon(
+                systemName: "point.3.connected.trianglepath.dotted",
+                width: 24, height: 30, glyph: 15)
+        }
+        .accessibilityLabel("协作记录")
     }
 
     /// 0.119 top-bar handoff entry; disabled for non-agent
@@ -6470,7 +6499,7 @@ struct PaneDetailView: View {
                 Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
             }
             Button { showAgents = true } label: {
-                Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
+                Label("协作记录", systemImage: "point.3.connected.trianglepath.dotted")
             }
             Button { showApprovals = true } label: {
                 Label("授权管理", systemImage: "checkmark.shield")
@@ -6513,13 +6542,24 @@ struct PaneDetailView: View {
         .opacity(enabled ? 1 : 0.35)
     }
 
-    private func switchTo(_ pane: Pane) {
-        guard pane.id != currentPane.id else { return }
+    private func switchTo(_ pane: Pane, forceChat: Bool = false) {
+        if pane.id == currentPane.id {
+            // Already here: 打开对方 Chat still switches
+            // the face, without rewriting the saved mode.
+            if forceChat, tab != .chat {
+                suppressModePersist = true
+                tab = .chat
+                DispatchQueue.main.async {
+                    suppressModePersist = false
+                }
+            }
+            return
+        }
         currentPane = pane
         onPaneChange?(pane)
         titleAlias = nil
         suppressModePersist = true
-        tab = Self.defaultTab(for: pane)
+        tab = forceChat ? .chat : Self.defaultTab(for: pane)
         DispatchQueue.main.async { suppressModePersist = false }
         Task {
             if let recents = try? await client.recentList(limit: 50),
@@ -6539,7 +6579,8 @@ struct PaneDetailView: View {
                    currentPane.id == pane.id,
                    fresh.hasChat != pane.hasChat {
                     currentPane = fresh
-                    if UserDefaults.standard.string(
+                    if !forceChat,
+                       UserDefaults.standard.string(
                         forKey: "pane-mode-\(pane.id)") == nil {
                         tab = Self.defaultTab(for: fresh)
                     }

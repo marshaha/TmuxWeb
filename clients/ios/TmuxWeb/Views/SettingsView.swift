@@ -241,12 +241,12 @@ struct SettingsView: View {
                 // [settings] native，入口在「插件」列表每行的
                 // 齿轮里（PluginSettingsView）。
             }
-            Section("Agent 调用") {
+            Section("协作记录") {
                 NavigationLink {
                     AgentsView(api: api, paneId: nil)
                 } label: {
                     SettingsTileLabel(
-                        title: "Agent 调用",
+                        title: "协作记录",
                         systemImage: "arrow.triangle.branch",
                         color: SettingsTilePalette.harness)
                 }

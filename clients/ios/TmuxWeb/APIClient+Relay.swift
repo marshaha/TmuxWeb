@@ -268,6 +268,21 @@ struct AgentEvent: Decodable, Identifiable, Hashable {
     }
 }
 
+struct AgentEventDetail: Decodable {
+    var request: RawJSONText?
+    var result: RawJSONText?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey { case request, result, error }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        request = try? c.decode(RawJSONText.self, forKey: .request)
+        result = try? c.decode(RawJSONText.self, forKey: .result)
+        error = c.flexibleString(forKey: .error)
+    }
+}
+
 struct AgentEventsResponse: Decodable {
     var pane: String?
     var events: [AgentEvent]
@@ -397,6 +412,13 @@ extension APIClient {
     func agentCall(id: String) async throws -> RelayCall {
         try await twSend(try twRequest(
             "/api/agents/calls/\(Self.encodePaneId(id))"))
+    }
+
+    /// Full operation-log row (request/result JSON), Web
+    /// toggleEvent parity: GET /api/events/{id}.
+    func agentEvent(id: String) async throws -> AgentEventDetail {
+        try await twSend(try twRequest(
+            "/api/events/\(Self.encodePaneId(id))"))
     }
 
     func agentEvents(pane: String? = nil, limit: Int = 60) async throws -> [AgentEvent] {
