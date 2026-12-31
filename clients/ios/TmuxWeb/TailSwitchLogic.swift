@@ -4,7 +4,8 @@ import Foundation
 /// entry reads only the offline tail (40), never auto-expands.
 /// Earlier history grows only on explicit user action.
 enum TailSwitchLogic {
-    static let initialLimit = 40  // == OfflineCache.transcriptMessageLimit
+    /// Shared offline-tail size; OfflineCache aliases this.
+    static let initialLimit = 40
     static let maxLimit = 500
     static let steps = [40, 80, 160, 320, 500]
 
@@ -18,12 +19,5 @@ enum TailSwitchLogic {
     static func seedHasMore(serverHasMore: Bool, total: Int,
                             kept: Int) -> Bool {
         serverHasMore || total > kept
-    }
-
-    /// Scope identity for rejecting late responses: account/server
-    /// profile + pane + known native session.
-    static func scope(profile: String, pane: String,
-                      session: String?) -> String {
-        "\(profile)|\(pane)|\(session ?? "")"
     }
 }

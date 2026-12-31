@@ -3003,7 +3003,7 @@ struct ChatView: View {
 
     /// Explicit earlier only: 40 → 80 → 160 → 320 → 500.
     /// Growth commits only on success; a failed page keeps the
-    /// current limit/signature so the next poll stays incremental. the
+    /// current limit/signature so the next poll stays incremental. The
     /// previously-first message keeps its place so the user
     /// can keep scrolling up from where they were, instead of
     /// being thrown to the last message. The count-change
@@ -3028,12 +3028,14 @@ struct ChatView: View {
         }
         if let resp = try? await client.transcriptCaching(
             pane: pane, signature: nil, since: nil, wait: 0, limit: next),
-           let full = resp.messages, !full.isEmpty {
+           let full = resp.messages, !full.isEmpty,
+           !Task.isCancelled {
             limit = next
             tailWindow = max(tailWindow, full.count)
             // An empty page must not wipe the displayed
-            // transcript (same guard as pollLoop).
-            messages = full
+            // transcript (same guard as pollLoop); an
+            // identical page must not reassign the list.
+            if full != messages { messages = full }
             hasMore = resp.hasMore ?? hasMore
             signature = resp.signature ?? signature
             let target = anchorMessage.flatMap { old in
@@ -3528,6 +3530,10 @@ struct ChatView: View {
                     signature: firstRead ? nil : signature,
                     since: firstRead ? nil : messages.last?.id,
                     wait: firstRead ? 0 : 20, limit: limit)
+                // A→B→A: this view's task is cancelled on
+                // switch; a late response must not write
+                // state or cache for the new entry.
+                if Task.isCancelled { return }
                 firstRead = false
                 PerfProbe.mark(resp.unchanged == true ? "pollSame" : "pollNew", value: resp.messages?.count ?? 0)
                 // Guard every assignment: equal-value @State
@@ -3604,11 +3610,13 @@ struct ChatView: View {
                     let provider = providerName
                     let model = modelName
                     let more = hasMore
+                    let scope = client.config.profileId + "|"
+                        + client.config.baseURL.absoluteString
                     Task.detached(priority: .utility) {
                         OfflineCache.saveTranscriptMessages(
                             paneId: paneId, messages: snapshot,
                             provider: provider, model: model,
-                            hasMore: more)
+                            hasMore: more, scope: scope)
                     }
                 }
                 reconcileOptimistic()
