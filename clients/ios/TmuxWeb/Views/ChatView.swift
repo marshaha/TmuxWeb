@@ -812,7 +812,7 @@ struct ChatView: View {
                         let hitIds = searchHitIds
                         let pieces = searchPieces
                         let currentHit = currentSearchHitId
-                        let relayMerged = relayMerged
+                        let relayMerged = self.relayMerged
                         ForEach(relayMerged.items) { item in
                             switch item {
                             case .message(let message):
