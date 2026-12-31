@@ -897,9 +897,11 @@ struct ChatView: View {
         }
     }
 
-    var body: some View {
-        PerfProbe.body("chat")
-        return ScrollViewReader { proxy in
+    /// Scroll content split from `body` modifier chain:
+    /// one expression for both exceeded the compiler
+    /// type-check budget (also on main).
+    private var chatScroll: some View {
+        ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
                 GeometryReader { geo in
@@ -1298,6 +1300,11 @@ struct ChatView: View {
                 composer
             }
         }
+    }
+
+    var body: some View {
+        PerfProbe.body("chat")
+        return chatScroll
         .background(Color.twSystemBackground)
         // Keep the trailing bar to two items: this view's toolbar
         // merges with PaneDetailView's … menu, and three loose icons
