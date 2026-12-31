@@ -253,18 +253,18 @@ private struct RoomPickedFile: Transferable, Sendable {
     static var transferRepresentation:
         some TransferRepresentation {
         FileRepresentation(contentType: .movie,
-                           importing: { received in
+                           exporting: { picked in
+            SentTransferredFile(picked.imported.fileURL)
+        }, importing: { received in
             RoomPickedFile(imported: try RoomTempFiles
                 .importFile(received.file))
-        }, exporting: { picked in
-            SentTransferredFile(picked.imported.fileURL)
         })
         FileRepresentation(contentType: .image,
-                           importing: { received in
+                           exporting: { picked in
+            SentTransferredFile(picked.imported.fileURL)
+        }, importing: { received in
             RoomPickedFile(imported: try RoomTempFiles
                 .importFile(received.file))
-        }, exporting: { picked in
-            SentTransferredFile(picked.imported.fileURL)
         })
     }
 }
