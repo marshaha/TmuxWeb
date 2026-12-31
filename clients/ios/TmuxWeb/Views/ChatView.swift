@@ -1569,7 +1569,6 @@ struct ChatView: View {
             directStore.updateChatKey(paneId: pane.id,
                                       chatKey: translateChatKey)
         }
-        .onChange(of: relayScope) { syncRelayScope() }
         .task { await pollLoop() }
         .task { await pollRelayLedger() }
         .task { await pollQueue() }
@@ -3169,7 +3168,8 @@ struct ChatView: View {
             let generation = relayGate.generation
             if let sweep = try? await client.paneStatusSweep(sender: pane.id),
                !Task.isCancelled,
-               relayGate.accepts(generation: generation, scope: scope) {
+               relayGate.accepts(generation: generation, scope: scope),
+               relayScope == scope {
                 // Sender updates apply even when the sweep
                 // omits this pane's own row; only the
                 // activity/answer state needs `mine`.
@@ -3270,6 +3270,7 @@ struct ChatView: View {
                    !Task.isCancelled,
                    relayGate.accepts(generation: generation,
                                      scope: scope),
+                   relayScope == scope,
                    transcriptSessionId == session,
                    hasMore == requestedHasMore,
                    relayLedgerKey == key,
