@@ -1614,17 +1614,66 @@ check(gate.enter("acctB|pane1|session2")
       "relay: account/pane change invalidates")
 
 
-// Tail switch: entry limit 40, explicit steps, cap, seed has_more.
-check(TailSwitchLogic.initialLimit == 40, "tail: initial 40")
-check(TailSwitchLogic.nextLimit(after: 40) == 80
-      && TailSwitchLogic.nextLimit(after: 80) == 160
-      && TailSwitchLogic.nextLimit(after: 160) == 320
-      && TailSwitchLogic.nextLimit(after: 320) == 500
-      && TailSwitchLogic.nextLimit(after: 500) == nil,
-      "tail: explicit steps to cap")
+// Tail switch (0.231.2 windowed): entry 40, cursor pages
+// of 40 to the 500 cap, acceptTail retention, page merge.
+check(TailSwitchLogic.initialLimit == 40
+      && TailSwitchLogic.pageLimit == 40
+      && TailSwitchLogic.maxLimit == 500,
+      "tail: windowed page/cap")
+check(TailSwitchLogic.earlierPageLimit(loadedCount: 40) == 40
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 480) == 20
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 499) == 1
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 500) == nil
+      && TailSwitchLogic.earlierPageLimit(loadedCount: 640) == nil,
+      "tail: earlier page limit to cap")
 check(TailSwitchLogic.seedHasMore(serverHasMore: false, total: 200, kept: 40)
       && !TailSwitchLogic.seedHasMore(serverHasMore: false, total: 40, kept: 40),
       "tail: truncated seed has earlier")
+let priorIds = (0..<80).map { "m\($0)" }
+let tailIds = (40..<80).map { "m\($0)" }
+check(TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: true, hasCursor: true,
+        tailHasMore: true) == 40,
+      "tail: acceptTail retains paged prefix on overlap")
+check(TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: false, hasCursor: true,
+        tailHasMore: true) == 0
+      && TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: true, hasCursor: false,
+        tailHasMore: true) == 0
+      && TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds, tailIds: tailIds,
+        sameSession: true, hasCursor: true,
+        tailHasMore: false) == 0,
+      "tail: acceptTail refuses session/cursor/has_more mismatch")
+check(TailSwitchLogic.retainedPrefixCount(
+        priorIds: priorIds,
+        tailIds: (200..<240).map { "m\($0)" },
+        sameSession: true, hasCursor: true,
+        tailHasMore: true) == 0,
+      "tail: acceptTail never bridges a gap")
+check(TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c", "d"], olderIds: ["a", "b"],
+        requestedLimit: 40) == ["a", "b", "c", "d"],
+      "tail: earlier page prepends")
+check(TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c", "d"], olderIds: ["b", "c"],
+        requestedLimit: 40) == ["b", "c", "d"],
+      "tail: earlier page dedupes known rows")
+check(TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c", "d"], olderIds: ["c", "d"],
+        requestedLimit: 40) == nil
+      && TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c"], olderIds: [],
+        requestedLimit: 40) == nil
+      && TailSwitchLogic.mergedEarlierIds(
+        currentIds: ["c"],
+        olderIds: (0..<41).map { "x\($0)" },
+        requestedLimit: 40) == nil,
+      "tail: stale/empty/oversize page rejected")
 
 // 15. Collaboration panel (#224 review): safe numbers,
 //     identity/generation gate with delayed responses,

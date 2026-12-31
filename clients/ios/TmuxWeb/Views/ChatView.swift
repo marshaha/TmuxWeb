@@ -168,6 +168,8 @@ struct ChatView: View {
         let cached = OfflineCache.cachedTranscript(paneId: pane.id)
         _messages = State(initialValue: cached?.messages ?? [])
         _hasMore = State(initialValue: cached?.hasMore ?? false)
+        _beforeCursor = State(initialValue: cached?.beforeCursor)
+        _transcriptSessionId = State(initialValue: cached?.sessionId)
         _providerName = State(initialValue: cached?.provider)
         _modelName = State(initialValue: cached?.model)
         _skills = State(initialValue: OfflineCache.cachedSkills(paneId: pane.id)?.allSuggestions ?? [])
@@ -276,8 +278,10 @@ struct ChatView: View {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
-    // History paging / scroll anchoring.
-    @State private var limit = TailSwitchLogic.initialLimit
+    // History paging / scroll anchoring. Live reads are
+    // always the 40-row windowed tail; earlier pages use
+    // the server before_cursor (0.231.2 contract).
+    @State private var beforeCursor: String?
     @State private var hasMore = false
     @State private var loadingEarlier = false
     /// Anchor being restored after load-earlier; while set,
@@ -868,7 +872,11 @@ struct ChatView: View {
                         Color.clear.frame(height: 1)
                             .id("chat-top")
                         if hasMore || tailWindow < messages.count {
-                            Button(loadingEarlier ? "加载中…" : "加载更早消息") {
+                            Button(loadingEarlier ? "加载中…"
+                                   : (messages.count >= TailSwitchLogic.maxLimit
+                                      && tailWindow >= messages.count
+                                      ? "只保留最近 \(TailSwitchLogic.maxLimit) 条"
+                                      : "加载更早消息")) {
                                 if tailWindow < messages.count {
                                     // Reveal already-loaded
                                     // history first, anchored
@@ -891,7 +899,9 @@ struct ChatView: View {
                                 }
                             }
                             .font(.caption)
-                            .disabled(loadingEarlier)
+                            .disabled(loadingEarlier
+                                      || (messages.count >= TailSwitchLogic.maxLimit
+                                          && tailWindow >= messages.count))
                             .frame(maxWidth: .infinity)
                         }
                         timelineRows
@@ -3001,65 +3011,109 @@ struct ChatView: View {
         }
     }
 
-    /// Explicit earlier only: 40 → 80 → 160 → 320 → 500.
-    /// Growth commits only on success; a failed page keeps the
-    /// current limit/signature so the next poll stays incremental. The
-    /// previously-first message keeps its place so the user
-    /// can keep scrolling up from where they were, instead of
-    /// being thrown to the last message. The count-change
-    /// bottom-scroll is suppressed while restoring, and the
-    /// anchor scroll repeats after layout settles (a single
-    /// immediate scrollTo races LazyVStack layout and loses).
+    /// Explicit earlier only, cursor-paged (0.231.2):
+    /// one `before` page of at most 40 rows, 500 expanded
+    /// max. State commits only on a validated page; a
+    /// 409/422 cursor means the baseline moved — drop
+    /// cursor+signature so the next poll re-reads the
+    /// live tail as the new baseline, keeping what is on
+    /// screen until it lands. The previously-first
+    /// message keeps its place so the user can keep
+    /// scrolling up from where they were.
     private func loadEarlier(proxy: ScrollViewProxy) async {
         guard hasMore, !loadingEarlier else { return }
         let perfSpan = PerfProbe.begin("loadEarlier"); defer { PerfProbe.end(perfSpan) }
+        guard let cursor = beforeCursor,
+              let session = transcriptSessionId, !session.isEmpty,
+              let pageLimit = TailSwitchLogic.earlierPageLimit(
+                loadedCount: messages.count) else {
+            // No cursor yet (first poll still in flight, or
+            // a pre-contract cache seed): the live tail
+            // supplies one; never guess a wider limit.
+            if messages.count < TailSwitchLogic.maxLimit {
+                error = "请刷新最近消息后重试。"
+            }
+            return
+        }
         loadingEarlier = true
-        // Anchor by content, not id: server message ids are
-        // window-relative and shift when the limit doubles.
         let anchorMessage = messages.first
         let anchor = anchorMessage?.id
         restoringAnchor = anchor
         atBottom = false
         pinnedToBottom = false
-        guard let next = TailSwitchLogic.nextLimit(after: limit) else {
+        defer {
             restoringAnchor = nil
             loadingEarlier = false
-            return
         }
-        if let resp = try? await client.transcriptCaching(
-            pane: pane, signature: nil, since: nil, wait: 0, limit: next),
-           let full = resp.messages, !full.isEmpty,
-           !Task.isCancelled {
-            limit = next
-            tailWindow = max(tailWindow, full.count)
-            // An empty page must not wipe the displayed
-            // transcript (same guard as pollLoop); an
-            // identical page must not reassign the list.
-            if full != messages { messages = full }
-            hasMore = resp.hasMore ?? hasMore
-            signature = resp.signature ?? signature
+        do {
+            let resp = try await client.transcriptCaching(
+                pane: pane, signature: nil, since: nil, wait: 0,
+                limit: pageLimit, before: cursor,
+                cachedSession: session)
+            // Scope: a switch, session rotation or a newer
+            // cursor landing mid-flight invalidates this
+            // page; never prepend across sessions.
+            guard !Task.isCancelled,
+                  beforeCursor == cursor,
+                  transcriptSessionId == session,
+                  resp.sessionId == session,
+                  let older = resp.messages,
+                  let mergedIds = TailSwitchLogic.mergedEarlierIds(
+                    currentIds: messages.map(\.id),
+                    olderIds: older.map(\.id),
+                    requestedLimit: pageLimit) else {
+                error = "历史记录已变化，请刷新后重试。"
+                return
+            }
+            let known = Set(messages.map(\.id))
+            var seen = Set<String>()
+            let fresh = older.filter {
+                !known.contains($0.id) && seen.insert($0.id).inserted
+            }
+            let merged = fresh + messages
+            _ = mergedIds
+            messages = merged
+            tailWindow = max(tailWindow, merged.count)
+            beforeCursor = resp.beforeCursor
+            hasMore = resp.hasMore ?? false
+            error = nil
+            AppLog.log("transcript", "earlier pane=\(pane.id) "
+                       + "msgs ->\(merged.count) "
+                       + "hasMore=\(hasMore)")
             let target = anchorMessage.flatMap { old in
-                let prefix = String((old.text ?? "").prefix(40))
-                return full.first {
-                    $0.timestamp == old.timestamp
-                        && $0.role == old.role
-                        && ($0.text ?? "").hasPrefix(prefix)
-                }?.id
+                merged.first { $0.id == old.id }?.id
             } ?? anchor
             if let target {
                 // One scroll after layout settles: repeated
                 // early scrolls drift as lazy rows above the
                 // anchor render and grow.
                 try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {
                     proxy.scrollTo(target, anchor: .top)
                 }
             }
+        } catch is CancellationError {
+            return
+        } catch {
+            if Task.isCancelled { return }
+            if case let APIError.http(code, _) = error,
+               code == 409 || code == 422 {
+                // Cursor stale / session changed / invalid:
+                // contract requires a new baseline. Keep the
+                // displayed rows; the next poll (signature
+                // cleared) replaces them with the live tail.
+                beforeCursor = nil
+                signature = nil
+                self.error = "历史记录已变化，请刷新后重试。"
+            } else {
+                self.error = error.localizedDescription
+            }
+            AppLog.log("transcript", "earlier-error pane=\(pane.id) "
+                       + "detail=\(error.localizedDescription)")
         }
-        restoringAnchor = nil
-        loadingEarlier = false
     }
 
     // MARK: - Attachment upload-on-add
@@ -3513,15 +3567,20 @@ struct ChatView: View {
         return "调用工具" + suffix + " · " + hint
     }
 
-    /// Long-poll loop per CONTRACT.md: sig + since + wait.
-    /// Unchanged stubs cost a few dozen bytes; incremental responses
-    /// append; anything else replaces the list.
+    /// Long-poll loop per CONTRACT.md (0.231.2 windowed):
+    /// live reads are the 40-row tail with sig + since +
+    /// wait. Unchanged stubs cost a few dozen bytes;
+    /// incremental responses append (cursor/has_more of
+    /// the tail page must not overwrite the expanded
+    /// history state); a fresh tail retains paged prefix
+    /// rows only on same-session overlap (acceptTail),
+    /// otherwise it replaces the list wholesale.
     private func pollLoop() async {
         // First read is an authoritative tail only (limit=40,
         // wait=0, no sig/since): a cached bare last ID can be
         // stale/shifted, and a 200-row full read made switching
         // to remote panes stall. No automatic widening; earlier
-        // history is explicit (loadEarlier).
+        // history is explicit cursor paging (loadEarlier).
         var firstRead = true
         while !Task.isCancelled {
             do {
@@ -3529,12 +3588,16 @@ struct ChatView: View {
                     pane: pane,
                     signature: firstRead ? nil : signature,
                     since: firstRead ? nil : messages.last?.id,
-                    wait: firstRead ? 0 : 20, limit: limit)
+                    wait: firstRead ? 0 : 20,
+                    limit: TailSwitchLogic.initialLimit)
                 // A→B→A: this view's task is cancelled on
                 // switch; a late response must not write
                 // state or cache for the new entry.
                 if Task.isCancelled { return }
                 firstRead = false
+                let priorSession = transcriptSessionId
+                let priorCursor = beforeCursor
+                let priorHasMore = hasMore
                 PerfProbe.mark(resp.unchanged == true ? "pollSame" : "pollNew", value: resp.messages?.count ?? 0)
                 // Guard every assignment: equal-value @State
                 // writes still re-render the whole chat, and
@@ -3547,9 +3610,10 @@ struct ChatView: View {
                     transcriptSessionId = sessionId
                 }
                 if let w = resp.waiting, w != waiting { waiting = w }
-                if let hasMore = resp.hasMore, hasMore != self.hasMore {
-                    self.hasMore = hasMore
-                }
+                // has_more/before_cursor commit with the tail
+                // below, never from an unchanged stub or an
+                // incremental slice (both describe the tail
+                // page, not the expanded history).
                 if let provider = resp.provider,
                    provider != providerName { providerName = provider }
                 if let model = resp.model, model != modelName {
@@ -3576,9 +3640,16 @@ struct ChatView: View {
                     // existing row ride this slice (0.176).
                     if let merged = WidgetLogic.mergeIncremental(
                         current: messages, incoming: new) {
+                        let capped = merged.count > TailSwitchLogic.maxLimit
+                            ? Array(merged.suffix(TailSwitchLogic.maxLimit))
+                            : merged
                         AppLog.log("transcript", "incremental pane=\(pane.id) "
-                                   + "msgs \(messages.count)->\(merged.count)")
-                        messages = merged
+                                   + "msgs \(messages.count)->\(capped.count)")
+                        if capped != messages { messages = capped }
+                        if capped.count >= TailSwitchLogic.maxLimit,
+                           !hasMore {
+                            hasMore = true
+                        }
                     }
                 } else if let full = resp.messages {
                     if full.isEmpty, !messages.isEmpty,
@@ -3592,12 +3663,40 @@ struct ChatView: View {
                         // empty session arrives as 409 below or
                         // as empty with has_more false.
                     } else {
-                        if full.count != messages.count {
+                        let retain = TailSwitchLogic.retainedPrefixCount(
+                            priorIds: messages.map(\.id),
+                            tailIds: full.map(\.id),
+                            sameSession: resp.sessionId != nil
+                                && resp.sessionId == priorSession,
+                            hasCursor: priorCursor != nil,
+                            tailHasMore: resp.hasMore == true)
+                        let accepted = retain > 0
+                            ? Array(messages.prefix(retain)) + full
+                            : full
+                        if accepted.count != messages.count {
                             AppLog.log("transcript", "full pane=\(pane.id) "
-                                       + "msgs \(messages.count)->\(full.count) "
+                                       + "msgs \(messages.count)->\(accepted.count) "
+                                       + "retain=\(retain) "
                                        + "hasMore=\(resp.hasMore ?? false)")
                         }
-                        if full != messages { messages = full }
+                        if accepted != messages { messages = accepted }
+                        if retain > 0 {
+                            // Paged prefix kept: cursor and
+                            // has_more still describe its
+                            // first row, not the tail's.
+                            if beforeCursor != priorCursor {
+                                beforeCursor = priorCursor
+                            }
+                            if hasMore != priorHasMore {
+                                hasMore = priorHasMore
+                            }
+                        } else {
+                            if beforeCursor != resp.beforeCursor {
+                                beforeCursor = resp.beforeCursor
+                            }
+                            let more = resp.hasMore ?? false
+                            if hasMore != more { hasMore = more }
+                        }
                         emptySession = full.isEmpty
                     }
                 }
@@ -3610,13 +3709,17 @@ struct ChatView: View {
                     let provider = providerName
                     let model = modelName
                     let more = hasMore
+                    let session = transcriptSessionId
+                    let cursor = beforeCursor
                     let scope = client.config.profileId + "|"
                         + client.config.baseURL.absoluteString
                     Task.detached(priority: .utility) {
                         OfflineCache.saveTranscriptMessages(
                             paneId: paneId, messages: snapshot,
                             provider: provider, model: model,
-                            hasMore: more, scope: scope)
+                            hasMore: more, scope: scope,
+                            sessionId: session,
+                            beforeCursor: cursor)
                     }
                 }
                 reconcileOptimistic()
@@ -3670,6 +3773,7 @@ struct ChatView: View {
                         transcriptSessionId = nil
                     }
                     if hasMore { hasMore = false }
+                    if beforeCursor != nil { beforeCursor = nil }
                     if toolSteps != nil { toolSteps = nil }
                     if waiting { waiting = false }
                     if waitingSince != nil { waitingSince = nil }
@@ -3700,6 +3804,12 @@ struct ChatView: View {
                        !cachedMessages.isEmpty {
                         messages = cachedMessages
                         hasMore = cached.hasMore ?? hasMore
+                        if transcriptSessionId == nil {
+                            transcriptSessionId = cached.sessionId
+                        }
+                        if beforeCursor == nil {
+                            beforeCursor = cached.beforeCursor
+                        }
                         if providerName == nil {
                             providerName = cached.provider
                         }

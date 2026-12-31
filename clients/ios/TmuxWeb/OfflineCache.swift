@@ -58,6 +58,10 @@ enum OfflineCache {
 
     /// Transcript messages kept per pane (tail only).
     static let transcriptMessageLimit = TailSwitchLogic.initialLimit
+    /// Per-pane transcript cache byte budget (Web
+    /// PER_TX_CHARS parity): oldest whole rows drop
+    /// first; a single row over budget is not cached.
+    static let transcriptByteLimit = 128 * 1024
 
     private struct Envelope: Codable {
         var savedAt: Double
@@ -174,9 +178,13 @@ enum OfflineCache {
     /// entry, never B's (same rule as workspace tabs).
     static func saveTranscriptData(paneId: String, data: Data,
                                    scope: String) {
-        saveFull(truncatedTranscript(data),
-                 fullKey: scopeHash(scope) + ":"
-                     + transcriptKey(paneId: paneId))
+        let key = scopeHash(scope) + ":"
+            + transcriptKey(paneId: paneId)
+        if let bounded = truncatedTranscript(data) {
+            saveFull(bounded, fullKey: key)
+        } else {
+            removeFull(fullKey: key)
+        }
     }
 
     /// Persist the merged in-memory tail after an incremental
@@ -188,7 +196,9 @@ enum OfflineCache {
                                        provider: String?,
                                        model: String?,
                                        hasMore: Bool,
-                                       scope: String) {
+                                       scope: String,
+                                       sessionId: String? = nil,
+                                       beforeCursor: String? = nil) {
         let tail = messages.suffix(transcriptMessageLimit)
         let rows: [[String: Any]] = tail.map { m in
             var row: [String: Any] = ["id": m.id]
@@ -207,31 +217,73 @@ enum OfflineCache {
                 kept: tail.count)]
         if let provider { object["provider"] = provider }
         if let model { object["model"] = model }
-        if let data = try? JSONSerialization.data(
-            withJSONObject: object) {
-            saveFull(data, fullKey: scopeHash(scope) + ":"
-                         + transcriptKey(paneId: paneId))
+        if let sessionId { object["session_id"] = sessionId }
+        // The cursor anchors at the first loaded row; it
+        // stays valid only when the cache holds that row,
+        // i.e. nothing was truncated away in front of it.
+        if let beforeCursor, messages.count <= tail.count {
+            object["before_cursor"] = beforeCursor
+        }
+        let key = scopeHash(scope) + ":"
+            + transcriptKey(paneId: paneId)
+        if let data = boundedTranscriptData(object) {
+            saveFull(data, fullKey: key)
+        } else {
+            removeFull(fullKey: key)
         }
     }
 
     static func cachedTranscript(paneId: String) -> TranscriptResponse? {
         guard let data = load(key: transcriptKey(paneId: paneId),
                               maxAge: transcriptTTL) else { return nil }
-        return try? JSONDecoder().decode(TranscriptResponse.self, from: data)
+        // Entries written before the byte budget (or by a
+        // wider legacy read) must not seed an unbounded
+        // first paint.
+        guard data.count <= transcriptByteLimit,
+              let resp = try? JSONDecoder().decode(
+                TranscriptResponse.self, from: data),
+              (resp.messages?.count ?? 0) <= transcriptMessageLimit
+        else {
+            remove(key: transcriptKey(paneId: paneId))
+            return nil
+        }
+        return resp
     }
 
-    private static func truncatedTranscript(_ data: Data) -> Data {
+    private static func truncatedTranscript(_ data: Data) -> Data? {
         guard var object = (try? JSONSerialization.jsonObject(with: data))
-                as? [String: Any] else { return data }
+                as? [String: Any] else { return nil }
         if let messages = object["messages"] as? [Any],
            messages.count > transcriptMessageLimit {
             object["messages"] = Array(messages.suffix(transcriptMessageLimit))
             object["has_more"] = true
+            // The cursor anchored at a row we just dropped.
+            object.removeValue(forKey: "before_cursor")
         }
         object.removeValue(forKey: "signature")
         object.removeValue(forKey: "unchanged")
         object.removeValue(forKey: "incremental")
-        return (try? JSONSerialization.data(withJSONObject: object)) ?? data
+        return boundedTranscriptData(object)
+    }
+
+    /// Serialize a transcript cache object within the
+    /// byte budget, dropping oldest whole rows first
+    /// (dropping rows also invalidates before_cursor).
+    /// Nil when even the newest row alone is over budget.
+    private static func boundedTranscriptData(
+        _ object: [String: Any]) -> Data? {
+        var object = object
+        while true {
+            guard let data = try? JSONSerialization.data(
+                withJSONObject: object) else { return nil }
+            if data.count <= transcriptByteLimit { return data }
+            guard var messages = object["messages"] as? [Any],
+                  messages.count > 1 else { return nil }
+            messages.removeFirst()
+            object["messages"] = messages
+            object["has_more"] = true
+            object.removeValue(forKey: "before_cursor")
+        }
     }
 
     // MARK: - skills / models (per pane)

@@ -55,20 +55,44 @@ pane 对象关键字段：`id`（含主机作用域的引用，如 `%12` 或
 
 transcript 消息：`{id, role, text, timestamp, …}`，role 含
 user/assistant/tool 等；顶层还有 `signature`、`waiting`、
-`has_more`、`session_id`。
+`has_more`、`before_cursor`、`session_id`。
 
-## transcript 长轮询（Chat 的心跳）
+## transcript 长轮询（Chat 的心跳，0.231.2 windowed）
 
-`GET /api/panes/{id}/transcript?limit=200&sig=<上次signature>&wait=20`
+`GET /api/panes/{id}/transcript?limit=40&windowed=1&sig=<上次signature>&since=<最后一条id>&wait=20`
 
+- 实时读永远 `windowed=1`、只取最近 40 条（服务端封顶 40，
+  单页字节封顶 1MiB，整行丢弃不截断）；切换/预取/刷新都不
+  许自动放大。`sig` 必须带服务端下发的 `page-` 标签才被
+   才生效，否则 sig/since 被清掉按新基线返回尾页。
 - 没变化：`{unchanged:true, signature, waiting, has_more}`，
   几十字节，立刻再挂下一次（服务端已 hold 住 wait 秒）。
+  stub 的 has_more 描述尾页，不得覆盖已展开历史的状态。
 - 有增量且带 `since=<最后一条消息id>`：`{incremental:true,
-  messages:[新消息…], signature}`，只追加。
-- 锚点失效（轮转/超 limit）：返回全量，客户端整体替换。
-- `refresh=1` 立刻返回不挂起（手动下拉刷新用）。
+  messages:[新消息…], signature}`，只追加（展开总量封顶
+  500）；增量里的 before_cursor/has_more 同样是尾页的，
+  不得覆盖已展开历史的游标。
+- 锚点失效（轮转/超出尾页）：返回 40 条尾页。已展开历史
+  仅当 session 相同、持有游标、尾页 has_more 且首行与已
+  加载行重叠（不桥接缺口、总量 ≤500）时才保留前缀
+  （Web acceptTail），否则整体替换并采用尾页游标。
+- 向前翻页（显式用户动作）：`?limit=<≤40>&windowed=1&
+  before=<before_cursor>&cached_session=<session_id>`，
+  不得再带 sig/since/wait/refresh/sent_relay（带了 422
+  `invalid_transcript_cursor`）。响应 `{messages, has_more,
+  before_cursor, session_id, provider}`，无 signature；
+  每页 ≤40、展开总量 ≤500。409
+  `transcript_session_changed`/`transcript_cursor_stale`
+  表示基线已变：丢弃游标+signature，下一轮实时尾页作
+  新基线，期间保留屏上内容。413
+  `transcript_message_too_large` 为单行超字节封顶。
+- `refresh=1` 立刻返回不挂起（手动下拉刷新用），仍是
+  windowed 尾页。
 - 远程 pane 不 hold（无本地 session 文件可探），客户端要自己
   节流：无 long_poll 标记时至少间隔 2s。
+- 本地缓存只存尾页（≤40 条、≤128KiB/窗格、7 天 TTL）；
+  丢行时 before_cursor 随锚点行一并失效，不得用截断后
+  的缓存游标翻页。
 
 ## 终端 WS 协议
 
