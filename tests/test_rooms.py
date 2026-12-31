@@ -282,6 +282,30 @@ class RoomStoreTests(unittest.TestCase):
         with self.assertRaises(rooms.DeliveryFailed):
             self.store.check_wake(rid, "%5", batch["messages"])
 
+    def test_departed_members_are_history_only_and_can_rejoin(self):
+        rid = self.make_room([PEER, THIRD])
+        self.store.send(rid, PEER, "preserve history")
+        self.store.leave_room(rid, PEER)
+        self.store.remove_member(rid, OWNER, "%6")
+        for detail in (self.store.get_room(rid, OWNER),self.store.members(rid, OWNER)):
+            self.assertEqual([m["member_ref"] for m in detail["members"]], ["%4"])
+            self.assertEqual(detail["room"]["member_count"], 1)
+        self.assertIsNone(self.store.find_member(rid, "%6"))
+        self.assertIn("preserve history", [m["body"] for m in self.store.read(rid, OWNER)["messages"]])
+        self.store.add_member(rid, OWNER, PEER)
+        self.store.join_room(rid, PEER)
+        self.store.add_member(rid, OWNER, THIRD)
+        self.assertEqual({m["member_ref"]:m["state"] for m in self.store.members(rid, OWNER)["members"]},
+                         {"%4":"joined","%5":"joined","%6":"invited"})
+
+    def test_archived_bot_detaches_only_on_exact_host(self):
+        ident = "a"*24
+        local = pane("%5","#2","claude",machine="localhost",bot_chat=ident+"/a")
+        remote = pane("%6","#3","kimi",machine="remote",bot_chat=ident+"/b")
+        rid = self.make_room([local,remote])
+        self.store.detach_archived_bot("localhost",ident)
+        self.assertEqual({m["member_ref"] for m in self.store.members(rid, OWNER)["members"]},{"%4","%6"})
+
     def test_dispatcher_busy_bounded_and_uncertain_resolve(self):
         room_id = self.make_room(roles={"%5": "coordinator"})
         self.store.send(room_id, OWNER, "hello peer", mentions=["%5"])
@@ -1518,6 +1542,22 @@ class Room413AppTests(unittest.TestCase):
         self.assertEqual(self.client.get(other+suffix, headers=headers).status_code, 403)
         self.assertEqual(self.client.delete(path+"/grants/"+grant["grant_id"]).status_code, 200)
         self.assertEqual(self.client.get(path+suffix, headers=headers).status_code, 401)
+
+    def test_archiving_bot_revokes_room_access_only_on_success(self):
+        from tmux_web import bot_home
+        ident = "a"*24
+        self.tmux.panes[1]["bot_chat"] = ident+"/chat1"
+        rid = self.make_room(members=["%5"])
+        url = "/api/hosts/localhost/bots/"+ident
+        path = "/api/rooms/"+rid
+        self.issue(rid, "%5", ["read"])
+        with mock.patch.object(bot_home, "archive", side_effect=bot_home.BotInUse("busy")):
+            self.assertEqual(self.client.delete(url).status_code, 409)
+        self.assertEqual(len(self.client.get(path).json()["members"]),2)
+        with mock.patch.object(bot_home, "archive",return_value={"removed":True}):
+            self.assertEqual(self.client.delete(url).status_code,200)
+        self.assertEqual(len(self.client.get(path).json()["members"]),1)
+        self.assertFalse(self.client.get(path+"/grants").json()["grants"][0]["active"])
 
     def test_bot_icon_inheritance_and_room_override(self):
         from unittest.mock import patch

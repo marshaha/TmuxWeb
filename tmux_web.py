@@ -8035,12 +8035,16 @@ def create_app(
             raise HTTPException(404, "未知 Bot")
         try:
             if host_id == "localhost":
-                return await asyncio.to_thread(bot_home.archive, tmux, ident)
-            node = fed_node(host_id)
-            if not node or not node["enabled"]:
-                raise HTTPException(403, "需要已启用的子节点")
-            transport = federation.FedTransport(node)
-            return await asyncio.to_thread(transport.client.remove_bot, ident)
+                result = await asyncio.to_thread(bot_home.archive, tmux, ident)
+            else:
+                node = fed_node(host_id)
+                if not node or not node["enabled"]:
+                    raise HTTPException(403, "需要已启用的子节点")
+                transport = federation.FedTransport(node)
+                result = await asyncio.to_thread(transport.client.remove_bot, ident)
+            if result.get("removed"):
+                await asyncio.to_thread(room_store.detach_archived_bot, host_id, ident)
+            return result
         except (bot_home.BotInUse, federation.FederationConflict) as exc:
             raise HTTPException(409, "请先关闭这个 Bot 的所有 Chat，再删除 Bot") from exc
         except federation.FederationAccessError as exc:

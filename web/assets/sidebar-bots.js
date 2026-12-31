@@ -658,6 +658,14 @@ window.TmuxAvatars = (() => {
         el('bot-manager-status').textContent = '已导入。新对话将使用此配置。';
       } else if (current.kind === 'delete') {
         await api(pathFor(current.host,current.bot),undefined,'DELETE');
+        // A GET begun before deletion must not repopulate either picker.
+        const stale = requests.get(current.host);
+        if (stale) await stale;
+        const previous = cache.get(current.host)?.data;
+        if (previous) previous.bots = (previous.bots || []).filter(b => b.id !== current.bot.id);
+        renderHost(current.host);
+        manageList();
+        window.dispatchEvent(new CustomEvent('tmuxweb:bot-deleted',{detail:{host:current.host}}));
         await load(current.host,true);
       } else {
         const result = await api('/api/sessions',{host:current.host,name:'chat',bot_name:el('bot-name').value.trim(),

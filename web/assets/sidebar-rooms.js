@@ -296,6 +296,36 @@
     else surface.setAttribute('aria-modal', 'true');
   }
   wide.addEventListener('change', syncDock);
+
+  // iOS pans the visual viewport when the keyboard covers an input. Home
+  // and Terminal also mount rooms but do not run the Chat viewport handler.
+  const search = el('room-candidate-search');
+  let viewportFrame = 0, alignSearch = false;
+  function sizeRoom(event) {
+    alignSearch ||= event?.type === 'focus' || event?.type === 'resize';
+    if (viewportFrame) return;
+    viewportFrame = requestAnimationFrame(() => {
+      viewportFrame = 0;
+      const vp = window.visualViewport;
+      const editing = overlay.contains(document.activeElement) &&
+        document.activeElement.matches('input,textarea');
+      if (!wide.matches && editing && vp?.height > 0 && vp.scale === 1) {
+        overlay.style.setProperty('--room-height', Math.round(vp.height) + 'px');
+        overlay.style.setProperty('--room-top', Math.max(0, Math.round(vp.offsetTop)) + 'px');
+      } else {
+        overlay.style.removeProperty('--room-height');
+        overlay.style.removeProperty('--room-top');
+      }
+      if (alignSearch && document.activeElement === search && side.clientHeight < 520) {
+        // Scroll just the roster. Scrolling the document pans Safari again.
+        side.scrollTop += search.getBoundingClientRect().top - side.getBoundingClientRect().top - 12;
+      }
+      alignSearch = false;
+    });
+  }
+  overlay.addEventListener('focusin', sizeRoom);
+  overlay.addEventListener('focusout', sizeRoom);
+  search.addEventListener('focus', sizeRoom);
   // The preview and collaboration views share the same dock slot.
   new MutationObserver(() => {
     if (open && document.body.matches('.agents-open')) closeRoom(false);
@@ -917,14 +947,15 @@
   async function loadDetail() {
     if (!open) return;
     const room = open;
+    const revision = room.detailRevision = (room.detailRevision || 0) + 1;
     const data = await api(roomPath());
-    if (open !== room) return;
+    if (open !== room || revision !== room.detailRevision) return;
     if (data.room) {
       room.room = {...room.room, ...data.room};
       paintHead();
       paintSettings();
     }
-    room.members = data.members || room.members;
+    if (data.members) room.members = data.members.filter(m => !['left','removed'].includes(m.state));
     room.detailAt = Date.now();
     el('room-send').disabled = false;
     renderMembers();
@@ -1006,6 +1037,8 @@
     window.TmuxAgents?.close();
     if (document.body.classList.contains('viewer-open')) el('md-fold')?.click();
     overlay.hidden = false;
+    window.visualViewport?.addEventListener('resize', sizeRoom);
+    window.visualViewport?.addEventListener('scroll', sizeRoom);
     syncDock();
     el('room-chat-close').focus({preventScroll:true});
     document.body.classList.add('room-open');
@@ -1035,6 +1068,9 @@
     const opener = open.opener;
     open = null;
     overlay.hidden = true;
+    window.visualViewport?.removeEventListener('resize', sizeRoom);
+    window.visualViewport?.removeEventListener('scroll', sizeRoom);
+    sizeRoom();
     syncDock();
     document.body.classList.remove('room-open');
     listSignature = '';
@@ -1187,7 +1223,7 @@
     el('room-members-toggle').setAttribute('aria-expanded', String(showMembers));
     el('room-settings-toggle').setAttribute('aria-expanded', String(showSettings));
     side.dataset.view = which || '';
-    if (showMembers) { renderCandidates(); loadGrants(); syncHarnessHosts(); }
+    if (showMembers) { renderCandidates(); loadGrants(); syncHarnessHosts(true); }
     if (showSettings) { paintSettings(); paintPauseSetting(); }
   }
   el('room-thread').onclick = () => setSide(null);
@@ -1228,7 +1264,7 @@
   function renderCandidates() {
     if (!open || side.hidden || side.dataset.view !== 'members') return;
     const memberRefs = new Set(open.members.map(m => m.member_ref));
-    const query = el('room-candidate-search').value.trim();
+    const query = search.value.trim();
     const terms = window.TmuxSearch?.tokens(query) || (query ? [query.toLowerCase()] : []);
     const rows = candidates()
       .filter(row => !memberRefs.has(row.target))
@@ -1250,7 +1286,10 @@
     if (!rows.length)
       box.append(element('p', query ? '没有匹配的窗格或 Bot Chat' : '暂无可添加的窗格或 Bot Chat', 'room-empty'));
   }
-  el('room-candidate-search').addEventListener('input', renderCandidates);
+  search.addEventListener('input', () => {
+    renderCandidates();
+    el('room-candidates').scrollTop = 0;
+  });
   window.addEventListener('tmuxweb:sidebar-hosts', () => {
     candidateSignature = '';
     renderCandidates();
@@ -1436,8 +1475,13 @@
 
   // New harness: agent choices come from the host catalog (the same
   // /api/hosts/<host>/agents the session dialog uses), never typed by hand.
-  const agentCache = new Map();
-  function syncHarnessHosts() {
+  let catalogRequest = 0;
+  window.addEventListener('tmuxweb:bot-deleted', ({detail}) => {
+    if (!open || side.dataset.view !== 'members') return;
+    if (el('room-harness-host').value === detail.host) loadAgents();
+    loadDetail().catch(() => {});
+  });
+  function syncHarnessHosts(refresh = false) {
     const picker = el('room-harness-host');
     const hosts = (window.TmuxSidebar?.hosts || [])
       .filter(host => !String(host.id).includes(':'));
@@ -1449,21 +1493,23 @@
       picker.dataset.signature = signature;
       if (rows.some(h => h.id === selected)) picker.value = selected;
       loadAgents();
-    }
+    } else if (refresh) loadAgents();
   }
   async function loadAgents() {
     const host = el('room-harness-host').value || 'localhost';
     const agentPicker = el('room-harness-agent'), botPicker = el('room-harness-bot');
-    if (!agentCache.has(host)) {
-      agentPicker.replaceChildren(new Option('正在读取 harness…', ''));
-      agentPicker.disabled = true;
-      try { agentCache.set(host, await api('/api/hosts/' + encodeURIComponent(host) + '/agents')); }
-      catch (error) {
-        agentCache.set(host, {agents: [], bots: [], error: error.message});
-      }
-    }
-    if ((el('room-harness-host').value || 'localhost') !== host) return;
-    const data = agentCache.get(host);
+    const revision = ++catalogRequest;
+    const sameHost = agentPicker.dataset.host === host;
+    const selected = sameHost ? agentPicker.value : '';
+    const bot = sameHost ? botPicker.value : '';
+    agentPicker.dataset.host = host;
+    agentPicker.replaceChildren(new Option('正在读取 harness…', ''));
+    botPicker.replaceChildren(new Option('不绑定', ''));
+    agentPicker.disabled = botPicker.disabled = el('room-harness-submit').disabled = true;
+    let data;
+    try { data = await api('/api/hosts/' + encodeURIComponent(host) + '/agents'); }
+    catch (error) { data = {error:error.message}; }
+    if (revision !== catalogRequest || (el('room-harness-host').value || 'localhost') !== host) return;
     const agents = data.agents || [];
     agentPicker.replaceChildren(...(agents.length
       ? agents.map(a => new Option(a.label || a.name, a.name))
@@ -1473,6 +1519,9 @@
     botPicker.replaceChildren(new Option('不绑定', ''),
       ...(data.bots || []).map(bot => new Option(
         (bot.name || bot.id) + ' · ' + bot.agent, bot.id || bot.name)));
+    if (agents.some(a => a.name === selected)) agentPicker.value = selected;
+    if ([...botPicker.options].some(option => option.value === bot)) botPicker.value = bot;
+    botPicker.disabled = false;
   }
   el('room-harness-host').onchange = loadAgents;
   el('room-harness-form').onsubmit = async event => {

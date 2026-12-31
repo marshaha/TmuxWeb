@@ -536,9 +536,11 @@ class RoomStore:
             "SELECT * FROM room_members WHERE room_id=? AND member_ref=?",
             (room_id, member_ref)).fetchone()
 
-    def _members(self, room_id: str) -> list[dict]:
+    def _members(self, room_id: str, *, include_inactive=False) -> list[dict]:
+        # Keep historical bindings for alias reconciliation on re-invite only.
         rows = self._db.execute(
-            "SELECT * FROM room_members WHERE room_id=?"
+            "SELECT * FROM room_members WHERE room_id=?" +
+            ("" if include_inactive else " AND state IN ('joined','invited')") +
             " ORDER BY CASE state WHEN 'joined' THEN 0 WHEN 'invited' THEN 1 ELSE 2 END,"
             " joined_at IS NULL, joined_at, member_ref", (room_id,)).fetchall()
         return [self._member_dict(row) for row in rows]
@@ -974,7 +976,7 @@ class RoomStore:
             if actor_role == "coordinator" and role == "coordinator":
                 raise RoomError(403, "coordinators cannot appoint coordinators; "
                                      "ask the owner")
-            members = self._members(room_id)
+            members = self._members(room_id, include_inactive=True)
             existing = next((m for m in members
                              if self._same_session(m, target)), None)
             if existing and existing["state"] in ("joined", "invited"):
@@ -1127,6 +1129,23 @@ class RoomStore:
             self._system(self._room_row(room_id),
                          f"{row['display_name']} 被移出聊天室。", now=now)
             return {"ok": True}
+
+    def detach_archived_bot(self, host: str, ident: str):
+        """Retire deleted Bot chats on this host only. Preserve the transcript."""
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "SELECT m.* FROM room_members m JOIN rooms r ON r.id=m.room_id"
+                " WHERE r.archived=0 AND m.kind='pane' AND m.state IN ('joined','invited')"
+                " AND m.member_ref<>r.owner_ref AND m.binding LIKE ?",
+                ("%" + ident + "/%",)).fetchall()
+            for row in rows:
+                binding = json.loads(row["binding"])
+                if (binding.get("machine") != host or
+                        not str(binding.get("bot_chat", "")).startswith(ident + "/")):
+                    continue
+                self.remove_member(row["room_id"], HUMAN, row["member_ref"])
+            self._db.execute("DELETE FROM room_avatars WHERE scope=? AND subject=?",
+                             ("bot:" + host, ident))
 
     def _skip_pending(self, room_id, member_ref, now):
         self._db.execute(

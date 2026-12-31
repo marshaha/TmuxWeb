@@ -153,7 +153,7 @@ def main():
                         return r.fulfill(json={
                             "agents": [{"name": "codex", "label": "Codex"},
                                        {"name": "claude", "label": "Claude"}],
-                            "bots": [{"name": "助理", "agent": "hermes"}],
+                            "bots": [] if state.get("deletedBot") else [{"name": "助理", "agent": "hermes"}],
                             "bot_agents": ["hermes"]})
                     if path == "/api/rooms" and method == "GET":
                         return r.fulfill(json={"rooms": state["rooms"]})
@@ -514,7 +514,32 @@ def main():
                     assert page.evaluate("""() => [...document.querySelectorAll(
                       '#room-overlay button, #room-side, #room-overlay select, .room-harness-badge'
                     )].every(e => !e.offsetWidth || e.scrollWidth <= e.clientWidth+1)""")
-                    candidate.click()
+                    if width == 390:
+                        # iOS scrolls its visual viewport as the IME appears.
+                        # Check actual hit targets, not merely CSS visibility.
+                        for top, height in ((410,378), (456,320)):
+                            page.evaluate("""([top,height]) => {
+                              const v = visualViewport;
+                              for (const [k,value] of Object.entries({offsetTop:top,height}))
+                                Object.defineProperty(v,k,{configurable:true,value});
+                              v.dispatchEvent(new Event('resize'));
+                              v.dispatchEvent(new Event('scroll'));
+                            }""",[top,height])
+                            page.wait_for_function("""() => {
+                              const v = visualViewport;
+                              return ['#room-candidate-search','.room-candidate'].every(s => {
+                                const e=document.querySelector(s), b=e.getBoundingClientRect();
+                                return b.top>=v.offsetTop && b.bottom<=v.offsetTop+v.height &&
+                                  e.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
+                              });
+                            }""")
+                        candidate.tap()
+                        page.evaluate("""() => {
+                            delete visualViewport.offsetTop; delete visualViewport.height;
+                            visualViewport.dispatchEvent(new Event('resize'));
+                        }""")
+                    else:
+                        candidate.click()
                     expect(page.locator("#room-members")).to_contain_text("评审会话")
                     for query in ("外部 Muse", "Muse 对话候选", "DSH 对话候选"):
                         page.locator("#room-candidate-search").fill(query)
@@ -526,6 +551,12 @@ def main():
                     # typed. First attempt fails uncertain; the retry
                     # reuses the same idempotency key per intent.
                     expect(page.locator("#room-harness-agent option")).to_have_count(2)
+                    expect(page.locator("#room-harness-bot option")).to_have_count(2)
+                    state["deletedBot"] = True
+                    page.evaluate("""() => dispatchEvent(new CustomEvent('tmuxweb:bot-deleted',
+                        {detail:{host:'localhost'}}))""")
+                    expect(page.locator("#room-harness-bot option")).to_have_count(1)
+                    expect(page.locator("#room-harness-agent")).to_be_enabled()
                     page.locator("#room-harness-agent").select_option("claude")
                     page.locator("#room-harness-role").select_option("coordinator")
                     page.locator("#room-harness-submit").click()
