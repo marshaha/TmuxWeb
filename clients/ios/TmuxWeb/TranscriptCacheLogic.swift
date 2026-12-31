@@ -57,17 +57,61 @@ enum TranscriptCacheLogic {
                 survivors.append(entry)
             }
         }
-        survivors.sort { $0.modifiedAt > $1.modifiedAt }
+        // The kept entry is retained but still occupies
+        // its slot/bytes; it is excluded from candidates
+        // rather than stopping eviction when it happens
+        // to sort oldest (equal timestamps, clock
+        // rollback). Candidates evict oldest-first with
+        // a name tie-break, so equal/skewed timestamps
+        // still reach the hard caps deterministically.
         var total = survivors.reduce(0) { $0 + $1.bytes }
-        while survivors.count > maxFiles
-                || total > maxTotalBytes {
-            guard let oldest = survivors.last,
-                  oldest.name != keeping else { break }
-            survivors.removeLast()
-            total -= oldest.bytes
-            doomed.append(oldest.name)
+        var count = survivors.count
+        let candidates = survivors
+            .filter { $0.name != keeping }
+            .sorted {
+                $0.modifiedAt != $1.modifiedAt
+                    ? $0.modifiedAt < $1.modifiedAt
+                    : $0.name < $1.name
+            }
+        for candidate in candidates {
+            guard count > maxFiles
+                    || total > maxTotalBytes else { break }
+            count -= 1
+            total -= candidate.bytes
+            doomed.append(candidate.name)
         }
         return doomed
+    }
+
+    /// Writer generations with a logout epoch (#227
+    /// review): minting supersedes earlier saves for
+    /// the same key; `invalidateAll` (logout / profile
+    /// switch) kills every generation minted so far —
+    /// including a save suspended in the writer queue
+    /// or already encoding — while saves minted after
+    /// it stay current. The counter never resets, so a
+    /// pre-logout generation can never collide with a
+    /// post-login mint for the same key.
+    struct WriteGate: Equatable {
+        private(set) var epoch = 0
+        private var counter = 0
+        private var generations: [String: Int] = [:]
+
+        mutating func mint(key: String) -> Int {
+            counter += 1
+            generations[key] = counter
+            return counter
+        }
+
+        mutating func invalidateAll() {
+            epoch += 1
+            generations.removeAll()
+        }
+
+        func isCurrent(key: String,
+                       generation: Int) -> Bool {
+            generations[key] == generation
+        }
     }
 
     /// Inline binary (data:…;base64,) never enters the

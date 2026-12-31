@@ -155,14 +155,39 @@ enum OfflineCache {
     /// Transcript files live in a subdir of the same root,
     /// so one removal clears both; drafts/pending live
     /// outside OfflineCache and are untouched.
+    ///
+    /// Ordering (#227 review): bump the logout epoch
+    /// first so queued saves minted before this call
+    /// drop themselves, delete synchronously for the
+    /// common case, then enqueue a transcript purge on
+    /// the same serial writer queue — a save already
+    /// past its generation check and still encoding
+    /// finishes before that purge runs, so it cannot
+    /// rebuild logged-out data behind the deletion.
+    /// Nothing waits on the queue: main never blocks on
+    /// an in-flight encode. Saves minted after this
+    /// call enqueue behind the purge and survive.
     static func clearAll() {
+        // Epoch bump + purge enqueue are atomic against
+        // mint/save-enqueue (same lock): a save is either
+        // minted before the epoch (stale, purge behind
+        // it) or enqueued behind the purge (survives).
+        generationLock.lock()
+        transcriptGate.invalidateAll()
+        transcriptQueue.async {
+            if let dir = transcriptDirectory() {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+        generationLock.unlock()
         memoLock.lock()
         memo.removeAll()
         memoOrder.removeAll()
         memoBytes = 0
         memoLock.unlock()
-        guard let dir = cacheDirectory() else { return }
-        try? FileManager.default.removeItem(at: dir)
+        if let dir = cacheDirectory() {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 
     // MARK: - hosts
@@ -217,7 +242,10 @@ enum OfflineCache {
     // sees a moved generation and drops itself.
     private static let transcriptQueue = DispatchQueue(
         label: "tmuxweb.transcript-cache", qos: .utility)
-    private static var transcriptGenerations: [String: Int] = [:]
+    /// Generations + logout epoch (clearAll invalidates
+    /// every mint so far; see TranscriptCacheLogic).
+    private static var transcriptGate =
+        TranscriptCacheLogic.WriteGate()
     private static let generationLock = NSLock()
 
     /// Mint the write generation for an adopted response.
@@ -226,16 +254,15 @@ enum OfflineCache {
         identity: TranscriptIdentity) -> Int {
         generationLock.lock()
         defer { generationLock.unlock() }
-        let next = (transcriptGenerations[identity.fileKey] ?? 0) + 1
-        transcriptGenerations[identity.fileKey] = next
-        return next
+        return transcriptGate.mint(key: identity.fileKey)
     }
 
     private static func isCurrentGeneration(
         identity: TranscriptIdentity, generation: Int) -> Bool {
         generationLock.lock()
         defer { generationLock.unlock() }
-        return transcriptGenerations[identity.fileKey] == generation
+        return transcriptGate.isCurrent(
+            key: identity.fileKey, generation: generation)
     }
 
     /// Persist the adopted tail (caller passes at most the
@@ -252,6 +279,10 @@ enum OfflineCache {
         beforeCursor: String?,
         generation: Int) {
         let rows = Array(tail.suffix(transcriptMessageLimit))
+        // Enqueue under the generation lock so clearAll's
+        // epoch+purge cannot interleave between a mint
+        // and its save landing on the writer queue.
+        generationLock.lock()
         transcriptQueue.async {
             guard isCurrentGeneration(identity: identity,
                                       generation: generation)
@@ -276,12 +307,19 @@ enum OfflineCache {
                   encoded.count
                     <= TranscriptCacheLogic.maxEnvelopeBytes
             else { return }
+            // Re-check after encoding: a logout epoch bump
+            // during the encode drops the write here; the
+            // ordered purge in clearAll covers the rest.
+            guard isCurrentGeneration(identity: identity,
+                                      generation: generation)
+            else { return }
             try? FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
             try? encoded.write(to: url, options: [.atomic])
             pruneTranscripts(keeping: url.lastPathComponent)
         }
+        generationLock.unlock()
     }
 
     /// Authoritative-empty / logout purge: bump the

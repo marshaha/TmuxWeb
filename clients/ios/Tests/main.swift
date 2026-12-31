@@ -2033,15 +2033,19 @@ do {
           && plan.contains("profB-5.json")
           && !plan.contains("profB-69.json"),
           "cache: aggregate LRU evicts across profiles")
-    // Byte bound: 10 x 1 MiB -> evict oldest 2.
-    let big = (0..<10).map { i in
+    // Byte bound: 40 x 256 KiB (each at the envelope
+    // cap, so none is oversize-doomed) -> evict the
+    // oldest 8, leaving exactly 8 MiB.
+    let big = (0..<40).map { i in
         TranscriptCacheLogic.Entry(
-            name: "p\(i).json", bytes: 1024 * 1024,
-            modifiedAt: now - Double(10 - i) * 60)
+            name: String(format: "p%02d.json", i),
+            bytes: 256 * 1024,
+            modifiedAt: now - Double(40 - i) * 60)
     }
     let bigPlan = TranscriptCacheLogic.evictionPlan(
         entries: big, now: now)
-    check(bigPlan == ["p0.json", "p1.json"],
+    check(bigPlan == (0..<8).map {
+            String(format: "p%02d.json", $0) },
           "cache: aggregate 8 MiB bound evicts oldest")
     // Expired/oversize go first even when newest.
     let mixed = [
@@ -2059,6 +2063,122 @@ do {
         entries: mixed, now: now)
     check(Set(mixedPlan) == ["huge.json", "old.json"],
           "cache: expired/oversize evicted first")
+}
+
+// #227 follow-up 1: logout epoch. A save minted before
+// clearAll and suspended in the writer queue (or still
+// encoding) is stale when it finally runs; a save
+// minted after clearAll for the same key is current
+// and the old generation never collides with it.
+do {
+    var writeGate = TranscriptCacheLogic.WriteGate()
+    let suspended = writeGate.mint(key: "profA:transcript:%1")
+    let otherPane = writeGate.mint(key: "profA:transcript:%2")
+    check(writeGate.isCurrent(key: "profA:transcript:%1",
+                              generation: suspended),
+          "cache: save current before clearAll")
+    writeGate.invalidateAll()        // clearAll epoch bump
+    check(!writeGate.isCurrent(key: "profA:transcript:%1",
+                               generation: suspended)
+          && !writeGate.isCurrent(key: "profA:transcript:%2",
+                                  generation: otherPane),
+          "cache: suspended save dropped after clearAll")
+    let relogin = writeGate.mint(key: "profA:transcript:%1")
+    check(writeGate.isCurrent(key: "profA:transcript:%1",
+                              generation: relogin)
+          && !writeGate.isCurrent(key: "profA:transcript:%1",
+                                  generation: suspended)
+          && relogin != suspended,
+          "cache: post-clearAll save current, old never revives")
+}
+
+// #227 follow-up 2: same-slug overlapping refreshes.
+// Poll, manual and post-send refreshes share one share
+// generation; per-request tickets decide, so a late
+// older response/revocation cannot restore stale
+// rows/permissions over the newest refresh.
+do {
+    var shareGate = GenerationGate()
+    _ = shareGate.begin()            // connect
+    var refreshGate = GenerationGate()
+    let poll = refreshGate.begin()
+    let manual = refreshGate.begin()
+    check(!refreshGate.isCurrent(poll)
+          && refreshGate.isCurrent(manual),
+          "guest: stale same-slug poll ticket dropped")
+    let postSend = refreshGate.begin()
+    check(!refreshGate.isCurrent(manual)
+          && refreshGate.isCurrent(postSend),
+          "guest: post-send ticket supersedes manual")
+    refreshGate.invalidate()         // clearShareState
+    check(!refreshGate.isCurrent(postSend),
+          "guest: clear invalidates in-flight refresh")
+    // Unchanged stub naming a NEW session clears; the
+    // source check runs before preserveRows.
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s2",
+            unchanged: true) == .clearSourceChanged,
+          "guest: unchanged + new session clears")
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s1",
+            unchanged: true) == .preserveRows,
+          "guest: unchanged + same session preserves")
+}
+
+// #227 follow-up 3: eviction when `keeping` sorts
+// oldest / timestamps are equal / clock rolled back.
+// The kept entry counts toward the caps but never
+// stops eviction of the other candidates.
+do {
+    let now = 1_800_000_000.0
+    // Equal timestamps, keeping first by name tie-break.
+    let equal = (0..<70).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "f%02d.json", i),
+            bytes: 1000, modifiedAt: now)
+    }
+    let equalPlan = TranscriptCacheLogic.evictionPlan(
+        entries: equal, now: now, keeping: "f00.json")
+    check(equalPlan.count == 6
+          && !equalPlan.contains("f00.json")
+          && equal.count - equalPlan.count
+            == TranscriptCacheLogic.maxFiles,
+          "cache: equal timestamps evict to file cap")
+    // Keeping is strictly oldest, byte cap still binds:
+    // 41 x 256 KiB, keeping counted, evict 9 others.
+    var oldestKept = [TranscriptCacheLogic.Entry(
+        name: "keeping.json", bytes: 256 * 1024,
+        modifiedAt: now - 3600)]
+    oldestKept += (0..<40).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "p%02d.json", i),
+            bytes: 256 * 1024,
+            modifiedAt: now - Double(40 - i) * 60)
+    }
+    let oldestPlan = TranscriptCacheLogic.evictionPlan(
+        entries: oldestKept, now: now,
+        keeping: "keeping.json")
+    check(oldestPlan == (0..<9).map {
+            String(format: "p%02d.json", $0) },
+          "cache: oldest keeping does not block eviction")
+    // Clock rollback: every mtime is in the future
+    // (negative age), equal among themselves.
+    let rolled = (0..<70).map { i in
+        TranscriptCacheLogic.Entry(
+            name: String(format: "r%02d.json", i),
+            bytes: 200_000, modifiedAt: now + 86_400)
+    }
+    let rolledPlan = TranscriptCacheLogic.evictionPlan(
+        entries: rolled, now: now, keeping: "r69.json")
+    let rolledSurvivors = rolled.filter {
+        !rolledPlan.contains($0.name)
+    }
+    check(!rolledPlan.contains("r69.json")
+          && rolledSurvivors.count
+            <= TranscriptCacheLogic.maxFiles
+          && rolledSurvivors.reduce(0) { $0 + $1.bytes }
+            <= TranscriptCacheLogic.maxTotalBytes,
+          "cache: clock rollback still reaches hard caps")
 }
 
 

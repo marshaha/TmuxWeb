@@ -37,12 +37,15 @@ enum ShareGuestLogic {
     static func applyDecision(currentSession: String?,
                               responseSession: String?,
                               unchanged: Bool) -> ApplyDecision {
-        if unchanged { return .preserveRows }
+        // Source mismatch wins over the unchanged stub:
+        // a stub naming a different session must never
+        // preserve (or re-permission) the old rows.
         if let currentSession, !currentSession.isEmpty,
            let responseSession, !responseSession.isEmpty,
            currentSession != responseSession {
             return .clearSourceChanged
         }
+        if unchanged { return .preserveRows }
         return .replace
     }
 
@@ -55,9 +58,12 @@ enum ShareGuestLogic {
     }
 }
 
-/// Monotonic generation gate shared by guest refresh and
-/// transcript cache writes: a late completion from an
-/// older generation must never write state.
+/// Monotonic generation gate: one instance scopes a
+/// share (connect/reset), a second mints per-request
+/// refresh tickets so overlapping poll/manual/post-send
+/// refreshes of the SAME slug cannot land out of order
+/// — only the latest ticket may write rows/permissions
+/// or clear state on revocation.
 struct GenerationGate: Equatable {
     private(set) var current = 0
     mutating func begin() -> Int {

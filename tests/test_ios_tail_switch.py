@@ -90,6 +90,16 @@ class TailSwitchTest(unittest.TestCase):
         self.assertIn("preserveRows", GUEST)
         self.assertIn("isRevocation", GUEST)
         self.assertIn("clearShareState", GUEST)
+        # Per-request refresh tickets: same-slug overlap
+        # cannot land out of order; send-side revocation
+        # clears like refresh-side.
+        self.assertIn("refreshGate.begin()", GUEST)
+        self.assertIn("refreshGate.isCurrent(ticket)", GUEST)
+        self.assertGreaterEqual(GUEST.count("isRevocation"), 2)
+        # Source mismatch checked before unchanged stub.
+        decision = GUEST_LOGIC.split("func applyDecision")[1]
+        self.assertLess(decision.index("clearSourceChanged"),
+                        decision.index("if unchanged"))
         # Legacy guest route stays distinct from owner API.
         self.assertNotIn("before_cursor", GUEST_LOGIC)
 
@@ -114,6 +124,16 @@ class TailSwitchTest(unittest.TestCase):
             "adoptedChange")[1].split("reconcileOptimistic")[0])
         self.assertIn("memoMaxEntries = 32", CACHE)
         self.assertIn("memoMaxBytes = 4 * 1024 * 1024", CACHE)
+        # clearAll: logout epoch invalidates queued saves
+        # and the purge is ordered on the writer queue
+        # (async — main never blocks on an encode).
+        clear_all = CACHE.split("static func clearAll()")[1] \
+            .split("// MARK: - hosts")[0]
+        self.assertIn("transcriptGate.invalidateAll()",
+                      clear_all)
+        self.assertIn("transcriptQueue.async", clear_all)
+        self.assertNotIn("transcriptQueue.sync", clear_all)
+        self.assertIn("struct WriteGate", CACHE_LOGIC)
 
     def test_load_earlier_generation_gated_both_paths(self):
         # #227-4: success AND failure gated before writes;
@@ -133,7 +153,13 @@ class TailSwitchTest(unittest.TestCase):
                      "cache: out-of-order older save",
                      "cache: reused pane pid rejects seed",
                      "cache: oversized envelope deleted unread",
-                     "cache: aggregate LRU evicts across profiles"):
+                     "cache: aggregate LRU evicts across profiles",
+                     "cache: suspended save dropped after clearAll",
+                     "guest: stale same-slug poll ticket dropped",
+                     "guest: unchanged + new session clears",
+                     "cache: equal timestamps evict to file cap",
+                     "cache: oldest keeping does not block eviction",
+                     "cache: clock rollback still reaches hard caps"):
             self.assertIn(name, CASES)
         for path in ("tests/test_ios_focus_logic.py",
                      "tests/test_ios_debug_server.py",

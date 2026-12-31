@@ -33,6 +33,11 @@ struct ShareGuestView: View {
     @State private var signature: String?
     @State private var sessionId: String?
     @State private var gate = GenerationGate()
+    /// Per-request refresh tickets: overlapping poll /
+    /// manual / post-send refreshes of the same slug
+    /// land only in ticket order — a late older response
+    /// (or revocation) never overwrites newer state.
+    @State private var refreshGate = GenerationGate()
 
     private var client: ShareGuestClient? {
         guard let activeSlug else { return nil }
@@ -326,10 +331,12 @@ struct ShareGuestView: View {
     private func refresh(silent: Bool = false) async {
         guard let client, meta != nil else { return }
         let generation = gate.current
+        let ticket = refreshGate.begin()
         let slug = activeSlug
         if !silent { loading = true }
         defer {
-            if !silent, gate.isCurrent(generation) {
+            if !silent, gate.isCurrent(generation),
+               refreshGate.isCurrent(ticket) {
                 loading = false
             }
         }
@@ -339,6 +346,7 @@ struct ShareGuestView: View {
             let resp = try await client.transcript(
                 signature: signature)
             guard gate.isCurrent(generation),
+                  refreshGate.isCurrent(ticket),
                   activeSlug == slug else { return }
             switch ShareGuestLogic.applyDecision(
                 currentSession: sessionId,
@@ -366,6 +374,7 @@ struct ShareGuestView: View {
             where ShareGuestLogic.isRevocation(
                 status: guestError.status) {
             guard gate.isCurrent(generation),
+                  refreshGate.isCurrent(ticket),
                   activeSlug == slug else { return }
             // Revoked/expired/source gone: clear rows,
             // revision and permissions back to entry.
@@ -377,6 +386,7 @@ struct ShareGuestView: View {
                 : "分享已失效或已被撤销"
         } catch {
             guard gate.isCurrent(generation),
+                  refreshGate.isCurrent(ticket),
                   activeSlug == slug else { return }
             if !silent { self.error = error.localizedDescription }
         }
@@ -384,6 +394,7 @@ struct ShareGuestView: View {
 
     private func clearShareState() {
         gate.invalidate()
+        refreshGate.invalidate()
         meta = nil
         transcript = nil
         signature = nil
@@ -410,6 +421,20 @@ struct ShareGuestView: View {
             // the new row moves the revision, so this
             // still returns the fresh 40-row tail.
             await refresh(silent: true)
+        } catch let guestError as ShareGuestError
+            where ShareGuestLogic.isRevocation(
+                status: guestError.status) {
+            guard gate.isCurrent(generation),
+                  activeSlug == slug else { return }
+            // Send-side revocation clears exactly like a
+            // refresh-side one: no stale rows/permissions
+            // survive a revoked share.
+            let wasAuth = guestError.status == 401
+            clearShareState()
+            needsPassword = wasAuth
+            error = wasAuth
+                ? "分享登录已失效，请重新输入密码"
+                : "分享已失效或已被撤销"
         } catch {
             guard gate.isCurrent(generation),
                   activeSlug == slug else { return }
