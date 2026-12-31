@@ -161,6 +161,7 @@ class DebugServerTest(unittest.TestCase):
              str(IOS / "SplashQuoteLogic.swift"),
              str(IOS / "WorkspaceTabsLogic.swift"),
              str(IOS / "RoomLogic.swift"),
+             str(IOS / "AgentsLogic.swift"),
              str(CASES), "-o", "/tmp/debug_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

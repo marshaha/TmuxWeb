@@ -114,6 +114,7 @@ class FocusLogicTest(unittest.TestCase):
              str(ROOT / "clients/ios/TmuxWeb/SplashQuoteLogic.swift"),
              str(ROOT / "clients/ios/TmuxWeb/WorkspaceTabsLogic.swift"),
              str(ROOT / "clients/ios/TmuxWeb/RoomLogic.swift"),
+             str(ROOT / "clients/ios/TmuxWeb/AgentsLogic.swift"),
              str(CASES), "-o", "/tmp/focus_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

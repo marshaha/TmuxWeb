@@ -11,6 +11,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = (ROOT / "clients/ios/TmuxWeb/Views/AgentsView.swift").read_text()
+LOGIC = (ROOT / "clients/ios/TmuxWeb/AgentsLogic.swift").read_text()
+RELAY = (ROOT / "clients/ios/TmuxWeb/APIClient+Relay.swift").read_text()
+CASES = (ROOT / "clients/ios/Tests/main.swift").read_text()
 ROOTVIEW = (ROOT / "clients/ios/TmuxWeb/Views/RootView.swift").read_text()
 SETTINGS = (ROOT / "clients/ios/TmuxWeb/Views/SettingsView.swift").read_text()
 WEB = (ROOT / "web/index.html").read_text()
@@ -39,7 +42,8 @@ class AgentsPanelContractTest(unittest.TestCase):
 
     def test_ios_polls_4s_only_while_open_with_unchanged_guard(self):
         assert "Task.sleep(for: .seconds(4))" in AGENTS
-        assert ".task(id: segment)" in AGENTS
+        # polling identity = profile + pane + segment
+        assert '.task(id: scopeKey + "|" + segment.rawValue)' in AGENTS
         assert "if items != history" in AGENTS
         assert "if items != calls" in AGENTS
         assert "if items != events" in AGENTS
@@ -55,7 +59,7 @@ class AgentsPanelContractTest(unittest.TestCase):
         assert ROOTVIEW.count("agentsButton") >= 3
         assert 'accessibilityLabel("协作记录")' in ROOTVIEW
         assert "panes: detailPanes + [currentPane]" in ROOTVIEW
-        assert "switchTo(pane)" in ROOTVIEW
+        assert "switchTo(pane, forceChat: true)" in ROOTVIEW
 
 
     def test_ios_status_and_clock_match_web(self):
@@ -71,8 +75,66 @@ class AgentsPanelContractTest(unittest.TestCase):
 
 
     def test_no_overlap_and_foreground_only_polling(self):
-        assert "inFlight" in AGENTS
-        assert "scenePhase == .active" in AGENTS
+        assert "AgentsPanelLogic.Gate()" in AGENTS
+        assert "sceneActive" in AGENTS
+
+
+    def test_writes_gated_by_identity_generation_and_scene(self):
+        # #413: check cancellation AND identity/generation
+        # AND active scene before every success/error write;
+        # the old OR guard and write-before-check are gone.
+        assert "ticket == generation ||" not in AGENTS
+        assert AGENTS.count("guard mayWrite() else { return }") >= 4
+        assert "gate.mayWrite(ticket, cancelled: Task.isCancelled" in AGENTS
+        assert "sceneActive: sceneActive" in AGENTS
+        assert "current: currentIdentity" in AGENTS
+        # detail tasks cancelled/invalidated on scope change
+        assert "cancelDetailTasks()" in AGENTS
+        assert "gate.invalidate()" in AGENTS
+        # running detail refetches when the result arrives
+        assert "refreshExpandedDetails(from: items)" in AGENTS
+        assert "detailNeedsRefetch" in LOGIC
+        # empty error must not hide a valid event result
+        assert "eventResultText" in AGENTS and "eventResultText" in LOGIC
+
+
+    def test_safe_numbers_never_trap(self):
+        # {"n":1e30} crashed via Int(value); exact Int64/
+        # UInt64 first, safe Double fallback, duration too.
+        assert "Int(value)" not in RELAY and "Int(value)" not in LOGIC
+        assert "Int(duration" not in AGENTS
+        assert "decode(Int64.self)" in LOGIC
+        assert "decode(UInt64.self)" in LOGIC
+        assert "Int64(exactly:" in LOGIC
+        assert "durationText(call.duration)" in AGENTS
+        assert "agents: 1e30 formats without trapping" in CASES
+        assert "agents gate: A->B->A fetches fresh" in CASES
+
+
+    def test_host_prefix_and_global_route(self):
+        # old#32 must not collapse to #32; global history
+        # shows actual parent -> child, never 当前会话.
+        assert "pane.prefix" in AGENTS
+        assert "当前会话" not in AGENTS
+        assert "parentLabel" in AGENTS and "childLabel" in AGENTS
+        assert "normalizedRef" in LOGIC
+        assert "agents: host prefix preserved old#32" in CASES
+        assert "agents: global history shows parent -> child" in CASES
+
+
+    def test_open_peer_chat_forces_chat_mode(self):
+        # 打开对方 Chat lands in Chat even if the peer's
+        # saved mode is Terminal, without rewriting it.
+        assert "switchTo(pane, forceChat: true)" in ROOTVIEW
+        assert "func switchTo(_ pane: Pane, forceChat: Bool = false)" in ROOTVIEW
+        assert "tab = forceChat ? .chat : Self.defaultTab(for: pane)" in ROOTVIEW
+
+
+    def test_swift_cases_wired_into_harness(self):
+        for path in ("tests/test_ios_focus_logic.py",
+                     "tests/test_ios_debug_server.py",
+                     ".github/workflows/ios.yml"):
+            assert "AgentsLogic.swift" in (ROOT / path).read_text(), path
 
 
     def test_inline_expand_and_event_detail(self):
