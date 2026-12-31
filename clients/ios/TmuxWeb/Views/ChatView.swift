@@ -856,9 +856,11 @@ struct ChatView: View {
         }
     }
 
-    var body: some View {
-        PerfProbe.body("chat")
-        return ScrollViewReader { proxy in
+    /// Scroll content split from `body` modifier chain:
+    /// one expression for both exceeded the compiler
+    /// type-check budget.
+    private var chatScroll: some View {
+        ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
                 GeometryReader { geo in
@@ -974,7 +976,12 @@ struct ChatView: View {
                     }
                 }
                 .task { await blankWatchdog(proxy: proxy) }
-                .onReceive(NotificationCenter.default.publisher(
+            }
+
+    var body: some View {
+        PerfProbe.body("chat")
+        return chatScroll
+        .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillShowNotification)) { note in
                     let h = (note.userInfo?[
                         UIResponder.keyboardFrameEndUserInfoKey]
