@@ -256,11 +256,15 @@ private struct RoomPickedFile: Transferable, Sendable {
                            importing: { received in
             RoomPickedFile(imported: try RoomTempFiles
                 .importFile(received.file))
+        }, exporting: { picked in
+            SentTransferredFile(picked.imported.fileURL)
         })
         FileRepresentation(contentType: .image,
                            importing: { received in
             RoomPickedFile(imported: try RoomTempFiles
                 .importFile(received.file))
+        }, exporting: { picked in
+            SentTransferredFile(picked.imported.fileURL)
         })
     }
 }
