@@ -1,11 +1,7 @@
 # 聊天室（chat rooms）
 
-服务端持有名册、消息日志与投递队列；主 bot 只负责编排。成员之间靠服务端推送的
-类型化信封互相感知，回复只能走显式的 `room_send`——服务端不扫描 pane 里的标记，
-成员不回就是不回，不会自己循环起来。
-
-目标版本 0.226.0（tabs 之后），分两个 stacked PR：PR1 是本文的
-storage/REST/MCP/delivery；版本号与 CHANGELOG 留 release PR。
+服务端保存名册、消息和投递队列。主 Bot 负责编排。接到唤醒的成员按序号读取消息，
+需要回话时显式调用 `room_send`。服务端不会把终端输出当成房间回复。
 
 ## Phase 1 范围与信任模型
 
@@ -173,14 +169,32 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
   `has_more`/`next_before`/`last_seq`），`seqs=1,2,3` 定点重读
   （投递状态刷新，与读 cursor 独立）。`room_read` 同参数。
 
-## 信封
+## 收到唤醒后如何接单
 
+例如房间里的 %4 提到了 %5。%5 在终端看到以下单行提示。
+
+```text
+[TMUXWEB_ROOM room=room_ab12cd34ef56 you=%5 roster=v3] [seq=7 sender_ref=%4 mentions=%5] room_members(room=room_ab12cd34ef56) for roster. room_read(room=room_ab12cd34ef56,seqs=[7],start=true) to accept and fetch once. Deduplicate by room+seq. Reply only via room_send, mentions=[sender_ref] wakes, no mentions = silent note, @all owner/coordinator only. Skip unnecessary replies.
 ```
-[成员名册 v3: #1 codex[%4](owner), #2 claude[%5], #3 kimi[%6](observer)]
-[积压 2 条聊天室消息合并投递，按 seq 顺序]
-[TMUXWEB_ROOM room=room_ab12 name="brainstorm" seq=7 from=#1 codex sender_ref=%4 mentions=#2 claude reply_to=-]
-正文……
-[回复请用 room_send(room=room_ab12, mentions=[sender_ref]) 唤醒对方；无 mentions 只是静默 note，不唤醒任何人；无补充不要回复]
+
+查看任务时调用 `room_read`，传入以下参数。
+
+```json
+{"room":"room_ab12cd34ef56","seqs":[7]}
+```
+
+确认开始处理时，在同一次读取中附带 `start`。若只需了解进度，省略该字段。
+不同房间可能有相同序号，客户端必须用房间编号和序号一起去重。
+
+```json
+{"room":"room_ab12cd34ef56","seqs":[7],"start":true}
+```
+
+需要通知原发送者时，调用 `room_send`，在 `mentions` 中写入它的成员编号。
+仅指定 `reply_to` 会保留回复关系，但不会唤醒成员。
+
+```json
+{"room":"room_ab12cd34ef56","text":"已检查构建记录。","reply_to":7,"mentions":["%4"],"client_msg_id":"review-7-v1"}
 ```
 
 ## 防循环与成本（硬上限，settings 只能调小）

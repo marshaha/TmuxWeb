@@ -238,6 +238,26 @@ class RoomStoreTests(unittest.TestCase):
         self.assertIn("mentions=[sender_ref]", text)
         self.assertNotRegex(text, r"twroom_[0-9a-f]{64}")  # no secret in envelope
 
+    def test_documented_pointer_and_tool_arguments(self):
+        from pathlib import Path
+        import re
+        doc = (Path(__file__).resolve().parents[1] / "docs/chat-rooms.md").read_text(encoding="utf-8")
+        rid = "room_ab12cd34ef56"
+        wake = rooms.envelope(
+            {"id": rid, "roster_version": 3},
+            {"member_ref": "%5", "state": "joined"}, [],
+            [{"seq": 7, "sender_ref": "%4", "mentions": ["%5"]}])
+        self.assertIn(wake, doc)
+        examples = re.findall(r"`{3}json\n([^\n]+)\n`{3}", doc.split(wake)[1])
+        self.assertGreaterEqual(len(examples), 3)
+        schemas = {tool["name"]: tool["inputSchema"] for tool in mcp_relay.grant_tool_schemas()}
+        for tool, example in zip(["room_read", "room_read", "room_send"], examples):
+            args = json.loads(example)
+            self.assertEqual(args["room"], rid)
+            self.assertTrue(set(schemas[tool]["required"]) <= args.keys())
+            self.assertTrue(args.keys() <= schemas[tool]["properties"].keys())
+        self.assertIn("idempotency_key", schemas["create_session"]["required"])
+
     def test_pointer_audience_and_conflicting_idempotency(self):
         rid = self.make_room(members=[PEER, THIRD])
         secret = "private" + "x" * 19993
