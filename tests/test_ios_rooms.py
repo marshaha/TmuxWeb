@@ -150,6 +150,12 @@ class RoomAPISurfaceTest(unittest.TestCase):
                        '/deliveries/\\(seq)"',
                        '"/\\(roomSegment(memberRef))/resolve"',
                        '"/api/rooms/\\(roomSegment(id))/grants"',
+                       '"/api/rooms/\\(roomSegment(id))/access"',
+                       '"/api/rooms/\\(roomSegment(id))/uploads/\\(uploadToken)"',
+                       '"/api/rooms/\\(roomSegment(id))/files"',
+                       '"/api/rooms/\\(roomSegment(id))/avatar"',
+                       '"active_only"', '"replace"', '"file_ids"',
+                       '"offset"', '"total"', '"download"',
                        '"after_seq"', '"limit"',
                        '"client_msg_id"', '"mentions"',
                        '"reply_to"', '"target"',
@@ -169,7 +175,11 @@ class RoomAPISurfaceTest(unittest.TestCase):
                        "func createRoomHarness(",
                        "func pauseRoom(",
                        "func resolveRoomDelivery(",
-                       "func issueRoomGrant(",
+                       "func updateRoomAccess(",
+                       "func uploadRoomFile(",
+                       "func roomFileData(",
+                       "func downloadRoomFile(",
+                       "func setRoomAvatar(",
                        "func roomGrants(",
                        "func revokeRoomGrant(",
                        "func setRoomMemberRole(",
@@ -210,7 +220,16 @@ class RoomViewTest(unittest.TestCase):
                        "unsettledSeqs",
                        "RoomDraftStore",
                        "setRoomMemberRole",
-                       "selectGrantTarget",
+                       "selectAccessTarget",
+                       "grantAccess",
+                       "updateAccess",
+                       "uploadRoomFile",
+                       "translateRoom",
+                       "AvatarPickerView",
+                       "聊天室附件目录",
+                       "重新检查",
+                       "去授权",
+                       "打开 Chat",
                        "create_harness",
                        "idempotencyKey",
                        "confirmationDialog",
@@ -226,9 +245,8 @@ class RoomViewTest(unittest.TestCase):
                        # explicit-mention composer.
                        "pausedBanner", "setPaused(false)",
                        "agentPaused", "deliveryLabel",
-                       "onResolve", "issueRoomGrant",
+                       "onResolve", "updateRoomAccess",
                        "roomGrants", "revokeRoomGrant",
-                       "TMUXWEB_ROOM_GRANT",
                        "@成员唤醒，无 @ 为静默记录",
                        "@all", "room.caps"):
             self.assertIn(marker, src, marker)
@@ -250,6 +268,33 @@ class RoomViewTest(unittest.TestCase):
         # Merge-nil means no @State write on an idle poll.
         self.assertIn("if let merged = RoomLogic.mergeMessages(",
                       src)
+
+
+class ManagedAccessAndAlignTest(unittest.TestCase):
+    def test_no_manual_grant_or_token_surface(self):
+        for path in (ROOM_API, ROOM_VIEW, ROOM_LOGIC):
+            src = read(path)
+            self.assertNotIn("issueRoomGrant", src, str(path))
+            self.assertNotIn("TMUXWEB_ROOM_GRANT", src, str(path))
+            self.assertNotIn("issuedToken", src, str(path))
+        # The only /grants POST spelling left would be the
+        # manual legacy route; managed access is /access.
+        self.assertNotIn('"/grants",\n            method: "POST"',
+                         read(ROOM_API))
+
+    def test_bot_avatar_and_room_translation(self):
+        bots_api = read(IOS / "APIClient+Bots.swift")
+        self.assertIn("func setBotAvatar(", bots_api)
+        self.assertIn("/bots/", bots_api)
+        self.assertIn("/avatar", bots_api)
+        bots_view = read(IOS / "Views/BotsView.swift")
+        self.assertIn("struct AvatarPickerView", bots_view)
+        self.assertIn("setBotAvatar", bots_view)
+        store = read(IOS / "TranslationStore.swift")
+        self.assertIn("func translateRoom(", store)
+        self.assertIn('"room:\\(roomId)"', store)
+        root = read(ROOT_VIEW)
+        self.assertIn("onOpenMemberChat", root)
 
 
 class Phase1CandidatesTest(unittest.TestCase):

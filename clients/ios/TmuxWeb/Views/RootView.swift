@@ -1095,6 +1095,9 @@ struct MainTabView: View {
                                  currentRoom = nil
                                  lastSurfaceKind = "pane"
                                  setSidebar(true)
+                             },
+                             onOpenMemberChat: { paneId in
+                                 open(paneId, fromRoomId: room.id)
                              })
                     .id(room.id)
             } else {
@@ -1459,10 +1462,19 @@ struct MainTabView: View {
         }
     }
 
-    private func open(_ paneId: String) {
+    /// Open a pane by id on the canvas: select() clears any
+    /// room/chat surface. fromRoomId (chatroom member tap)
+    /// guards the async fetch — if the user already left
+    /// that room, the late completion must not yank them
+    /// into the member pane.
+    private func open(_ paneId: String, fromRoomId: String? = nil) {
         Task {
-            if let hosts = try? await client.hosts(refresh: false),
-               let pane = hosts.flatMap({ $0.panes ?? [] }).first(where: { $0.id == paneId }) {
+            let hosts = try? await client.hosts(refresh: false)
+            if let fromRoomId, currentRoom?.id != fromRoomId {
+                return
+            }
+            if let pane = hosts?.flatMap({ $0.panes ?? [] })
+                .first(where: { $0.id == paneId }) {
                 select(pane)
             } else {
                 select(Pane(id: paneId))
@@ -2393,6 +2405,10 @@ struct PaneListView: View {
                          onRoomGone: {
                              openedRoom = nil
                              Task { await loadRooms() }
+                         },
+                         onOpenMemberChat: { paneId in
+                             openPaneById(paneId)
+                             openedRoom = nil
                          })
                 .id(room.id)
         }
@@ -3295,8 +3311,8 @@ struct PaneListView: View {
                 && !known.contains(key) {
                 groups.append((host: host, group: BotGroup(
                     botId: info.id, label: info.displayName,
-                    agent: info.agent, panes: [],
-                    needsCount: 0, busyCount: 0)))
+                    agent: info.agent, avatar: info.avatar,
+                    panes: [], needsCount: 0, busyCount: 0)))
             }
         }
     }
@@ -3865,6 +3881,9 @@ struct PaneListView: View {
         /// falls back to provider, never the raw bot-xxx session.
         var label: String
         var agent: String?
+        /// Preset avatar id from the bot catalog; nil/empty
+        /// renders the label initial.
+        var avatar: String? = nil
         var panes: [Pane]
         var needsCount: Int
         var busyCount: Int
@@ -3897,19 +3916,26 @@ struct PaneListView: View {
                 botId: botId,
                 label: info?.displayName ?? fallback ?? "Bot",
                 agent: info?.agent ?? fallback,
+                avatar: info?.avatar,
                 panes: rows,
                 needsCount: rows.filter { statuses[$0.id]?.needsInput == true }.count,
                 busyCount: rows.filter { statuses[$0.id]?.isBusy == true }.count)
         }
     }
 
-    /// Web bot avatar: first character on a hue derived from
-    /// host/botId (same hash as sidebar-bots.js).
+    /// Web bot avatar: preset emoji when set, else the first
+    /// character, on a hue derived from host/botId (same
+    /// hash as sidebar-bots.js).
     private func botAvatar(host: Host, group: BotGroup) -> some View {
         let seed = host.id + "/" + group.botId
         let hue = seed.unicodeScalars.reduce(0) { ($0 * 31 + Int($1.value)) % 360 }
-        return Text(String(group.label.prefix(1)))
-            .font(.subheadline.weight(.medium))
+        let isPreset = RoomLogic.avatarPresets.contains {
+            $0.id == group.avatar
+        }
+        return Text(RoomLogic.avatarIcon(group.avatar,
+                                         fallbackName: group.label))
+            .font(isPreset ? .system(size: 20)
+                           : .subheadline.weight(.medium))
             .foregroundStyle(.white)
             .frame(width: 36, height: 36)
             .background(Color(hue: Double(hue) / 360, saturation: 0.26,
