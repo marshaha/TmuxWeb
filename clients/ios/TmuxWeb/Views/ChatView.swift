@@ -265,6 +265,9 @@ struct ChatView: View {
     /// Local optimistic bubbles merged with this pane's
     /// direct-translate bubbles in submission order (web's
     /// single pendingMessages map). Both lists are tiny.
+    private var directBubbleCount: Int {
+        directStore.bubblesByPane[pane.id]?.count ?? 0
+    }
     private var displayedOptimistic: [OptimisticMessage] {
         let direct = directStore.bubbles(paneId: pane.id)
         if direct.isEmpty { return optimistic }
@@ -797,10 +800,12 @@ struct ChatView: View {
                         // Combined visible rows (timeline +
                         // ledger + unplaced + pending) stay
                         // within RelayTimeline.visibleLimit.
-                        let pendingRows = Array(
+                        let pendingRows: [OptimisticMessage] = Array(
                             displayedOptimistic.suffix(
                                 RelayTimeline.visibleLimit))
-                        let relayMerged = RelayTimeline.merge(
+                        let relayMerged: (items: [ChatTimelineItem],
+                                          unplaced: [RelayCall])
+                            = RelayTimeline.merge(
                             messages: displayedMessages,
                             history: relayCalls, outbound: outboundCalls,
                             pendingCount: pendingRows.count)
@@ -1101,7 +1106,7 @@ struct ChatView: View {
                     unseenCount = 0
                     if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
-                .onChange(of: directStore.bubblesByPane[pane.id]?.count ?? 0) {
+                .onChange(of: directBubbleCount) {
                     pinnedToBottom = true
                     atBottom = true
                     unseenCount = 0
