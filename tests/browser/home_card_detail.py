@@ -101,6 +101,34 @@ def main():
                 expect(page.locator('#cards details')).to_have_count(2)
                 expect(project_el.locator("progress")).to_have_attribute("value","2")
                 expect(project_el.locator("summary")).to_contain_text("下一步 · 真机测试")
+                # Exercise the shipped styles together, including theme.css loaded after Home.
+                page.emulate_media(reduced_motion="reduce")
+                for theme in ("claude", "night"):
+                    page.evaluate("""theme => {
+                        const root = document.documentElement;
+                        root.removeAttribute("data-orca");
+                        root.dataset.theme = theme;
+                    }""", theme)
+                    favorite = page.locator("#favorites .card").first
+                    favorite.hover()
+                    styles = page.evaluate("""() => {
+                        const style = selector => getComputedStyle(document.querySelector(selector));
+                        const top = style("header.top"), card = style("#favorites .card");
+                        return [top.backdropFilter, top.backgroundColor, top.gap, card.transform,
+                            card.boxShadow, card.padding, card.borderRadius, style("#cards details").borderRadius,
+                            style("#favorites .state.busy i").animationName, card.transitionDuration];
+                    }""")
+                    assert styles[0] == "none" and styles[1].startswith("rgb("), (theme, styles)
+                    if width == 390:
+                        assert styles[2] == "7px", styles
+                    assert styles[3:] == ["none", "none", "11px 12px", "10px", "10px", "none", "0s"], styles
+                    search = page.locator("header.top .search")
+                    before = search.evaluate("e=>getComputedStyle(e).borderColor")
+                    page.locator("#q").focus()
+                    expect(page.locator("#hover-preview")).to_be_hidden()
+                    assert search.evaluate("e=>getComputedStyle(e).borderColor") != before
+                    page.locator("#q").blur()
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 page.locator("#home-calls summary").click()
                 expect(page.locator("#call-rows")).to_contain_text("助手 → #24")
                 page.locator("#call-filter").select_option("%4")
