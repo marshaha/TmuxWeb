@@ -197,16 +197,19 @@ def main():
                 page.go_back()
                 expect(sent).to_be_in_viewport()
                 assert page.evaluate('window.originalChatDocument===true')
-                if width==390:
-                    historical=False
-                    unplaced=True
-                    sent.locator('a').click()
-                    expect(anchor).to_be_in_viewport()
-                    back.click()
-                    fallback=page.locator('#relay-receipts [data-call-id="abc123def456"]')
-                    expect(fallback).to_be_focused()
-                    expect(fallback).to_be_in_viewport()
-                    expect(page.locator('.composer')).to_be_visible()
+                # Compaction can leave the original send outside the readable
+                # transcript. The return link must still focus the exact receipt.
+                historical=False
+                unplaced=True
+                sent.locator('a').click()
+                expect(anchor).to_be_in_viewport()
+                back.click()
+                fallback=page.locator('#relay-receipts [data-call-id="abc123def456"]')
+                expect(fallback).to_be_focused()
+                expect(fallback).to_be_in_viewport()
+                expect(page.locator('.composer')).to_be_visible()
+                expect(page.locator('[data-call-id="abc123def456"]')).to_have_count(1)
+                expect(fallback).to_contain_text("已定位发送回执")
                 if page.locator('#menu').is_visible() and not page.locator('#sidebar.open').count():
                     page.locator('#menu').click()
                 page.get_by_role('button',name='主机',exact=True).click()
@@ -257,6 +260,11 @@ def main():
                 click(ungrouped.locator('summary > span'))
                 expect(ungrouped.locator('[data-remove-member]')).to_have_count(0)
                 assign=ungrouped.get_by_role('button',name='为 #125 选择项目')
+                # The 46 local rows precede the remote pane. Page through the
+                # bounded directory just as the user would on a large host.
+                expect(assign).to_have_count(0)
+                click(ungrouped.get_by_role('button',name='下一页',exact=True))
+                expect(assign).to_be_visible()
                 click(assign)
                 editor.get_by_label(shared,exact=True).check()
                 click(editor.get_by_role('button',name='取消'))

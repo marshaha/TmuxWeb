@@ -26,7 +26,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -72,7 +72,10 @@ def receipt_updates(rows, turns):
         matches = []
         rows_for_turn = by_text.get(("message", text), [])
         if text.startswith("[TMUXWEB_RELAY"):
-            rows_for_turn = rows_for_turn + by_text.get(("ask", wire_hash(text)), [])
+            # Turn text arrives stripped with CRLF normalized, so this is
+            # wire_hash(text) without re-stripping a long envelope.
+            rows_for_turn = rows_for_turn + by_text.get(
+                ("ask", hashlib.sha256(text.encode()).hexdigest()), [])
         for row in rows_for_turn:
             # Some harnesses record only whole seconds.
             earliest = int(row["created"]) if ts.is_integer() else row["created"]
@@ -173,6 +176,10 @@ class AgentCallStore:
     def __init__(self, path: str = ""):
         self.path = path or os.environ.get("TMUX_WEB_CALLS_DB") or "agent_calls.db"
         self._lock = threading.RLock()
+        # Only cache verified relay envelopes. Plain messages already have
+        # the original question available for an exact comparison.
+        self._receipt_verified: OrderedDict = OrderedDict()
+        self._receipt_verified_chars = 0
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         with self._lock:
@@ -220,6 +227,24 @@ class AgentCallStore:
                      NEW.receipt_session IS NOT OLD.receipt_session OR NEW.receipt_message IS NOT OLD.receipt_message OR
                      NEW.received_at!=OLD.received_at OR NEW.progress!=OLD.progress
                 BEGIN UPDATE calls SET receipt_changed=CAST(strftime('%s','now') AS REAL) WHERE id=NEW.id; END""")
+            # Cover direct SQL writers (relay_jobs) in the same transaction.
+            # Neither trigger watches history_version, so the update cannot recurse.
+            if "history_version" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE calls ADD COLUMN history_version INTEGER NOT NULL DEFAULT 0")
+            watched = ("parent", "child", "question", "source", "created", "status",
+                       "progress", "received_at", "task_stage", "return_state",
+                       "return_session", "wire_hash")
+            changed = " OR ".join(f"NEW.{field} IS NOT OLD.{field}" for field in watched)
+            self._connection.execute(
+                f"CREATE TRIGGER IF NOT EXISTS calls_history_update "
+                f"AFTER UPDATE OF {','.join(watched)} ON calls WHEN {changed} "
+                f"BEGIN UPDATE calls SET history_version=history_version+1 "
+                f"WHERE id=NEW.id; END")
+            # Keep unrelated calls and long relay hashes out of the polling index.
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS calls_history ON calls(parent, created DESC, "
+                "id DESC, return_session, history_version) WHERE source='message' OR wire_hash!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_returns ON calls(return_state, created) WHERE return_state!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_tasks ON calls(created DESC) WHERE task_stage!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_reviews ON calls(task_stage) WHERE task_stage='review'")
@@ -288,9 +313,22 @@ class AgentCallStore:
                                      (stage, call_id, stage))
 
     def outbound(self, parent, limit=8):
+        # Only the columns as_dict() reads, with the wide text fields cut to
+        # the preview length in SQL (substr counts characters, like the
+        # Python slices in as_dict) instead of hauling full question, reply
+        # and task_result bodies out of the row on every status poll.
+        # return_session / wire_hash are only tested for truthiness there.
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM calls WHERE parent=? AND created>=? AND return_state != 'received' "
+                "SELECT id, parent, child, status, source, created, finished, error, "
+                "progress, deadline, received_at, task_stage, return_state, "
+                "CASE WHEN source IN ('file_read','file_write') THEN question "
+                "ELSE substr(question,1,280) END AS question, "
+                "substr(reply,1,280) AS reply, substr(task_result,1,280) AS task_result, "
+                "(return_session!='') AS return_session, (wire_hash!='') AS wire_hash, "
+                "'' AS receipt_session, '' AS receipt_message, "
+                "'' AS reply_message, '' AS reply_digest "
+                "FROM calls WHERE parent=? AND created>=? AND return_state != 'received' "
                 "ORDER BY created DESC LIMIT ?",
                 (parent, time.time()-86400, limit)).fetchall()
         return [self._call(row).as_dict() for row in rows]
@@ -300,25 +338,34 @@ class AgentCallStore:
         # Unbound legacy calls require a timestamp in the visible conversation.
         # Explicitly bound calls may precede its first native message.
         lower = first if first else float("inf")
+        window = ("SELECT id, created, history_version FROM calls "
+                  "WHERE parent=? AND (source='message' OR wire_hash!='') "
+                  "AND ((return_session=? AND created>=?) OR (return_session='' AND created>=?)) "
+                  "ORDER BY created DESC, id DESC LIMIT 500")
+        args = (parent, session, lower if has_more else 0, lower)
         with self._lock:
-            rows = self._connection.execute("""
-                SELECT id, created, status, progress, received_at, task_stage, return_state
-                FROM calls WHERE parent=? AND (source='message' OR wire_hash!='')
-                AND ((return_session=? AND created>=?) OR (return_session='' AND created>=?))
-                ORDER BY created DESC, id DESC LIMIT 500""",
-                (parent, session, lower if has_more else 0, lower)).fetchall()
-            digest = hashlib.sha256(json.dumps([tuple(row) for row in rows]).encode()).hexdigest()[:24]
-            if digest == revision:
-                return {"revision":digest}
-            calls = []
-            if rows:
-                ids = [row["id"] for row in rows]
-                marks = ",".join("?" for _ in ids)
-                calls = [dict(row) for row in self._connection.execute(f"""
-                    SELECT id, parent, child, created, question, status, progress, received_at,
-                           task_stage, return_state, source, (wire_hash!='' AND task_stage='') AS relay_ask
-                    FROM calls WHERE id IN ({marks}) ORDER BY created,id""", ids)]
-            return {"revision":digest, "calls":calls}
+            # The Python lock only protects this connection. Keep both SELECTs
+            # on one WAL snapshot even if another worker rebinds a conversation.
+            db = self._connection
+            db.execute("SAVEPOINT sender_history")
+            try:
+                # IDs track membership and order, versions catch in-place changes.
+                key = db.execute(
+                    f"SELECT group_concat(id || ':' || history_version, '|') FROM ({window})",
+                    args).fetchone()[0]
+                digest = hashlib.sha256(json.dumps(
+                    [parent, session, first, bool(has_more), key]).encode()).hexdigest()[:24]
+                if digest == revision:
+                    return {"revision": digest}
+                calls = []
+                if key:
+                    calls = [dict(row) for row in db.execute(f"""
+                        SELECT id, parent, child, created, question, status, progress, received_at,
+                               task_stage, return_state, source, (wire_hash!='' AND task_stage='') AS relay_ask
+                        FROM calls WHERE id IN (SELECT id FROM ({window})) ORDER BY created,id""", args)]
+                return {"revision": digest, "calls": calls}
+            finally:
+                db.execute("RELEASE sender_history")
 
     def unsettled_for(self, pane: str) -> bool:
         """Only sleep eligibility expires. Never mark a task completed or acknowledge it.
@@ -366,29 +413,55 @@ class AgentCallStore:
                     "SELECT 1 FROM calls WHERE child=? AND ((source='message' AND parent!='') OR wire_hash!='') LIMIT 1",
                     (child,)).fetchone():
                 return {}
+        # Keep turn text raw here: already-verified turns are recognized by
+        # exact text comparison, so only new or changed tail turns are
+        # stripped and hashed below.
         turns = {}
         for message in transcript.get("messages") or ():
             if message.get("role") != "user" or message.get("id") is None:
                 continue
             ts = message_time(message.get("timestamp"))
             if ts is not None:
-                text = str(message.get("text") or "").strip().replace("\r\n", "\n")
-                turns[str(message["id"])] = (text, ts)
+                turns[str(message["id"])] = (str(message.get("text") or ""), ts)
         if not turns:
             return {}
         slots = ",".join("?" for _ in turns)
-        lookup = ("SELECT receipt_message, question, wire_hash, source, status, progress, deadline, received_at, parent, child, id, task_stage, substr(task_result,1,280) AS task_result FROM calls "
+        # question is only compared for rows without a wire_hash; do not
+        # haul the full envelope text out for relay asks.
+        lookup = ("SELECT receipt_message, CASE WHEN wire_hash!='' THEN '' ELSE question END AS question, wire_hash, source, status, progress, deadline, received_at, parent, child, id, task_stage, substr(task_result,1,280) AS task_result FROM calls "
                   f"WHERE child=? AND receipt_session=? AND received_at>0 AND receipt_message IN ({slots})")
         keys = (child, session, *turns)
+
+        def verified(row, mid, raw):
+            if not row["wire_hash"]:
+                return (raw == row["question"] or
+                        raw.strip().replace("\r\n", "\n") == row["question"].strip().replace("\r\n", "\n"))
+            # A reused ordinal with a different timestamp, body, call or wire
+            # hash must never inherit an earlier verified receipt.
+            key = (child, session, mid)
+            entry = (row["id"], row["wire_hash"], raw)
+            cache = self._receipt_verified
+            if cache.get(key) == entry:
+                cache.move_to_end(key)
+                return True
+            if wire_hash(raw) != row["wire_hash"]:
+                return False
+            if key in cache:
+                self._receipt_verified_chars -= len(cache.pop(key)[2])
+            cache[key] = entry
+            self._receipt_verified_chars += len(raw)
+            while len(cache) > 4096 or self._receipt_verified_chars > 4_000_000:
+                _, evicted = cache.popitem(last=False)
+                self._receipt_verified_chars -= len(evicted[2])
+            return True
 
         def linked():
             result = {}
             for row in self._connection.execute(lookup, keys):
                 mid = row["receipt_message"]
                 # Some legacy adapters generate IDs from a row's position in the page.
-                text, ts = turns[mid]
-                same = wire_hash(text) == row["wire_hash"] if row["wire_hash"] else text == row["question"].strip().replace("\r\n", "\n")
-                if ts == row["received_at"] and same:
+                raw, ts = turns[mid]
+                if ts == row["received_at"] and verified(row, mid, raw):
                     result[mid] = {"parent": row["parent"], "child": row["child"], "id": row["id"]}
                     if row["wire_hash"] and not row["task_stage"]:
                         status = row["status"]
@@ -403,16 +476,19 @@ class AgentCallStore:
             existing = linked()
             if known_only:
                 return existing
-            fresh = {mid: turn for mid, turn in turns.items() if mid not in existing}
-            if not fresh:
+            times = [ts for mid, (_, ts) in turns.items() if mid not in existing]
+            if not times:
                 return existing
-            times = [ts for _, ts in fresh.values()]
             rows = self._connection.execute(
-                "SELECT id, question, created, wire_hash FROM calls WHERE child=? AND "
+                "SELECT id, CASE WHEN wire_hash!='' THEN '' ELSE question END AS question, "
+                "created, wire_hash FROM calls WHERE child=? AND "
                 "((source='message' AND parent!='' AND progress='submitted') OR wire_hash!='') AND received_at=0 AND created BETWEEN ? AND ? LIMIT 513",
                 (child, min(times)-RECEIPT_WINDOW, max(times)+1)).fetchall()
             if not rows or len(rows) > 512:
                 return existing
+            # Avoid normalizing the whole transcript when there is no pending call.
+            fresh = {mid: (raw.strip().replace("\r\n", "\n"), ts)
+                     for mid, (raw, ts) in turns.items() if mid not in existing}
             changes = [(session, mid, ts, call_id) for mid, ts, call_id in receipt_updates(rows, fresh)]
             if not changes:
                 return existing
@@ -658,6 +734,8 @@ class AgentCallStore:
 
     def close(self) -> None:
         with self._lock:
+            self._receipt_verified.clear()
+            self._receipt_verified_chars = 0
             self._connection.close()
 
     @staticmethod

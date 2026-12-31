@@ -1680,12 +1680,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(view!==relayView || state.selected!==view.pane || state.mode!=='chat')return;
       if(result.notice || result.session_id!==state.transcriptSession){
         if(result.notice && view.side==='sent' && result.call?.id===view.id && result.call.parent===view.pane){
+          // A history poll may have placed the sender while context was loading.
+          const placed=state.renderedMessages.get('relay:'+view.id)?.node;
+          if(placed){focusRelay(view,placed);return;}
           view.outbound=result.call;
           const box=$('relay-receipts');
-    outboundSnapshot={pane:state.selected,calls,panes,at:observedAt};
-    const historyIds=new Set(senderLedger?.pane===state.selected && senderLedger.session===state.transcriptSession
-      && !relayView?.history ? senderLedger.calls.map(call=>call.id) : []);
-    calls=calls.filter(call=>!historyIds.has(call.id));
           let receipt=box.querySelector('[data-call-id="'+view.id+'"]');
           if(!receipt){
             const later=[...box.children].find(card=>Number(card.dataset.sentAt)>sentAt(result.call));
@@ -1753,7 +1752,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const shownFrom=messageDate(state.transcriptMessages.find(m=>m.timestamp)?.timestamp)?.getTime()/1000 || 0;
     const owed=call=>['waiting','ready','sending'].includes(call.return_state) || ['assigned','working'].includes(call.task_stage);
     if(shownFrom)calls=calls.filter(call=>call.created>=shownFrom || owed(call));
-    if(relayView?.outbound && !calls.some(call=>call.id===relayView.id))calls=[...calls,relayView.outbound];
+    if(relayView?.outbound && !state.renderedMessages?.has('relay:'+relayView.id) && !calls.some(call=>call.id===relayView.id))calls=[...calls,relayView.outbound];
     const current=relayView?.sender && calls.find(call=>call.id===relayView.id);
     if(current && (current.received_at!==relayView.call.received_at || current.status!==relayView.call.status || current.return_state!==relayView.call.return_state || current.task_stage!==relayView.call.task_stage)){
       relayView.call={...relayView.call,...current};
@@ -5423,9 +5422,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(steps)syncStepActivity(agentWorking());
     host.classList.add('active');$('message-shell').hidden=true;
     if(changed){enhancePathsLazy(host,true);if(PERF_MODE)watchVisibility(host);clientTrace(messages,'update');}
-    if(relayView?.sender && state.renderedMessages.has(relayView.sender.id)){
+    if(relayView?.side==='sent' && (relayView.sender || relayView.outbound)){
+      const placed=state.renderedMessages.get('relay:'+relayView.id)?.node;
       const box=$('relay-receipts'),duplicate=box.querySelector('[data-call-id="'+relayView.id+'"]');
-      if(duplicate){duplicate.remove();delete box.dataset.sig;box.hidden=!box.childElementCount;}
+      if(placed && duplicate){
+        if(document.activeElement===duplicate)focusRelay(relayView,placed);
+        duplicate.remove();delete box.dataset.sig;box.hidden=!box.childElementCount;
+      }
     }
     locateRelay();
   }
