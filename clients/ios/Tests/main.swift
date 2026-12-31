@@ -1612,6 +1612,18 @@ check(gate.enter("acctB|pane1|session2")
       "relay: account/pane change invalidates")
 
 
+// Tail switch: entry limit 40, explicit steps, cap, seed has_more.
+check(TailSwitchLogic.initialLimit == 40, "tail: initial 40")
+check(TailSwitchLogic.nextLimit(after: 40) == 80
+      && TailSwitchLogic.nextLimit(after: 80) == 160
+      && TailSwitchLogic.nextLimit(after: 160) == 320
+      && TailSwitchLogic.nextLimit(after: 320) == 500
+      && TailSwitchLogic.nextLimit(after: 500) == nil,
+      "tail: explicit steps to cap")
+check(TailSwitchLogic.seedHasMore(serverHasMore: false, total: 200, kept: 40)
+      && !TailSwitchLogic.seedHasMore(serverHasMore: false, total: 40, kept: 40),
+      "tail: truncated seed has earlier")
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

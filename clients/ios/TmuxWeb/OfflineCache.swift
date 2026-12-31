@@ -194,8 +194,11 @@ enum OfflineCache {
             if let v = m.failed { row["failed"] = v }
             return row
         }
-        var object: [String: Any] = ["messages": rows,
-                                     "has_more": hasMore]
+        var object: [String: Any] = [
+            "messages": rows,
+            "has_more": TailSwitchLogic.seedHasMore(
+                serverHasMore: hasMore, total: messages.count,
+                kept: tail.count)]
         if let provider { object["provider"] = provider }
         if let model { object["model"] = model }
         if let data = try? JSONSerialization.data(
@@ -216,6 +219,7 @@ enum OfflineCache {
         if let messages = object["messages"] as? [Any],
            messages.count > transcriptMessageLimit {
             object["messages"] = Array(messages.suffix(transcriptMessageLimit))
+            object["has_more"] = true
         }
         object.removeValue(forKey: "signature")
         object.removeValue(forKey: "unchanged")
