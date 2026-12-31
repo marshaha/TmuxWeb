@@ -2046,6 +2046,223 @@ check(TailSwitchLogic.mergedEarlierIds(
         requestedLimit: 40) == nil,
       "tail: stale/empty/oversize page rejected")
 
+
+// #413 review items 2-4: account scope, send intent,
+// submitted-receipt tracking, attachment integrity.
+// A -> B with the same room id is a different scope; the
+// same server spelled with default port / trailing slash /
+// host case is the same scope.
+let scopeA = RoomLogic.roomScope(
+    profileId: "profile-a",
+    baseURL: URL(string: "https://Example.com:443/")!,
+    roomId: "room-1")
+check(scopeA == RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-b",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com:8443")!,
+        roomId: "room-1")
+      && scopeA != RoomLogic.roomScope(
+        profileId: "profile-a",
+        baseURL: URL(string: "https://example.com")!,
+        roomId: "room-2")
+      && RoomLogic.canonicalServer(
+        URL(string: "http://host:80/tw/")!)
+        == "http://host/tw",
+      "room scope: profile+canonical server+room isolation")
+// Delayed ACK: an attachment-only send (original draft
+// empty) must not clear a draft typed during the flight,
+// even when it reads exactly 附件； a newly selected reply
+// (revision moved, even same seq) survives too.
+let attachIntent = RoomLogic.SendIntent(
+    text: "附件", clientMsgId: "msg-1", replyToSeq: 9,
+    mentions: [], fileIds: ["0123456789abcdef0123456789abcdef"],
+    attachmentIds: [], originalDraft: "", replyRevision: 3)
+check(!attachIntent.shouldClearDraft(currentDraft: "附件")
+      && attachIntent.shouldClearDraft(currentDraft: "")
+      && !attachIntent.shouldClearDraft(currentDraft: "新草稿")
+      && attachIntent.shouldClearReply(currentSeq: 9,
+                                       currentRevision: 3)
+      && !attachIntent.shouldClearReply(currentSeq: 9,
+                                        currentRevision: 4)
+      && !attachIntent.shouldClearReply(currentSeq: 10,
+                                        currentRevision: 3)
+      && !attachIntent.shouldClearReply(currentSeq: nil,
+                                        currentRevision: 4),
+      "room intent: delayed ACK keeps new draft and reply")
+// Response-lost retry: identical fields reuse the same
+// client_msg_id; any change is a new intent.
+check(attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 9,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件2", mentions: [], replyToSeq: 9,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 10,
+        fileIds: ["0123456789abcdef0123456789abcdef"])
+      && !attachIntent.matches(
+        text: "附件", mentions: [], replyToSeq: 9,
+        fileIds: []),
+      "room intent: same-key retry only for identical intent")
+// Upload attempts: disappear/reopen mints a new attempt; a
+// stale completion cannot finish/clear the newer attempt.
+var attemptGate = RoomLogic.UploadAttemptGate()
+let uploadId = UUID()
+let attempt1 = attemptGate.begin(uploadId)!
+check(attemptGate.begin(uploadId) == nil
+      && attemptGate.isCurrent(uploadId, attempt1),
+      "room upload: one attempt per attachment")
+attemptGate.cancelAll()
+let attempt2 = attemptGate.begin(uploadId)!
+check(attempt1 != attempt2
+      && !attemptGate.finish(uploadId, attempt1)
+      && attemptGate.isCurrent(uploadId, attempt2)
+      && attemptGate.finish(uploadId, attempt2)
+      && attemptGate.activeCount == 0,
+      "room upload: stale finish never clears newer attempt")
+// Poll coalescing: overlapping send/timer polls collapse
+// into one rerun; idle finish is fully idle.
+var coalescer = RoomLogic.PollCoalescer()
+check(coalescer.begin() && !coalescer.begin()
+      && !coalescer.begin() && coalescer.finish()
+      && !coalescer.finish() && coalescer.begin()
+      && !coalescer.finish(),
+      "room poll: overlapping polls coalesce to one rerun")
+check(RoomLogic.initialLoadBackoff(attempt: 0) == 3
+      && RoomLogic.initialLoadBackoff(attempt: 1) == 6
+      && RoomLogic.initialLoadBackoff(attempt: 2) == 12
+      && RoomLogic.initialLoadBackoff(attempt: 3) == 24
+      && RoomLogic.initialLoadBackoff(attempt: 9) == 30,
+      "room load: initial retry backoff capped")
+// Submitted -> started_at without a new message or reopen:
+// the tracker dues the seq, acceptance stops tracking, and
+// an idle (fully receipted) room dues nothing.
+func submittedRow(_ seq: Int, startedAt: Double? = nil,
+                  createdAt: String? = "1700000000")
+    -> RoomMessage {
+    RoomMessage(seq: seq, createdAt: createdAt, deliveries: [
+        RoomDelivery(memberRef: "%1", state: "submitted",
+                     startedAt: startedAt)])
+}
+var tracker = RoomLogic.SubmittedReceiptTracker()
+tracker.observe([submittedRow(41)], now: 1_700_000_010)
+check(tracker.trackedSeqs == [41]
+      && tracker.dueSeqs(now: 1_700_000_010).isEmpty
+      && tracker.dueSeqs(now: 1_700_000_014) == [41],
+      "room receipt: submitted tracked, due after backoff")
+tracker.markPolled([41], now: 1_700_000_014)
+check(tracker.dueSeqs(now: 1_700_000_016).isEmpty
+      && tracker.dueSeqs(now: 1_700_000_018) == [41],
+      "room receipt: refresh backs off between polls")
+let acceptedRow = submittedRow(41, startedAt: 1_700_000_020)
+tracker.observe([acceptedRow], now: 1_700_000_020)
+check(tracker.isEmpty
+      && tracker.dueSeqs(now: 1_700_100_000).isEmpty
+      && RoomLogic.deliveryLabel(acceptedRow.deliveries)
+        == "已提交 1/1 · 已接单 1",
+      "room receipt: started_at stops tracking, label接单")
+// Old submitted rows are bounded out, capacity evicts the
+// oldest, and rows absent from a page stay tracked.
+var oldTracker = RoomLogic.SubmittedReceiptTracker()
+oldTracker.observe([submittedRow(1)], now: 1_700_000_000 + 3 * 3600)
+check(oldTracker.isEmpty,
+      "room receipt: old submitted rows not tracked")
+var capTracker = RoomLogic.SubmittedReceiptTracker()
+capTracker.observe(
+    (1...60).map {
+        submittedRow($0, createdAt: "\(1_700_000_000 + $0)")
+    }, now: 1_700_000_100)
+check(capTracker.trackedSeqs.count
+        == RoomLogic.SubmittedReceiptTracker.capacity
+      && capTracker.trackedSeqs.first == 11,
+      "room receipt: tracker capacity evicts oldest")
+capTracker.observe([roomMsg(999)], now: 1_700_000_101)
+check(capTracker.trackedSeqs.count
+        == RoomLogic.SubmittedReceiptTracker.capacity,
+      "room receipt: absent rows stay tracked")
+// Attachment integrity: valid 32-hex id + exact size +
+// matching SHA-256 only; empty/oversized import gates.
+let goodReceipt = RoomAttachment(
+    id: "0123456789abcdef0123456789abcdef", name: "a.bin",
+    size: 3, sha256: "ABCDEF")
+check(RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 3,
+        expectedSHA256: "abcdef") == .ok
+      && RoomLogic.validateReceipt(
+        RoomAttachment(id: "", size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        RoomAttachment(id: "xyz", size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdefg",
+            size: 3, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .invalidId
+      && RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 4,
+        expectedSHA256: "abcdef") == .sizeMismatch
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdef",
+            size: nil, sha256: "abcdef"),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .sizeMismatch
+      && RoomLogic.validateReceipt(
+        RoomAttachment(
+            id: "0123456789abcdef0123456789abcdef",
+            size: 3, sha256: nil),
+        expectedSize: 3, expectedSHA256: "abcdef")
+        == .missingDigest
+      && RoomLogic.validateReceipt(
+        goodReceipt, expectedSize: 3,
+        expectedSHA256: "000000") == .digestMismatch,
+      "room attachment: receipt id/size/sha all required")
+check(RoomLogic.isValidRoomFileId(
+        "0123456789ABCDEF0123456789abcdef")
+      && !RoomLogic.isValidRoomFileId("")
+      && RoomLogic.sendableFileIds(
+        ["0123456789abcdef0123456789abcdef",
+         "0123456789abcdef0123456789abcdef"])
+        == ["0123456789abcdef0123456789abcdef"]
+      && RoomLogic.sendableFileIds(["bad-id"]) == nil
+      && RoomLogic.sendableFileIds([]) == [],
+      "room attachment: invalid ids never sent, dedupe kept")
+check(RoomLogic.downloadMatchesMetadata(
+        size: 3, sha256: "abcdef", byteCount: 3,
+        digest: "ABCDEF")
+      && !RoomLogic.downloadMatchesMetadata(
+        size: 3, sha256: "abcdef", byteCount: 4,
+        digest: "abcdef")
+      && !RoomLogic.downloadMatchesMetadata(
+        size: nil, sha256: "abcdef", byteCount: 3,
+        digest: nil)
+      && RoomLogic.downloadMatchesMetadata(
+        size: nil, sha256: nil, byteCount: 3, digest: nil),
+      "room attachment: download verified vs metadata")
+check(RoomLogic.importDecision(size: 0, existingCount: 0)
+        == .ok
+      && RoomLogic.importDecision(
+        size: RoomLogic.maxUploadBytes, existingCount: 7)
+        == .ok
+      && RoomLogic.importDecision(
+        size: RoomLogic.maxUploadBytes + 1, existingCount: 0)
+        == .oversized
+      && RoomLogic.importDecision(size: 1, existingCount: 8)
+        == .tooMany
+      && RoomLogic.maxConcurrentUploads == 2,
+      "room attachment: empty ok, oversized/count gated")
+
 // 15. Collaboration panel (#224 review): safe numbers,
 //     identity/generation gate with delayed responses,
 //     host-prefix labels, global route, empty labels,

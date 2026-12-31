@@ -22,17 +22,20 @@ import UniformTypeIdentifiers
 // @State only when RoomLogic.mergeMessages says something
 // actually changed.
 
-/// Unsent composer drafts, scoped per room id: room A's
-/// draft must never surface in room B. In-memory only.
+/// Unsent composer drafts, scoped by profile + canonical
+/// server + room (RoomLogic.roomScope): the same room id
+/// under another account must never surface this draft.
+/// In-memory only.
 enum RoomDraftStore {
     @MainActor static var drafts: [String: String] = [:]
 }
 
 /// One composer attachment. The bytes live in a temp copy
-/// (bounded: at most 8 items, 32 MiB each, enforced on add);
-/// `token` is stable across retries so the server can resume
-/// from its 409 offset, and `receipt` is the wrapped upload
-/// receipt consumed by the send's file_ids.
+/// (bounded: at most 8 items, 32 MiB each, enforced on add
+/// from file metadata before any bytes are read); `token`
+/// is stable across retries so the server can resume from
+/// its 409 offset, and `receipt` is the validated wrapped
+/// upload receipt consumed by the send's file_ids.
 struct RoomPendingAttachment: Identifiable, Equatable {
     let id: UUID
     var name: String
@@ -43,7 +46,11 @@ struct RoomPendingAttachment: Identifiable, Equatable {
     var progress: Double = 0
     var error: String?
 
-    var isReady: Bool { receipt != nil }
+    var isReady: Bool {
+        receipt.map {
+            RoomLogic.isValidRoomFileId($0.id)
+        } ?? false
+    }
     var isUploading: Bool { receipt == nil && error == nil }
     var isImage: Bool {
         ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
@@ -51,20 +58,211 @@ struct RoomPendingAttachment: Identifiable, Equatable {
     }
 }
 
-/// Unsent attachments per room, like drafts: switching rooms
-/// must not leak room A's files into room B, and returning
-/// resumes the same tokens instead of re-uploading from zero.
+/// Unsent attachments per scope, like drafts: switching
+/// rooms/accounts must not leak files across scopes, and
+/// returning resumes the same tokens instead of
+/// re-uploading from zero.
 enum RoomAttachmentDraftStore {
-    @MainActor static var byRoom: [String: [RoomPendingAttachment]] = [:]
+    @MainActor static var byScope:
+        [String: [RoomPendingAttachment]] = [:]
 }
 
-struct RoomFailedSend: Equatable {
-    var text: String
-    var id: String
-    var replyTo: Int?
-    var mentions: [String]
-    var fileIds: [String]
-    var attachmentIds: [UUID]
+/// Per-scope ownership for room surfaces (#413 item 2):
+/// claims retire a previous view instance's completions,
+/// epochs invalidate store writes after discard/logout,
+/// and the outstanding send intent (with its client_msg_id)
+/// survives navigation and ambiguous failures. Discard /
+/// logout / profile removal clear drafts, intents and
+/// attachment temp files for the affected scopes.
+enum RoomScopeStore {
+    struct IntentEntry: Equatable {
+        var intent: RoomLogic.SendIntent
+        var failed: Bool
+    }
+
+    @MainActor static var claims: [String: UUID] = [:]
+    @MainActor static var epochs: [String: Int] = [:]
+    @MainActor static var intents: [String: IntentEntry] = [:]
+
+    @MainActor static func claim(_ scope: String) -> UUID {
+        let token = UUID()
+        claims[scope] = token
+        return token
+    }
+
+    @MainActor static func retire(_ scope: String,
+                                  token: UUID?) {
+        guard let token, claims[scope] == token else { return }
+        claims.removeValue(forKey: scope)
+    }
+
+    @MainActor static func isClaimCurrent(
+        _ scope: String, token: UUID?
+    ) -> Bool {
+        token != nil && claims[scope] == token
+    }
+
+    @MainActor static func epoch(_ scope: String) -> Int {
+        epochs[scope] ?? 0
+    }
+
+    @MainActor static func isEpochCurrent(
+        _ scope: String, epoch: Int
+    ) -> Bool {
+        self.epoch(scope) == epoch
+    }
+
+    /// Drop one scope entirely (room archived/deleted):
+    /// draft, intent and attachment temp files go, the
+    /// epoch bump makes any in-flight completion a no-op.
+    @MainActor static func clearScope(_ scope: String) {
+        epochs[scope] = epoch(scope) + 1
+        claims.removeValue(forKey: scope)
+        RoomDraftStore.drafts.removeValue(forKey: scope)
+        intents.removeValue(forKey: scope)
+        let items = RoomAttachmentDraftStore.byScope
+            .removeValue(forKey: scope) ?? []
+        for item in items {
+            try? FileManager.default.removeItem(
+                at: item.fileURL)
+        }
+    }
+
+    @MainActor static func clearProfile(_ profileId: String) {
+        let prefix = profileId + "|"
+        let scopes = Set(RoomDraftStore.drafts.keys)
+            .union(RoomAttachmentDraftStore.byScope.keys)
+            .union(intents.keys)
+            .union(claims.keys)
+            .filter { $0.hasPrefix(prefix) }
+        for scope in scopes { clearScope(scope) }
+    }
+
+    @MainActor static func clearAll() {
+        let scopes = Set(RoomDraftStore.drafts.keys)
+            .union(RoomAttachmentDraftStore.byScope.keys)
+            .union(intents.keys)
+            .union(claims.keys)
+        for scope in scopes { clearScope(scope) }
+    }
+}
+
+/// Temp-file handling for room attachments. All functions
+/// are nonisolated: file copies and size checks run off the
+/// main actor, sizes are decided from metadata before any
+/// bytes move, and copies are verified byte-exact.
+enum RoomTempFiles {
+    struct Imported: Equatable, Sendable {
+        var name: String
+        var fileURL: URL
+        var size: Int64
+    }
+
+    enum ImportError: LocalizedError {
+        case oversized
+        case copyMismatch
+        var errorDescription: String? {
+            switch self {
+            case .oversized:
+                return "聊天室单个附件最多 32 MiB"
+            case .copyMismatch:
+                return "附件复制不完整，请重试"
+            }
+        }
+    }
+
+    static func makeURL(name: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmuxweb-room-uploads",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let base = (name as NSString).lastPathComponent
+        return dir.appendingPathComponent(
+            UUID().uuidString + "-" + (base.isEmpty ? "file" : base))
+    }
+
+    static func fileSize(_ url: URL) -> Int64? {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value
+    }
+
+    /// Copy one picked file into the room temp dir. The
+    /// size gate runs on metadata first, so an oversized
+    /// file is rejected without reading its bytes.
+    static func importFile(_ url: URL,
+                           name: String? = nil) throws
+        -> Imported {
+        guard let size = fileSize(url) else {
+            throw ImportError.copyMismatch
+        }
+        guard size <= RoomLogic.maxUploadBytes else {
+            throw ImportError.oversized
+        }
+        let displayName = name ?? url.lastPathComponent
+        let dest = try makeURL(name: displayName)
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
+        guard fileSize(dest) == size else {
+            try? FileManager.default.removeItem(at: dest)
+            throw ImportError.copyMismatch
+        }
+        let base = (displayName as NSString).lastPathComponent
+        return Imported(name: base.isEmpty ? "file" : base,
+                        fileURL: dest, size: size)
+    }
+
+    /// Sequential (bounded-concurrency) import of
+    /// security-scoped file-picker URLs, off the main actor.
+    static func importFiles(_ urls: [URL]) async
+        -> (imported: [Imported], error: String?) {
+        var imported: [Imported] = []
+        var firstError: String?
+        for url in urls {
+            if Task.isCancelled { break }
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            do {
+                imported.append(try importFile(url))
+            } catch {
+                if firstError == nil {
+                    firstError = error.localizedDescription
+                }
+            }
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        return (imported, firstError)
+    }
+}
+
+/// Photo/video picker payload as a file, never Data: the
+/// importing closure receives the picked file on disk,
+/// size-gates it from metadata and copies it into the room
+/// temp dir, so a huge video is rejected before its bytes
+/// are ever loaded into memory.
+private struct RoomPickedFile: Transferable, Sendable {
+    var imported: RoomTempFiles.Imported
+
+    static var transferRepresentation:
+        some TransferRepresentation {
+        FileRepresentation(contentType: .movie,
+                           importing: { received in
+            RoomPickedFile(imported: try RoomTempFiles
+                .importFile(received.file))
+        })
+        FileRepresentation(contentType: .image,
+                           importing: { received in
+            RoomPickedFile(imported: try RoomTempFiles
+                .importFile(received.file))
+        })
+    }
 }
 
 struct RoomChatView: View {
@@ -95,12 +293,27 @@ struct RoomChatView: View {
     @State private var sending = false
     /// Failed send kept for retry with the SAME
     /// client_msg_id, so a lost response cannot double-post.
-    @State private var failedSend: RoomFailedSend?
+    /// Mirrored in RoomScopeStore so it (and an in-flight
+    /// intent) survives navigation away and back.
+    @State private var failedSend: RoomLogic.SendIntent?
     @State private var replyTo: RoomMessage?
+    /// Bumped on every user reply selection/cancel, so a
+    /// send completion can tell its own reply from a newer
+    /// selection of even the same message.
+    @State private var replyRevision = 0
+    /// This appearance's claim on the scope; completions
+    /// from a retired appearance never write view state.
+    @State private var claimToken: UUID?
+    @State private var receiptTracker =
+        RoomLogic.SubmittedReceiptTracker()
+    @State private var pollCoalescer = RoomLogic.PollCoalescer()
+    @State private var intentWatcher: Task<Void, Never>?
     @State private var showMembers = false
     @State private var membersFocusRef: String?
     @State private var attachments: [RoomPendingAttachment] = []
     @State private var uploadTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var uploadGate = RoomLogic.UploadAttemptGate()
+    @State private var uploadQueue: [UUID] = []
     @State private var translatingDraft = false
     /// Received-message translations by seq (inline bilingual,
     /// original preserved). Bounded; scoped to this room view.
@@ -130,8 +343,9 @@ struct RoomChatView: View {
     /// Scope key for delayed completions: a result minted for
     /// another profile/server/room must never land here.
     private var scopeKey: String {
-        api.config.profileId + "|" + api.config.baseURL.absoluteString
-            + "|" + room.id
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
     }
 
     var body: some View {
@@ -150,6 +364,7 @@ struct RoomChatView: View {
                         translationBusy: translationBusy,
                         translationHidden: translationHidden,
                         onReply: { replyTo = $0
+                            replyRevision += 1
                             composer.requestFocus() },
                         onMention: { mention($0) },
                         onResolve: { message, ref, action in
@@ -186,6 +401,14 @@ struct RoomChatView: View {
                         .disabled(sending)
                     Spacer()
                     Button {
+                        // Discard: drop the retained intent
+                        // too, or it would resurface on return.
+                        if RoomScopeStore.intents[scopeKey]?
+                            .intent.clientMsgId
+                            == failedSend.clientMsgId {
+                            RoomScopeStore.intents
+                                .removeValue(forKey: scopeKey)
+                        }
                         self.failedSend = nil
                     } label: {
                         Image(systemName: "xmark")
@@ -211,7 +434,10 @@ struct RoomChatView: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
-                    Button { self.replyTo = nil } label: {
+                    Button {
+                        self.replyTo = nil
+                        replyRevision += 1
+                    } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.tertiary)
@@ -230,9 +456,8 @@ struct RoomChatView: View {
                 onSend: { send() },
                 onTranslateDraft: { translateDraft() },
                 onAttachFiles: { addAttachmentFiles($0) },
-                onAttachData: { name, data in
-                    addAttachmentData(name: name, data: data)
-                },
+                onAttachImported: { addImportedAttachments($0) },
+                onImportError: { error = $0 },
                 onRetryAttachment: { retryAttachment($0) },
                 onRemoveAttachment: { removeAttachment($0) })
         }
@@ -270,55 +495,153 @@ struct RoomChatView: View {
                              },
                              onArchived: {
                                  showSettings = false
+                                 // Discard this scope's draft,
+                                 // intent and temp files.
+                                 RoomScopeStore
+                                     .clearScope(scopeKey)
                                  onRoomGone?()
                              })
             .presentationDetents([.large])
         }
         .task { await runPoll() }
-        .onAppear {
-            if composer.draft.isEmpty,
-               let draft = RoomDraftStore.drafts[room.id] {
-                composer.draft = draft
-            }
-            if attachments.isEmpty,
-               let saved = RoomAttachmentDraftStore.byRoom[room.id] {
-                attachments = Array(saved.prefix(
-                    RoomLogic.maxUploadFiles))
-                // Resume unfinished uploads with their stable
-                // tokens; the server 409 offset resumes them.
-                for item in attachments where item.isUploading {
-                    startUpload(item)
-                }
-            }
-        }
-        .onDisappear {
-            if composer.draft.isEmpty {
-                RoomDraftStore.drafts.removeValue(forKey: room.id)
-            } else {
-                RoomDraftStore.drafts[room.id] = composer.draft
-            }
-            for task in uploadTasks.values { task.cancel() }
-            uploadTasks = [:]
-            if attachments.isEmpty {
-                RoomAttachmentDraftStore.byRoom
-                    .removeValue(forKey: room.id)
-            } else {
-                RoomAttachmentDraftStore.byRoom[room.id] = attachments
-            }
-        }
+        .onAppear { appear() }
+        .onDisappear { disappear() }
         .onChange(of: attachments) { _, items in
+            // Only the claim owner mirrors into the store; a
+            // retired appearance must not overwrite the new
+            // owner's rows (or resurrect a cleared scope).
+            guard RoomScopeStore.isClaimCurrent(
+                scopeKey, token: claimToken) else { return }
             if items.isEmpty {
-                RoomAttachmentDraftStore.byRoom
-                    .removeValue(forKey: room.id)
+                RoomAttachmentDraftStore.byScope
+                    .removeValue(forKey: scopeKey)
             } else {
-                RoomAttachmentDraftStore.byRoom[room.id] = items
+                RoomAttachmentDraftStore.byScope[scopeKey] = items
             }
         }
         .onChange(of: composer.draft) { _, draft in
+            guard RoomScopeStore.isClaimCurrent(
+                scopeKey, token: claimToken) else { return }
             if draft.isEmpty {
-                RoomDraftStore.drafts.removeValue(forKey: room.id)
+                RoomDraftStore.drafts.removeValue(forKey: scopeKey)
             } else {
-                RoomDraftStore.drafts[room.id] = draft
+                RoomDraftStore.drafts[scopeKey] = draft
+            }
+        }
+    }
+
+    private func appear() {
+        let scope = scopeKey
+        claimToken = RoomScopeStore.claim(scope)
+        if composer.draft.isEmpty,
+           let draft = RoomDraftStore.drafts[scope] {
+            composer.draft = draft
+        }
+        if attachments.isEmpty,
+           let saved = RoomAttachmentDraftStore.byScope[scope] {
+            attachments = Array(saved.prefix(
+                RoomLogic.maxUploadFiles))
+        }
+        // Restart unfinished uploads on every return, even
+        // when this same view retained its rows across the
+        // disappear (tasks were cancelled there). Stable
+        // tokens resume from the server 409 offset.
+        for item in attachments where item.isUploading {
+            startUpload(item)
+        }
+        // Restore the outstanding send intent: a failed one
+        // shows its retry with the same client_msg_id; an
+        // in-flight one (sent before navigating away) blocks
+        // a second send until its completion lands in the
+        // store, watched here.
+        if let entry = RoomScopeStore.intents[scope] {
+            if entry.failed {
+                failedSend = entry.intent
+            } else {
+                // Even when this same view retained sending=true
+                // across the disappear, the watcher must re-arm
+                // under the new claim or completion (minted
+                // under the old claim) would never clear it.
+                sending = true
+                watchIntent(scope: scope,
+                            clientMsgId: entry.intent.clientMsgId,
+                            originalDraft: entry.intent.originalDraft)
+            }
+        }
+    }
+
+    private func disappear() {
+        let scope = scopeKey
+        let owner = RoomScopeStore.isClaimCurrent(
+            scope, token: claimToken)
+        if owner {
+            if composer.draft.isEmpty {
+                RoomDraftStore.drafts.removeValue(forKey: scope)
+            } else {
+                RoomDraftStore.drafts[scope] = composer.draft
+            }
+            if attachments.isEmpty {
+                RoomAttachmentDraftStore.byScope
+                    .removeValue(forKey: scope)
+            } else {
+                RoomAttachmentDraftStore.byScope[scope] = attachments
+            }
+        }
+        // Cancel upload work; rows stay isUploading and
+        // restart on return. The gate forgets attempts so a
+        // late stale completion cannot clear a newer task.
+        for task in uploadTasks.values { task.cancel() }
+        uploadTasks = [:]
+        uploadGate.cancelAll()
+        uploadQueue = []
+        intentWatcher?.cancel()
+        intentWatcher = nil
+        RoomScopeStore.retire(scope, token: claimToken)
+        claimToken = nil
+    }
+
+    /// While a send minted before navigation is still in
+    /// flight, watch the store for its completion: success
+    /// clears the intent (and the consumed draft/attachments
+    /// were settled in the store by the completion), failure
+    /// surfaces the retry. Bounded by this appearance.
+    private func watchIntent(scope: String,
+                             clientMsgId: String,
+                             originalDraft: String) {
+        intentWatcher?.cancel()
+        intentWatcher = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(400))
+                if Task.isCancelled { return }
+                guard RoomScopeStore.isClaimCurrent(
+                    scope, token: claimToken) else { return }
+                guard let entry = RoomScopeStore.intents[scope],
+                      entry.intent.clientMsgId == clientMsgId
+                else {
+                    sending = false
+                    // Settled elsewhere: re-sync composer and
+                    // attachments from the store, then poll
+                    // so the landed message renders.
+                    if let draft = RoomDraftStore.drafts[scope] {
+                        if composer.draft != draft {
+                            composer.draft = draft
+                        }
+                    } else if composer.draft == originalDraft {
+                        composer.draft = ""
+                    }
+                    let saved = RoomAttachmentDraftStore
+                        .byScope[scope] ?? []
+                    if saved != attachments {
+                        attachments = saved
+                    }
+                    await pollMessages()
+                    return
+                }
+                if entry.failed {
+                    failedSend = entry.intent
+                    sending = false
+                    return
+                }
             }
         }
     }
@@ -446,9 +769,23 @@ struct RoomChatView: View {
     /// this surface is on the canvas (.task cancels when
     /// another surface swaps in). Idle polls write nothing:
     /// mergeMessages returns nil and the roster refresh
-    /// compares before assigning.
+    /// compares before assigning. A failed initial load
+    /// retries the bounded latest page with foreground
+    /// backoff instead of leaving loaded=false forever —
+    /// never a walk from seq zero.
     private func runPoll() async {
-        await loadInitial()
+        var attempt = 0
+        while !loaded, !Task.isCancelled {
+            if scenePhase == .active {
+                if await loadInitial() { break }
+                attempt += 1
+                try? await Task.sleep(for: .seconds(
+                    RoomLogic.initialLoadBackoff(
+                        attempt: attempt - 1)))
+            } else {
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
         var tick = 0
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(3))
@@ -463,7 +800,8 @@ struct RoomChatView: View {
         }
     }
 
-    private func loadInitial() async {
+    @discardableResult
+    private func loadInitial() async -> Bool {
         await refreshDetail()
         do {
             // Bounded latest page first, never a walk from
@@ -484,13 +822,30 @@ struct RoomChatView: View {
             }
             loaded = true
             if error != nil { error = nil }
+            return true
         } catch {
             if !loaded { self.error = error.localizedDescription }
+            return loaded
         }
     }
 
+    /// Coalesced poll entry: timer ticks and send
+    /// completions overlapping an in-flight poll collapse
+    /// into one extra run, never stacked requests.
     private func pollMessages() async {
         guard loaded else { return }
+        guard pollCoalescer.begin() else { return }
+        while true {
+            await pollOnce()
+            if Task.isCancelled {
+                pollCoalescer.reset()
+                return
+            }
+            if !pollCoalescer.finish() { return }
+        }
+    }
+
+    private func pollOnce() async {
         do {
             // Tail: advance the contiguous cursor page by
             // page until the server has no more (concurrent
@@ -505,10 +860,19 @@ struct RoomChatView: View {
                 }
                 if cursor == before { break }
             }
-            // Delivery refresh by seq, independent of the
-            // cursor: old failed/uncertain rows settle in
-            // place without dragging the tail back.
-            let seqs = RoomLogic.unsettledSeqs(messages)
+            // Delivery/receipt refresh by seq, independent of
+            // the cursor: unsettled rows plus due submitted
+            // rows awaiting started_at settle in place
+            // without dragging the tail back. No due rows =
+            // no seq request (no idle full pulls).
+            let now = Date().timeIntervalSince1970
+            let due = receiptTracker.dueSeqs(now: now)
+            let seqs = Array(Set(
+                RoomLogic.unsettledSeqs(messages) + due))
+                .sorted()
+            if !due.isEmpty {
+                receiptTracker.markPolled(due, now: now)
+            }
             for chunkStart in stride(from: 0, to: seqs.count,
                                      by: 100) {
                 let chunk = Array(seqs[chunkStart
@@ -528,6 +892,17 @@ struct RoomChatView: View {
         if let merged = RoomLogic.mergeMessages(
             current: messages, incoming: page.messages) {
             messages = merged
+        }
+        // Track submitted rows until started_at lands;
+        // observe also stops tracking accepted/old rows.
+        // Only write state when the tracker actually changed.
+        if !page.messages.isEmpty || !receiptTracker.isEmpty {
+            var tracker = receiptTracker
+            tracker.observe(page.messages,
+                            now: Date().timeIntervalSince1970)
+            if tracker != receiptTracker {
+                receiptTracker = tracker
+            }
         }
         if let lastSeq = page.lastSeq {
             lastSeqHint = max(lastSeqHint, lastSeq)
@@ -632,99 +1007,137 @@ struct RoomChatView: View {
 
     // MARK: - attachments
 
+    /// File-picker import: copies run off the main actor,
+    /// sequentially, size-gated from metadata before bytes
+    /// move. A retired appearance (account switch, logout,
+    /// room discarded) discards the copies instead of
+    /// resurrecting them into a cleared scope.
     private func addAttachmentFiles(_ urls: [URL]) {
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let size = (try? FileManager.default
-                .attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
-                .int64Value ?? 0
-            guard canAddAttachment(size: size) else { continue }
-            do {
-                let dest = try copyToRoomTemp(url)
-                appendAttachment(name: url.lastPathComponent,
-                                 fileURL: dest, size: size)
-            } catch {
-                self.error = "添加附件失败：" + error.localizedDescription
+        let scope = scopeKey
+        let claim = claimToken
+        let epoch = RoomScopeStore.epoch(scope)
+        Task {
+            let result = await RoomTempFiles.importFiles(urls)
+            guard RoomScopeStore.isClaimCurrent(
+                    scope, token: claim),
+                  RoomScopeStore.isEpochCurrent(
+                    scope, epoch: epoch) else {
+                for item in result.imported {
+                    try? FileManager.default
+                        .removeItem(at: item.fileURL)
+                }
+                return
+            }
+            if let importError = result.error {
+                error = "添加附件失败：" + importError
+            }
+            addImportedAttachments(result.imported)
+        }
+    }
+
+    /// Photo/video files already copied to temp by the
+    /// picker's file representation; same claim/count
+    /// discipline, excess temp files are deleted.
+    private func addImportedAttachments(
+        _ imported: [RoomTempFiles.Imported]
+    ) {
+        for item in imported {
+            switch RoomLogic.importDecision(
+                size: item.size,
+                existingCount: attachments.count) {
+            case .ok:
+                appendAttachment(item)
+            case .tooMany:
+                try? FileManager.default
+                    .removeItem(at: item.fileURL)
+                error = "每条消息最多 "
+                    + "\(RoomLogic.maxUploadFiles) 个附件"
+            case .oversized:
+                try? FileManager.default
+                    .removeItem(at: item.fileURL)
+                error = "聊天室单个附件最多 32 MiB"
             }
         }
     }
 
-    private func addAttachmentData(name: String, data: Data) {
-        guard canAddAttachment(size: Int64(data.count)) else { return }
-        do {
-            let dest = try roomTempURL(name: name)
-            try data.write(to: dest, options: .atomic)
-            appendAttachment(name: name, fileURL: dest,
-                             size: Int64(data.count))
-        } catch {
-            self.error = "添加附件失败：" + error.localizedDescription
-        }
-    }
-
-    private func canAddAttachment(size: Int64) -> Bool {
-        if attachments.count >= RoomLogic.maxUploadFiles {
-            error = "每条消息最多 \(RoomLogic.maxUploadFiles) 个附件"
-            return false
-        }
-        if size > RoomLogic.maxUploadBytes {
-            error = "聊天室单个附件最多 32 MiB"
-            return false
-        }
-        return true
-    }
-
-    private func roomTempURL(name: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tmuxweb-room-uploads",
-                                    isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true)
-        let base = (name as NSString).lastPathComponent
-        return dir.appendingPathComponent(
-            UUID().uuidString + "-" + (base.isEmpty ? "file" : base))
-    }
-
-    private func copyToRoomTemp(_ url: URL) throws -> URL {
-        let dest = try roomTempURL(name: url.lastPathComponent)
-        try FileManager.default.copyItem(at: url, to: dest)
-        return dest
-    }
-
-    private func appendAttachment(name: String, fileURL: URL,
-                                  size: Int64) {
-        let base = (name as NSString).lastPathComponent
+    private func appendAttachment(
+        _ imported: RoomTempFiles.Imported
+    ) {
         let item = RoomPendingAttachment(
-            id: UUID(), name: base.isEmpty ? "file" : base,
-            fileURL: fileURL, size: size,
+            id: UUID(), name: imported.name,
+            fileURL: imported.fileURL, size: imported.size,
             token: RoomLogic.newUploadToken())
         attachments.append(item)
         error = nil
         startUpload(item)
     }
 
+    /// Bounded-concurrency upload queue: at most
+    /// RoomLogic.maxConcurrentUploads run at once, the rest
+    /// wait their turn. Each run is an attempt in the gate;
+    /// a stale attempt's completion/progress/defer can never
+    /// clear or overwrite a newer attempt.
     private func startUpload(_ item: RoomPendingAttachment) {
-        guard uploadTasks[item.id] == nil else { return }
+        guard uploadTasks[item.id] == nil,
+              !uploadQueue.contains(item.id) else { return }
+        uploadQueue.append(item.id)
+        pumpUploadQueue()
+    }
+
+    private func pumpUploadQueue() {
+        while uploadGate.activeCount
+                < RoomLogic.maxConcurrentUploads,
+              !uploadQueue.isEmpty {
+            let id = uploadQueue.removeFirst()
+            guard let item = attachments.first(
+                    where: { $0.id == id }),
+                  item.isUploading,
+                  let attempt = uploadGate.begin(id)
+            else { continue }
+            runUpload(item, attempt: attempt)
+        }
+    }
+
+    private func runUpload(_ item: RoomPendingAttachment,
+                           attempt: UUID) {
         let scope = scopeKey
+        let claim = claimToken
+        let epoch = RoomScopeStore.epoch(scope)
         let roomId = room.id
         uploadTasks[item.id] = Task {
-            defer { uploadTasks[item.id] = nil }
+            defer {
+                // Only the current attempt unregisters itself
+                // and pumps the queue; a stale finish leaves
+                // the newer task's registration untouched.
+                if uploadGate.finish(item.id, attempt) {
+                    uploadTasks[item.id] = nil
+                    pumpUploadQueue()
+                }
+            }
             do {
-                let data = try Data(contentsOf: item.fileURL)
                 let receipt = try await api.uploadRoomFile(
-                    id: roomId, name: item.name, data: data,
+                    id: roomId, name: item.name,
+                    fileURL: item.fileURL,
                     token: item.token) { progress in
                     Task { @MainActor in
-                        guard scope == scopeKey,
+                        guard uploadGate.isCurrent(
+                                item.id, attempt),
+                              RoomScopeStore.isClaimCurrent(
+                                scope, token: claim),
                               let idx = attachments.firstIndex(
                                 where: { $0.id == item.id
                                     && $0.token == item.token }),
-                              attachments[idx].receipt == nil
+                              attachments[idx].receipt == nil,
+                              attachments[idx].progress != progress
                         else { return }
                         attachments[idx].progress = progress
                     }
                 }
-                guard scope == scopeKey,
+                guard uploadGate.isCurrent(item.id, attempt),
+                      RoomScopeStore.isClaimCurrent(
+                        scope, token: claim),
+                      RoomScopeStore.isEpochCurrent(
+                        scope, epoch: epoch),
                       let idx = attachments.firstIndex(
                         where: { $0.id == item.id
                             && $0.token == item.token })
@@ -732,15 +1145,23 @@ struct RoomChatView: View {
                 attachments[idx].receipt = receipt
                 attachments[idx].progress = 1
                 attachments[idx].error = nil
-            } catch is CancellationError {
-                return
             } catch {
-                guard scope == scopeKey,
+                // Cancellation (disappear/remove) is not an
+                // error row: it stays isUploading and restarts
+                // on return with the same token.
+                if error is CancellationError
+                    || Task.isCancelled {
+                    return
+                }
+                guard uploadGate.isCurrent(item.id, attempt),
+                      RoomScopeStore.isClaimCurrent(
+                        scope, token: claim),
                       let idx = attachments.firstIndex(
                         where: { $0.id == item.id
                             && $0.token == item.token })
                 else { return }
-                attachments[idx].error = error.localizedDescription
+                attachments[idx].error =
+                    error.localizedDescription
             }
         }
     }
@@ -749,14 +1170,21 @@ struct RoomChatView: View {
         guard let idx = attachments.firstIndex(
             where: { $0.id == item.id }) else { return }
         attachments[idx].error = nil
+        attachments[idx].progress = 0
         startUpload(attachments[idx])
     }
 
     private func removeAttachment(_ item: RoomPendingAttachment) {
+        // Discard: cancel work, drop the queue slot and the
+        // temp file; the gate forgets the attempt so its
+        // late completion lands nowhere.
         uploadTasks[item.id]?.cancel()
         uploadTasks[item.id] = nil
+        uploadGate.cancel(item.id)
+        uploadQueue.removeAll { $0 == item.id }
         attachments.removeAll { $0.id == item.id }
         try? FileManager.default.removeItem(at: item.fileURL)
+        pumpUploadQueue()
     }
 
     // MARK: - sending
@@ -779,79 +1207,173 @@ struct RoomChatView: View {
         let mentions = RoomLogic.mentions(in: text,
                                           members: members)
         let fileIds = ready.compactMap { $0.receipt?.id }
-        // One intent, one client_msg_id: reuse only when text,
-        // mentions, reply and file_ids are all unchanged.
-        let reuse = failedSend.flatMap { failed -> String? in
-            failed.text == text && failed.mentions == mentions
-                && failed.replyTo == replyTo?.seq
-                && failed.fileIds == fileIds ? failed.id : nil
+        guard RoomLogic.sendableFileIds(fileIds) != nil else {
+            error = "附件回执无效，请移除后重新添加"
+            return
         }
-        deliver(text: text, clientMsgId: reuse ?? UUID().uuidString,
-                replyToSeq: replyTo?.seq, mentions: mentions,
-                fileIds: fileIds,
-                attachmentIds: ready.map(\.id))
+        // One intent, one client_msg_id: reuse only when
+        // text, mentions, reply and file_ids are all
+        // unchanged from the retained failed intent.
+        let reuse = failedSend.flatMap { failed -> String? in
+            failed.matches(text: text, mentions: mentions,
+                           replyToSeq: replyTo?.seq,
+                           fileIds: fileIds)
+                ? failed.clientMsgId : nil
+        }
+        deliver(RoomLogic.SendIntent(
+            text: text,
+            clientMsgId: reuse ?? UUID().uuidString,
+            replyToSeq: replyTo?.seq, mentions: mentions,
+            fileIds: fileIds,
+            attachmentIds: ready.map(\.id),
+            originalDraft: composer.draft,
+            replyRevision: replyRevision))
     }
 
-    private func retryFailed(_ failed: RoomFailedSend) {
+    private func retryFailed(_ failed: RoomLogic.SendIntent) {
         guard !sending else { return }
-        deliver(text: failed.text, clientMsgId: failed.id,
-                replyToSeq: failed.replyTo,
-                mentions: failed.mentions,
-                fileIds: failed.fileIds,
-                attachmentIds: failed.attachmentIds)
+        // Same client_msg_id and content; the composer
+        // snapshot refreshes so edits made since the failure
+        // are never cleared by this retry's completion.
+        var intent = failed
+        intent.originalDraft = composer.draft
+        intent.replyRevision = replyRevision
+        if replyTo?.seq != intent.replyToSeq {
+            // A different reply is now selected: completion
+            // must not clear it (revision already differs
+            // after any reselection; this covers a reply
+            // restored without a bump).
+            intent.replyRevision = replyRevision - 1
+        }
+        deliver(intent)
     }
 
-    private func deliver(text: String, clientMsgId: String,
-                         replyToSeq: Int?, mentions: [String],
-                         fileIds: [String],
-                         attachmentIds: [UUID]) {
-        sending = true
+    private func deliver(_ intent: RoomLogic.SendIntent) {
         let scope = scopeKey
+        let claim = claimToken
+        let epoch = RoomScopeStore.epoch(scope)
+        // Retain the outstanding intent before the request:
+        // navigation or a lost response keeps the same
+        // client_msg_id for the retry.
+        RoomScopeStore.intents[scope] =
+            RoomScopeStore.IntentEntry(intent: intent,
+                                       failed: false)
+        sending = true
         Task {
-            defer { sending = false }
+            defer {
+                if RoomScopeStore.isClaimCurrent(
+                    scope, token: claim) {
+                    sending = false
+                }
+            }
             do {
                 let message = try await api.sendRoomMessage(
-                    id: room.id, text: text, mentions: mentions,
-                    replyTo: replyToSeq,
-                    clientMsgId: clientMsgId, fileIds: fileIds)
-                guard scope == scopeKey else { return }
-                failedSend = nil
-                if error != nil { error = nil }
-                replyTo = nil
-                // Consume only the attachments this intent sent.
-                let consumed = attachments.filter {
-                    attachmentIds.contains($0.id)
-                }
-                attachments.removeAll {
-                    attachmentIds.contains($0.id)
-                }
-                for item in consumed {
-                    try? FileManager.default
-                        .removeItem(at: item.fileURL)
-                }
-                if composer.draft.trimmingCharacters(
-                    in: .whitespacesAndNewlines) == text
-                    || text == "附件" {
-                    composer.draft = ""
-                }
-                if let message {
-                    // Merge only; the tail poll advances the
-                    // contiguous cursor across any gap.
-                    apply(RoomMessagesResponse(
-                        messages: [message], lastSeq: message.seq),
-                        advance: false)
-                }
-                await pollMessages()
+                    id: room.id, text: intent.text,
+                    mentions: intent.mentions,
+                    replyTo: intent.replyToSeq,
+                    clientMsgId: intent.clientMsgId,
+                    fileIds: intent.fileIds)
+                settleSendSuccess(intent, scope: scope,
+                                  claim: claim, epoch: epoch,
+                                  message: message)
             } catch {
-                guard scope == scopeKey else { return }
-                failedSend = RoomFailedSend(
-                    text: text, id: clientMsgId,
-                    replyTo: replyToSeq, mentions: mentions,
-                    fileIds: fileIds,
-                    attachmentIds: attachmentIds)
-                self.error = error.localizedDescription
+                settleSendFailure(intent, scope: scope,
+                                  claim: claim, epoch: epoch,
+                                  error: error)
             }
         }
+    }
+
+    /// Success settles the store first (even if this
+    /// appearance retired while in flight, as long as the
+    /// scope was not discarded/logged out), then the view
+    /// when this appearance still owns the claim. Draft and
+    /// reply clear only while they still match the intent's
+    /// snapshot — newer typing/selection survives.
+    private func settleSendSuccess(
+        _ intent: RoomLogic.SendIntent, scope: String,
+        claim: UUID?, epoch: Int, message: RoomMessage?
+    ) {
+        guard RoomScopeStore.isEpochCurrent(scope, epoch: epoch)
+        else { return }
+        if RoomScopeStore.intents[scope]?.intent.clientMsgId
+            == intent.clientMsgId {
+            RoomScopeStore.intents.removeValue(forKey: scope)
+        }
+        // Consume only the attachments this intent sent,
+        // from the store copy (covers a retired appearance).
+        if var saved = RoomAttachmentDraftStore.byScope[scope] {
+            let consumed = saved.filter {
+                intent.attachmentIds.contains($0.id)
+            }
+            saved.removeAll {
+                intent.attachmentIds.contains($0.id)
+            }
+            if saved.isEmpty {
+                RoomAttachmentDraftStore.byScope
+                    .removeValue(forKey: scope)
+            } else {
+                RoomAttachmentDraftStore.byScope[scope] = saved
+            }
+            for item in consumed {
+                try? FileManager.default
+                    .removeItem(at: item.fileURL)
+            }
+        }
+        if RoomDraftStore.drafts[scope] == intent.originalDraft {
+            RoomDraftStore.drafts.removeValue(forKey: scope)
+        }
+        guard RoomScopeStore.isClaimCurrent(scope, token: claim)
+        else { return }
+        failedSend = nil
+        if error != nil { error = nil }
+        if intent.shouldClearReply(
+            currentSeq: replyTo?.seq,
+            currentRevision: replyRevision) {
+            replyTo = nil
+        }
+        let consumedHere = attachments.filter {
+            intent.attachmentIds.contains($0.id)
+        }
+        attachments.removeAll {
+            intent.attachmentIds.contains($0.id)
+        }
+        for item in consumedHere {
+            try? FileManager.default.removeItem(at: item.fileURL)
+        }
+        if intent.shouldClearDraft(
+            currentDraft: composer.draft) {
+            composer.draft = ""
+        }
+        if let message {
+            // Merge only; the tail poll advances the
+            // contiguous cursor across any gap.
+            apply(RoomMessagesResponse(
+                messages: [message], lastSeq: message.seq),
+                advance: false)
+        }
+        Task { await pollMessages() }
+    }
+
+    private func settleSendFailure(
+        _ intent: RoomLogic.SendIntent, scope: String,
+        claim: UUID?, epoch: Int, error: Error
+    ) {
+        guard RoomScopeStore.isEpochCurrent(scope, epoch: epoch)
+        else { return }
+        // Ambiguous failure: retain the intent as failed so
+        // the retry (here or after returning) reuses the
+        // same client_msg_id.
+        if RoomScopeStore.intents[scope]?.intent.clientMsgId
+            == intent.clientMsgId {
+            RoomScopeStore.intents[scope] =
+                RoomScopeStore.IntentEntry(intent: intent,
+                                           failed: true)
+        }
+        guard RoomScopeStore.isClaimCurrent(scope, token: claim)
+        else { return }
+        failedSend = intent
+        self.error = error.localizedDescription
     }
 }
 
@@ -1347,7 +1869,7 @@ private struct RoomAttachmentChip: View {
             if let size = file.size,
                size > 8 * 1024 * 1024 { return }
             guard let data = try? await api.roomFileData(
-                id: roomId, fileId: file.id),
+                id: roomId, fileId: file.id, expected: file),
                   let image = ImageDecode.downsampled(
                     data, maxPixel: 256)
             else { return }
@@ -1363,7 +1885,8 @@ private struct RoomAttachmentChip: View {
                     entry: FileEntry(name: file.name, path: file.name),
                     dataLoader: {
                         try await api.roomFileData(
-                            id: roomId, fileId: file.id)
+                            id: roomId, fileId: file.id,
+                            expected: file)
                     },
                     downloadLoader: {
                         try await api.downloadRoomFile(
@@ -1462,7 +1985,8 @@ private struct RoomComposerView: View {
     var onSend: () -> Void
     var onTranslateDraft: () -> Void
     var onAttachFiles: ([URL]) -> Void
-    var onAttachData: (String, Data) -> Void
+    var onAttachImported: ([RoomTempFiles.Imported]) -> Void
+    var onImportError: (String) -> Void
     var onRetryAttachment: (RoomPendingAttachment) -> Void
     var onRemoveAttachment: (RoomPendingAttachment) -> Void
 
@@ -1612,14 +2136,41 @@ private struct RoomComposerView: View {
             guard !items.isEmpty else { return }
             photoItems = []
             Task {
+                // File-based, sequential: each pick lands on
+                // disk and is size-gated from metadata inside
+                // RoomPickedFile's importing closure — photo/
+                // video bytes are never loaded as Data, and
+                // an oversized video is rejected before any
+                // copy. Failures surface instead of vanishing.
+                var imported: [RoomTempFiles.Imported] = []
+                var firstError: String?
                 for item in items {
-                    guard let data = try? await item
-                        .loadTransferable(type: Data.self)
-                    else { continue }
-                    let ext = item.supportedContentTypes.first?
-                        .preferredFilenameExtension ?? "jpg"
-                    let stamp = Int(Date().timeIntervalSince1970)
-                    onAttachData("photo-\(stamp).\(ext)", data)
+                    if Task.isCancelled { break }
+                    do {
+                        guard let picked = try await item
+                            .loadTransferable(
+                                type: RoomPickedFile.self)
+                        else { continue }
+                        var file = picked.imported
+                        let ext = (file.name as NSString)
+                            .pathExtension
+                        let stamp = Int(
+                            Date().timeIntervalSince1970)
+                        file.name = "photo-\(stamp)"
+                            + (ext.isEmpty ? ".jpg" : ".\(ext)")
+                        imported.append(file)
+                    } catch {
+                        if firstError == nil {
+                            firstError =
+                                error.localizedDescription
+                        }
+                    }
+                }
+                if let firstError {
+                    onImportError("添加附件失败：" + firstError)
+                }
+                if !imported.isEmpty {
+                    onAttachImported(imported)
                 }
             }
         }
@@ -1918,8 +2469,9 @@ struct RoomMembersView: View {
     }
 
     private var scopeKey: String {
-        api.config.profileId + "|" + api.config.baseURL.absoluteString
-            + "|" + room.id
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
     }
 
     var body: some View {

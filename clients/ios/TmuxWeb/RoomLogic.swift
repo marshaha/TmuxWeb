@@ -871,6 +871,254 @@ enum RoomLogic {
         }.joined()
     }
 
+    // MARK: - Account scope (#413 review item 2)
+
+    /// Canonical server spelling for scope keys: scheme and
+    /// host lowercased, default port dropped, trailing path
+    /// slashes trimmed, credentials/query/fragment ignored.
+    /// The same server spelled two ways is one scope; a
+    /// different host/port/path is another.
+    static func canonicalServer(_ url: URL) -> String {
+        guard let comps = URLComponents(
+                url: url, resolvingAgainstBaseURL: false),
+              let host = comps.host, !host.isEmpty else {
+            var raw = url.absoluteString
+            while raw.count > 1, raw.hasSuffix("/") {
+                raw.removeLast()
+            }
+            return raw
+        }
+        let scheme = (comps.scheme ?? "").lowercased()
+        var port = ""
+        if let value = comps.port,
+           !(scheme == "https" && value == 443),
+           !(scheme == "http" && value == 80) {
+            port = ":\(value)"
+        }
+        var path = comps.path
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path == "/" { path = "" }
+        let bareHost = host.lowercased()
+        let shownHost = bareHost.contains(":")
+            ? "[" + bareHost + "]" : bareHost
+        return scheme + "://" + shownHost + port + path
+    }
+
+    /// Drafts, attachments, send intents and view identity
+    /// are scoped by profile + canonical server + room:
+    /// profile B opening a room with the same id as profile
+    /// A's room must never see A's draft, files or intent.
+    static func roomScope(profileId: String, baseURL: URL,
+                          roomId: String) -> String {
+        profileId + "|" + canonicalServer(baseURL)
+            + "|" + roomId
+    }
+
+    // MARK: - Attachment integrity (#413 review item 4)
+
+    /// Uploads run at most this many at once; imports are
+    /// sequential. Bounded concurrency keeps 8 x 32 MiB
+    /// attachments from saturating memory/network together.
+    static let maxConcurrentUploads = 2
+
+    /// Server file ids are exactly 32 hex characters.
+    static func isValidRoomFileId(_ id: String) -> Bool {
+        id.count == 32 && id.allSatisfy {
+            ("0"..."9").contains($0) || ("a"..."f").contains($0)
+                || ("A"..."F").contains($0)
+        }
+    }
+
+    enum ReceiptVerdict: Equatable {
+        case ok, invalidId, sizeMismatch
+        case missingDigest, digestMismatch
+    }
+
+    /// An upload receipt is ready only when the id is a
+    /// valid 32-hex file id, the byte count matches the
+    /// local file exactly, and the server digest matches
+    /// the locally computed SHA-256. Anything missing or
+    /// mismatched is rejected and its id is never sent.
+    static func validateReceipt(
+        _ receipt: RoomAttachment, expectedSize: Int64,
+        expectedSHA256: String
+    ) -> ReceiptVerdict {
+        guard isValidRoomFileId(receipt.id) else {
+            return .invalidId
+        }
+        guard receipt.size == expectedSize else {
+            return .sizeMismatch
+        }
+        guard let digest = receipt.sha256, !digest.isEmpty
+        else { return .missingDigest }
+        guard digest.lowercased()
+                == expectedSHA256.lowercased() else {
+            return .digestMismatch
+        }
+        return .ok
+    }
+
+    /// Download check against whatever metadata the message
+    /// carried: size and/or SHA-256 must match when present.
+    static func downloadMatchesMetadata(
+        size: Int64?, sha256: String?, byteCount: Int64,
+        digest: String?
+    ) -> Bool {
+        if let size, size != byteCount { return false }
+        if let sha256, !sha256.isEmpty {
+            guard let digest,
+                  digest.lowercased() == sha256.lowercased()
+            else { return false }
+        }
+        return true
+    }
+
+    /// File ids safe to put in a send: nil when any id is
+    /// invalid (the send must not silently drop or ship a
+    /// bad id), otherwise deduped in order.
+    static func sendableFileIds(_ ids: [String]) -> [String]? {
+        var seen: [String] = []
+        for id in ids {
+            guard isValidRoomFileId(id) else { return nil }
+            if !seen.contains(id) { seen.append(id) }
+        }
+        return seen
+    }
+
+    enum ImportDecision: Equatable {
+        case ok, tooMany, oversized
+    }
+
+    /// Pre-copy import gate, decided from file metadata
+    /// before any bytes are read: at most maxUploadFiles
+    /// rows, each at most maxUploadBytes. Empty files are
+    /// allowed (the upload probe completes them).
+    static func importDecision(
+        size: Int64, existingCount: Int
+    ) -> ImportDecision {
+        if existingCount >= maxUploadFiles { return .tooMany }
+        if size > maxUploadBytes { return .oversized }
+        return .ok
+    }
+
+    // MARK: - Send intent (#413 review item 2)
+
+    /// One outstanding send: minted once, retained across
+    /// navigation and ambiguous (response-lost) failures so
+    /// a retry reuses the same client_msg_id and cannot
+    /// double-post. `originalDraft`/`replyRevision` are the
+    /// composer state at send time; completion may clear
+    /// the composer only while it still matches them, so
+    /// text or a reply selected during the flight survives
+    /// (an attachment-only send whose user then types
+    /// 附件 keeps that draft).
+    struct SendIntent: Equatable {
+        var text: String
+        var clientMsgId: String
+        var replyToSeq: Int?
+        var mentions: [String]
+        var fileIds: [String]
+        var attachmentIds: [UUID]
+        var originalDraft: String
+        var replyRevision: Int
+
+        /// Same intent fields: a retry/re-send of exactly
+        /// this content reuses clientMsgId; any change is a
+        /// new intent and must mint a fresh id.
+        func matches(text: String, mentions: [String],
+                     replyToSeq: Int?,
+                     fileIds: [String]) -> Bool {
+            self.text == text && self.mentions == mentions
+                && self.replyToSeq == replyToSeq
+                && self.fileIds == fileIds
+        }
+
+        func shouldClearDraft(currentDraft: String) -> Bool {
+            currentDraft == originalDraft
+        }
+
+        func shouldClearReply(currentSeq: Int?,
+                              currentRevision: Int) -> Bool {
+            currentRevision == replyRevision
+                && currentSeq == replyToSeq
+        }
+    }
+
+    /// Upload attempt ownership: a stale (cancelled or
+    /// superseded) attempt finishing late must not clear
+    /// the newer attempt's registration or land its result.
+    struct UploadAttemptGate: Equatable {
+        private(set) var attempts: [UUID: UUID] = [:]
+        var activeCount: Int { attempts.count }
+
+        mutating func begin(_ id: UUID) -> UUID? {
+            guard attempts[id] == nil else { return nil }
+            let attempt = UUID()
+            attempts[id] = attempt
+            return attempt
+        }
+
+        func isCurrent(_ id: UUID, _ attempt: UUID) -> Bool {
+            attempts[id] == attempt
+        }
+
+        @discardableResult
+        mutating func finish(_ id: UUID,
+                             _ attempt: UUID) -> Bool {
+            guard isCurrent(id, attempt) else { return false }
+            attempts.removeValue(forKey: id)
+            return true
+        }
+
+        mutating func cancel(_ id: UUID) {
+            attempts.removeValue(forKey: id)
+        }
+
+        mutating func cancelAll() { attempts.removeAll() }
+    }
+
+    /// Overlapping polls (timer tick vs send completion)
+    /// coalesce into at most one extra run instead of
+    /// stacking requests.
+    struct PollCoalescer: Equatable {
+        private(set) var running = false
+        private(set) var queued = false
+
+        /// True when the caller should run now.
+        mutating func begin() -> Bool {
+            if running {
+                queued = true
+                return false
+            }
+            running = true
+            return true
+        }
+
+        /// True when a coalesced rerun is owed (still
+        /// running); false when fully idle.
+        mutating func finish() -> Bool {
+            if queued {
+                queued = false
+                return true
+            }
+            running = false
+            return false
+        }
+
+        mutating func reset() {
+            running = false
+            queued = false
+        }
+    }
+
+    /// Foreground retry backoff for a failed initial load:
+    /// 3, 6, 12, 24, then capped at 30 seconds.
+    static func initialLoadBackoff(attempt: Int) -> Double {
+        Double(min(30, 3 << min(max(attempt, 0), 4)))
+    }
+
     /// Translation must not change who is woken: mention
     /// lists compare exactly, order included (both sides
     /// are roster-ordered by mentions(in:members:)).
@@ -932,7 +1180,9 @@ enum RoomLogic {
 
     /// Seqs whose deliveries are still unsettled (waiting/
     /// uncertain/failed): refreshed by seqs, independently
-    /// of the read cursor. Submitted is terminal here.
+    /// of the read cursor. Submitted rows are refreshed
+    /// separately by SubmittedReceiptTracker until their
+    /// started_at acceptance lands.
     static func unsettledSeqs(
         _ messages: [RoomMessage]
     ) -> [Int] {
@@ -942,6 +1192,109 @@ enum RoomLogic {
                     .contains(deliveryKind($0.state))
             }
         }.map(\.seq).sorted()
+    }
+
+    /// Bounded tracking of recent submitted rows that have
+    /// no valid started_at receipt yet (#413 review item
+    /// 3): the server sets started_at later on the same
+    /// submitted row, so an open room must keep refreshing
+    /// those seqs (existing seqs= refresh, never a full
+    /// pull) until acceptance lands, then stop. Old rows
+    /// expire by age, the set is capacity-bounded, and the
+    /// refresh interval backs off as a row ages, so an idle
+    /// room issues no seq refreshes at all.
+    struct SubmittedReceiptTracker: Equatable {
+        struct Entry: Equatable {
+            var firstSeen: Double
+            var createdAt: Double?
+            var nextDue: Double
+            var polls: Int = 0
+            var origin: Double { createdAt ?? firstSeen }
+        }
+
+        static let capacity = 50
+        static let maxAge: Double = 2 * 60 * 60
+
+        private(set) var entries: [Int: Entry] = [:]
+        var isEmpty: Bool { entries.isEmpty }
+        var trackedSeqs: [Int] { entries.keys.sorted() }
+
+        static func backoff(age: Double) -> Double {
+            if age < 60 { return 3 }
+            if age < 300 { return 15 }
+            if age < 1800 { return 60 }
+            return 300
+        }
+
+        /// A row needs tracking while any delivery is
+        /// submitted without a valid started_at.
+        static func needsReceipt(_ message: RoomMessage)
+            -> Bool {
+            message.deliveries.contains {
+                deliveryKind($0.state) == .submitted
+                    && !$0.hasStarted
+            }
+        }
+
+        /// Fold one fetched page in: newly seen submitted
+        /// rows start tracking, rows that gained started_at
+        /// (or left submitted) stop, expired/over-capacity
+        /// rows drop. Rows absent from the page are kept.
+        mutating func observe(_ messages: [RoomMessage],
+                              now: Double) {
+            for message in messages {
+                guard Self.needsReceipt(message) else {
+                    entries.removeValue(forKey: message.seq)
+                    continue
+                }
+                let created = RoomLogic.epoch(message.createdAt)
+                if let created, now - created > Self.maxAge {
+                    entries.removeValue(forKey: message.seq)
+                    continue
+                }
+                if var entry = entries[message.seq] {
+                    if entry.createdAt == nil {
+                        entry.createdAt = created
+                        entries[message.seq] = entry
+                    }
+                } else {
+                    let origin = created ?? now
+                    entries[message.seq] = Entry(
+                        firstSeen: now, createdAt: created,
+                        nextDue: now + Self.backoff(
+                            age: max(0, now - origin)))
+                }
+            }
+            entries = entries.filter {
+                now - $0.value.origin <= Self.maxAge
+            }
+            while entries.count > Self.capacity {
+                guard let oldest = entries.min(by: {
+                    ($0.value.origin, $0.key)
+                        < ($1.value.origin, $1.key)
+                }) else { break }
+                entries.removeValue(forKey: oldest.key)
+            }
+        }
+
+        /// Seqs due a refresh now (expired rows excluded).
+        func dueSeqs(now: Double) -> [Int] {
+            entries.filter {
+                $0.value.nextDue <= now
+                    && now - $0.value.origin <= Self.maxAge
+            }.map(\.key).sorted()
+        }
+
+        mutating func markPolled(_ seqs: [Int],
+                                 now: Double) {
+            for seq in seqs {
+                guard var entry = entries[seq] else { continue }
+                entry.polls += 1
+                entry.nextDue = now + Self.backoff(
+                    age: max(0, now - entry.origin))
+                entries[seq] = entry
+            }
+        }
     }
 
     /// Member refs @-mentioned in `text`, exact tokens

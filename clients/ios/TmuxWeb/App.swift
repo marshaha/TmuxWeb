@@ -181,6 +181,11 @@ final class AppModel {
         // (retires its sync owner first).
         WorkspaceTabsSync.clearProfile(id: profile.id,
                                        url: profile.url)
+        // Room drafts/intents/temp files for this profile go
+        // with the account (scoped, other profiles untouched).
+        MainActor.assumeIsolated {
+            RoomScopeStore.clearProfile(profile.id)
+        }
         Keychain.remove(AccountProfileStore.keychainKey(profile.id))
         profiles = AccountProfileLogic.removing(profiles, id: profile.id)
         AccountProfileStore.saveAll(profiles)
@@ -198,6 +203,9 @@ final class AppModel {
 
     private func signOutLocal() {
         WorkspaceTabsSync.retireAll()
+        // Logout discards every room scope: drafts, send
+        // intents and attachment temp files.
+        MainActor.assumeIsolated { RoomScopeStore.clearAll() }
         ServerConfig.clear()
         AccountProfileStore.setActiveId(nil)
         activeProfileId = nil

@@ -258,7 +258,10 @@ class RoomViewTest(unittest.TestCase):
         self.assertNotIn("每条消息唤醒全体", src)
         self.assertIn("服务端强制，不可关闭", src)
         root = read(ROOT_VIEW)
-        self.assertIn(".id(room.id)", root)
+        # Room view identity is account-scoped, never the
+        # bare room id (#413 item 2).
+        self.assertNotIn(".id(room.id)", root)
+        self.assertEqual(root.count("RoomLogic.roomScope("), 2)
 
     def test_poll_only_while_open_and_no_idle_writes(self):
         src = read(ROOM_VIEW)
@@ -368,6 +371,100 @@ class RoomLogicTest(unittest.TestCase):
         doc = read(ROOT / "clients/ios/SIDEBAR_PARITY.md")
         self.assertIn("## 聊天室", doc)
         self.assertIn("Bot 与最近之间", doc)
+
+
+class Review413Items234Test(unittest.TestCase):
+    """#413 letter items 2/3/4: account isolation + send
+    races, submitted-receipt refresh, attachment integrity
+    and file-based import."""
+
+    def test_scope_claims_and_cleanup(self):
+        view = read(ROOM_VIEW)
+        for marker in ("RoomLogic.roomScope(",
+                       "RoomScopeStore.claim(scope)",
+                       "RoomScopeStore.retire(scope",
+                       "isClaimCurrent",
+                       "isEpochCurrent",
+                       "RoomDraftStore.drafts[scope]",
+                       "RoomAttachmentDraftStore.byScope[scope]",
+                       "clearScope(scopeKey)"):
+            self.assertIn(marker, view, marker)
+        # No bare room-id keying anywhere in the surface.
+        self.assertNotIn("drafts[room.id]", view)
+        self.assertNotIn("byRoom[room.id]", view)
+        app = read(IOS / "App.swift")
+        self.assertIn("RoomScopeStore.clearAll()", app)
+        self.assertIn("RoomScopeStore.clearProfile(", app)
+
+    def test_send_intent_and_upload_attempts(self):
+        view = read(ROOM_VIEW)
+        for marker in ("RoomLogic.SendIntent",
+                       "RoomScopeStore.intents[scope]",
+                       "shouldClearDraft",
+                       "shouldClearReply",
+                       "replyRevision",
+                       "UploadAttemptGate",
+                       "uploadGate.finish(item.id, attempt)",
+                       "maxConcurrentUploads",
+                       "watchIntent"):
+            self.assertIn(marker, view, marker)
+        # The unconditional attachment-only clear is gone.
+        self.assertNotIn('|| text == "附件"', view)
+
+    def test_receipt_tracking_and_initial_retry(self):
+        view = read(ROOM_VIEW)
+        for marker in ("SubmittedReceiptTracker",
+                       "receiptTracker.dueSeqs",
+                       "receiptTracker.markPolled",
+                       "PollCoalescer",
+                       "initialLoadBackoff",
+                       "roomLatestMessages"):
+            self.assertIn(marker, view, marker)
+        logic = read(ROOM_LOGIC)
+        for marker in ("struct SubmittedReceiptTracker",
+                       "needsReceipt", "hasStarted",
+                       "struct PollCoalescer"):
+            self.assertIn(marker, logic, marker)
+
+    def test_attachment_integrity_and_file_import(self):
+        api = read(ROOM_API)
+        for marker in ("validateReceipt",
+                       "isValidRoomFileId",
+                       "roomFileSHA256",
+                       "fileURL: URL",
+                       "downloadMatchesMetadata",
+                       "sendableFileIds",
+                       "import CryptoKit",
+                       "replace` is the set of active"):
+            self.assertIn(marker, api, marker)
+        view = read(ROOM_VIEW)
+        for marker in ("FileRepresentation(contentType: .movie",
+                       "FileRepresentation(contentType: .image",
+                       "RoomTempFiles.importFiles",
+                       "expected: file"):
+            self.assertIn(marker, view, marker)
+        # No whole-Data photo/video load or UI-path file read.
+        self.assertNotIn("loadTransferable(type: Data.self)",
+                         view)
+        self.assertNotIn("Data(contentsOf: item.fileURL)",
+                         view)
+        self.assertNotIn("onAttachData", view)
+
+    def test_swift_cases_present(self):
+        cases = read(ROOT / "clients/ios/Tests/main.swift")
+        for marker in (
+                "room scope: profile+canonical server+room",
+                "room intent: delayed ACK keeps new draft",
+                "room intent: same-key retry",
+                "room upload: stale finish never clears",
+                "room poll: overlapping polls coalesce",
+                "room load: initial retry backoff capped",
+                "room receipt: started_at stops tracking",
+                "room receipt: old submitted rows not tracked",
+                "room attachment: receipt id/size/sha",
+                "room attachment: invalid ids never sent",
+                "room attachment: empty ok, oversized"):
+            self.assertIn(marker, cases, marker)
 
 
 if __name__ == "__main__":

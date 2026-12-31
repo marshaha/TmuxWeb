@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Chatroom （聊天室） API surface, mirroring
@@ -302,7 +303,13 @@ extension APIClient {
         ]
         if !mentions.isEmpty { body["mentions"] = mentions }
         if let replyTo { body["reply_to"] = replyTo }
-        let attached = fileIds.filter { !$0.isEmpty }
+        // Only validated 32-hex receipt ids may ride a send;
+        // an invalid id fails the send instead of shipping
+        // (or silently dropping) a bad attachment reference.
+        guard let attached = RoomLogic.sendableFileIds(fileIds)
+        else {
+            throw APIError.http(0, "附件回执无效，已阻止发送")
+        }
         if !attached.isEmpty { body["file_ids"] = attached }
         let resp: RoomSendResponse = try await twSend(try twRequest(
             "/api/rooms/\(roomSegment(id))/messages",
@@ -363,7 +370,8 @@ extension APIClient {
     }
 
     /// Set a member's managed access (owner): `ops` are the
-    /// granted operations, `replace` the ops being replaced.
+    /// granted operations, `replace` is the set of active
+    /// grant IDs being replaced (not ops).
     /// The server holds the credential — the answer is the
     /// managed grant row only, with no token to show, copy,
     /// or persist. No legacy POST /grants fallback: a host
@@ -418,26 +426,63 @@ extension APIClient {
                        "avatar": avatar]))
     }
 
-    /// Chunked attachment upload. Chunks are at most 4 MiB
-    /// and the file at most 32 MiB (validated before any
-    /// request). `token` names the server-side upload entry:
-    /// pass the same token to resume an interrupted upload,
-    /// nil mints one via RoomLogic.newUploadToken. A 409
-    /// carries the server's offset and the upload resumes
-    /// from there; the final answer is the wrapped receipt.
-    /// `progress` is called from this async context with
-    /// 0...1 — hop to the main actor in the callback if the
-    /// UI needs it.
-    func uploadRoomFile(id: String, name: String, data: Data,
+    /// Streaming SHA-256 of a local file in bounded reads
+    /// (never the whole file in memory), cancellation-aware.
+    /// Nonisolated async: runs off the main actor.
+    static func roomFileSHA256(_ url: URL) async throws
+        -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            try Task.checkCancellation()
+            let chunk = try handle.read(
+                upToCount: 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func roomDataSHA256(_ data: Data) -> String {
+        SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Chunked, file-based attachment upload. The file is
+    /// hashed by streaming bounded reads, then sent in
+    /// chunks read from disk on demand — the whole file is
+    /// never loaded into memory, and this nonisolated async
+    /// work runs off the main actor. Chunks are at most
+    /// 4 MiB and the file at most 32 MiB (validated from
+    /// file metadata before any request; an empty file
+    /// completes on the offset-zero probe). `token` names
+    /// the server-side upload entry: pass the same token to
+    /// resume an interrupted upload, nil mints one via
+    /// RoomLogic.newUploadToken. A 409 carries the server's
+    /// offset and the upload resumes from there. The final
+    /// wrapped receipt is accepted only with a valid 32-hex
+    /// id, the exact byte count and a SHA-256 matching the
+    /// local file; a missing/mismatched receipt throws and
+    /// its id is never returned for sending. `progress` is
+    /// called from this async context with 0...1 — hop to
+    /// the main actor in the callback if the UI needs it.
+    func uploadRoomFile(id: String, name: String,
+                        fileURL: URL,
                         token: String? = nil,
                         progress: ((Double) -> Void)? = nil)
         async throws -> RoomAttachment {
         let chunkSize = Int(RoomLogic.uploadChunkBytes)
-        let maxTotal = Int(RoomLogic.maxUploadBytes)
-        let total = data.count
-        guard total <= maxTotal else {
+        let attrs = try FileManager.default
+            .attributesOfItem(atPath: fileURL.path)
+        let total64 = (attrs[.size] as? NSNumber)?.int64Value
+            ?? -1
+        guard total64 >= 0,
+              total64 <= RoomLogic.maxUploadBytes else {
             throw APIError.http(0, "附件超过 32 MiB 上限")
         }
+        let total = Int(total64)
         guard !name.isEmpty else {
             throw APIError.http(0, "附件文件名为空")
         }
@@ -445,8 +490,10 @@ extension APIClient {
         guard RoomLogic.isValidUploadToken(uploadToken) else {
             throw APIError.http(0, "上传 token 无效")
         }
-        // subdata(in:) is 0-based; a caller slice may not be.
-        let payload = data.startIndex == 0 ? data : Data(data)
+        let expectedDigest = try await Self.roomFileSHA256(
+            fileURL)
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
         var offset = 0
         var conflictOffset: Int?
         var conflictRepeats = 0
@@ -457,12 +504,20 @@ extension APIClient {
             + (total + chunkSize - 1) / chunkSize * 4
         progress?(0)
         for _ in 0..<maxIterations {
+            try Task.checkCancellation()
             // offset == total sends an empty probe: a final
             // {offset: total} answer (or a 409 at total) still
             // owes us the receipt, and an empty file (total
             // 0) finishes on this same first PUT.
             let end = min(offset + chunkSize, total)
-            let chunk = payload.subdata(in: offset..<end)
+            try handle.seek(toOffset: UInt64(offset))
+            let chunk = end > offset
+                ? try handle.read(upToCount: end - offset)
+                    ?? Data()
+                : Data()
+            guard chunk.count == end - offset else {
+                throw APIError.http(0, "附件文件读取不完整")
+            }
             let req = try extRequest(
                 "/api/rooms/\(roomSegment(id))/uploads/\(uploadToken)",
                 method: "PUT",
@@ -513,11 +568,25 @@ extension APIClient {
                 throw APIError.http(0, "上传响应无法解析")
             }
             if let receipt = answer.receipt {
-                guard !receipt.id.isEmpty else {
-                    throw APIError.http(0, "上传回执缺少文件 id")
+                switch RoomLogic.validateReceipt(
+                    receipt, expectedSize: total64,
+                    expectedSHA256: expectedDigest) {
+                case .ok:
+                    progress?(1)
+                    return receipt
+                case .invalidId:
+                    throw APIError.http(
+                        0, "上传回执文件 id 无效，已拒绝")
+                case .sizeMismatch:
+                    throw APIError.http(
+                        0, "上传回执大小与本地文件不一致，已拒绝")
+                case .missingDigest:
+                    throw APIError.http(
+                        0, "上传回执缺少 SHA-256，已拒绝")
+                case .digestMismatch:
+                    throw APIError.http(
+                        0, "上传回执 SHA-256 与本地文件不一致，已拒绝")
                 }
-                progress?(1)
-                return receipt
             }
             guard let next = answer.offset else {
                 throw APIError.http(0, "上传响应缺少 receipt/offset")
@@ -544,45 +613,111 @@ extension APIClient {
 
     /// Raw attachment bytes by file id. Preview loads inline
     /// (download false); the save/share copy asks for
-    /// download=1. Never a host path.
+    /// download=1. Never a host path. The id must be a valid
+    /// 32-hex file id before any request, and when the
+    /// caller passes the message's attachment metadata the
+    /// bytes are verified against its size/SHA-256.
     func roomFileData(id: String, fileId: String,
+                      expected: RoomAttachment? = nil,
                       download: Bool = false)
         async throws -> Data {
-        try await extSendData(try extRequest(
+        guard RoomLogic.isValidRoomFileId(fileId) else {
+            throw APIError.http(0, "附件文件 id 无效")
+        }
+        let data = try await extSendData(try extRequest(
             "/api/rooms/\(roomSegment(id))/files"
                 + "/\(roomSegment(fileId))",
             query: download
                 ? [URLQueryItem(name: "download", value: "1")]
                 : []))
+        if let expected {
+            let digest = expected.sha256 == nil
+                ? nil : Self.roomDataSHA256(data)
+            guard RoomLogic.downloadMatchesMetadata(
+                size: expected.size, sha256: expected.sha256,
+                byteCount: Int64(data.count), digest: digest)
+            else {
+                throw APIError.http(
+                    0, "附件下载与消息记录的大小/SHA-256 不一致")
+            }
+        }
+        return data
     }
 
-    /// Download (download=1) into a fresh temp directory
-    /// under the sanitized basename, written atomically, for
-    /// ShareLink / document handoff. The unique directory
-    /// keeps a same-named earlier download intact while a
-    /// share sheet still holds its URL.
+    /// Download (download=1) streamed to a fresh temp
+    /// directory under the sanitized basename, for ShareLink
+    /// / document handoff — bytes land on disk via URLSession
+    /// download, never as one in-memory Data. When metadata
+    /// is known the file is verified (exact size, streaming
+    /// SHA-256) before it is handed out; a mismatch deletes
+    /// the download and throws. The unique directory keeps a
+    /// same-named earlier download intact while a share
+    /// sheet still holds its URL.
     func downloadRoomFile(id: String, fileId: String,
-                          name: String) async throws -> URL {
-        let data = try await roomFileData(id: id, fileId: fileId,
-                                          download: true)
+                          name: String,
+                          expected: RoomAttachment? = nil)
+        async throws -> URL {
+        guard RoomLogic.isValidRoomFileId(fileId) else {
+            throw APIError.http(0, "附件文件 id 无效")
+        }
+        let req = try extRequest(
+            "/api/rooms/\(roomSegment(id))/files"
+                + "/\(roomSegment(fileId))",
+            query: [URLQueryItem(name: "download", value: "1")])
+        let (tempURL, response) = try await extSession
+            .download(for: req)
+        let status = (response as? HTTPURLResponse)?
+            .statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            if status == 401 { throw APIError.unauthorized }
+            throw APIError.http(status, "附件下载失败")
+        }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("tmuxweb-room-downloads",
                                     isDirectory: true)
             .appendingPathComponent(UUID().uuidString,
                                     isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(
-            Self.roomDownloadName(name))
-        try data.write(to: dest, options: .atomic)
-        return dest
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(
+                Self.roomDownloadName(name))
+            try FileManager.default.moveItem(
+                at: tempURL, to: dest)
+            if let expected,
+               expected.size != nil || expected.sha256 != nil {
+                let attrs = try FileManager.default
+                    .attributesOfItem(atPath: dest.path)
+                let byteCount = (attrs[.size] as? NSNumber)?
+                    .int64Value ?? -1
+                let digest = expected.sha256 == nil
+                    ? nil
+                    : try await Self.roomFileSHA256(dest)
+                guard RoomLogic.downloadMatchesMetadata(
+                    size: expected.size,
+                    sha256: expected.sha256,
+                    byteCount: byteCount, digest: digest)
+                else {
+                    throw APIError.http(
+                        0,
+                        "附件下载与消息记录的大小/SHA-256 不一致")
+                }
+            }
+            return dest
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
     }
 
     func downloadRoomFile(id: String,
                           attachment: RoomAttachment)
         async throws -> URL {
         try await downloadRoomFile(id: id, fileId: attachment.id,
-                                   name: attachment.name)
+                                   name: attachment.name,
+                                   expected: attachment)
     }
 
     /// Basename only, no separators/control characters, and

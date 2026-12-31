@@ -1099,7 +1099,10 @@ struct MainTabView: View {
                              onOpenMemberChat: { paneId in
                                  open(paneId, fromRoomId: room.id)
                              })
-                    .id(room.id)
+                    .id(RoomLogic.roomScope(
+                        profileId: client.config.profileId,
+                        baseURL: client.config.baseURL,
+                        roomId: room.id))
             } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
@@ -2410,7 +2413,10 @@ struct PaneListView: View {
                              openPaneById(paneId)
                              openedRoom = nil
                          })
-                .id(room.id)
+                .id(RoomLogic.roomScope(
+                    profileId: client.config.profileId,
+                    baseURL: client.config.baseURL,
+                    roomId: room.id))
         }
         .toolbar { listToolbar }
     }
