@@ -132,9 +132,15 @@
       if (!paneId()) { if (options.onError) options.onError('先选择一个会话再上传附件'); return; }
       const pane=paneId(), dir=directory();
       const native=options.nativeUpload?.(pane);
-      if (!dir && !native) { if (options.onError) options.onError('这个会话没有可用目录，无法上传附件'); return; }
+      if ((!dir || !dir.startsWith('/')) && !native) { if (options.onError) options.onError('这个会话没有可用目录，无法上传附件'); return; }
       const accepted = [];
       for (const file of list) {
+        if (options.maxFiles && items.length >= options.maxFiles) {
+          options.onError?.(`每条消息最多 ${options.maxFiles} 个附件`); break;
+        }
+        if (options.maxBytes && file.size > options.maxBytes) {
+          options.onError?.(file.name+' 超过 '+humanSize(options.maxBytes)); continue;
+        }
         if (native && items.length >= 32) { options.onError?.('每条消息最多 32 个附件'); break; }
         if (file.size > LIMIT) { if (options.onError) options.onError(`${file.name} 超过 ${humanSize(LIMIT)}`); continue; }
         const name = uniqueName(file.name || 'file');
@@ -240,7 +246,8 @@
     }
 
     function prompt() {
-      const names = items.filter(item => !item.pending && !item.failed).map(item => item.name);
+      const names = items.filter(item => !item.pending && !item.failed)
+        .map(item => item.native ? item.name : item.dir + '/' + item.name);
       return names.length ? `user uploaded file “${names.join(' & ')}”` : '';
     }
 

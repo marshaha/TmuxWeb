@@ -169,6 +169,14 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
   `has_more`/`next_before`/`last_seq`），`seqs=1,2,3` 定点重读
   （投递状态刷新，与读 cursor 独立）。`room_read` 同参数。
 
+## 新 Bot 首次接入
+
+新 Bot 尚无原生会话时，在成员列表点「打开 Chat」，先在目标工具中开始对话。
+房主为该成员签发含 `read` 的授权，按页面提示配置并重连 MCP。未签发有效读取授权时，
+Bot 的通知保留在队列中。签发记录本身无法证明客户端已配置，接单以 `started_at` 为准。
+房主可在消息旁点「重新检查」（原 resolve 接口，`action=recheck`），提前检查同一成员
+排到该消息的待投递队列。不会重置尝试次数或重发已提交项。达到重试上限后使用「重试投递」。
+
 ## 收到唤醒后如何接单
 
 例如房间里的 %4 提到了 %5。%5 在终端看到以下单行提示。
@@ -233,3 +241,32 @@ ext bot / host-relay 面无房间工具（调用 403 deferred）。
 数据在 `rooms.db`（`TMUX_WEB_ROOMS_DB` 可改路径），含
 rooms/members/messages/deliveries/grants（hash）/harness 创建计数/
 create_session 幂等记录。
+
+### 文件、翻译和头像（0.231.3）
+
+每个聊天室使用独立的绝对目录，房主可在聊天室设置查看。默认路径为
+`<rooms.db>.files/<room_id>/<file_id>/<安全文件名>`，可设
+`TMUXWEB_ROOM_FILES_DIR` 指向受信任的共享挂载根目录。更改存放位置前需迁移原文件，
+备份时要同时保留数据库和附件目录。房间改名不会移动文件。
+
+1. 房主以登录会话 PUT `/api/rooms/{id}/uploads/{token}?name=...&offset=0&total=...`。
+   token 为每个文件随机生成的 24–32 位小写十六进制串。分块最多 4 MiB，
+   单文件最多 32 MiB，每条消息最多 8 件。按响应 offset 续传，完成后取
+   receipt 的 id、name、size、sha256。未发送的文件 24 小时后过期。
+2. POST `/api/rooms/{id}/messages`，提交 text、client_msg_id、file_ids 及可选 mentions。
+   重试复用同一个 client_msg_id 和相同参数。只允许引用本房间尚未发送的文件。
+   消息的 attachments 数组用于卡片、预览和下载，文件内容不进轮询响应。
+   GET `/api/rooms/{id}/files/{file_id}`，下载加 `?download=1`。
+   需要房主登录或该房间有效成员的 read 授权头，未发出的文件不可读。
+3. 唤醒仍然只发送短指针。收到唤醒的成员调用
+   `room_read(room=..., seqs=[...], start=true)`，返回的 attachments[].path 和
+   attachment_prompt 使用接收端绝对路径。同机或同路径共享挂载的内容通过 SHA-256 校验后复用。
+   跨主机不匹配时，服务端复用 MCP send_file 的分块传输，复制到接收端
+   `<工作目录>/upload_files/<room_id>/<file_id>/`。校验失败不会写入首次 started_at，
+   可以按原 seqs 重试。普通历史读取不会触发复制。已复制到接收端的文件不会随 grant 撤销而删除。
+4. 输入区「译」将草稿翻译成可编辑的英文，提及对象变化时保留原文。气泡「翻译」保留原文并展示中文。
+   仅按用户操作调用已有翻译插件，不向翻译服务发送附件内容。
+5. 房主 PUT `/api/hosts/{host}/bots/{bot_id}/avatar` 提交 avatar，
+   POST `/api/rooms/{id}/avatar` 提交 member_ref 和 avatar。房间覆盖优先，
+   空串恢复默认。支持 fox、owl、panda、orca、cat、dog、frog、bee、octopus、
+   lion、robot、alien、rocket、moon、sun、tree。

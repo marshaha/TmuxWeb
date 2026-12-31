@@ -4451,7 +4451,29 @@ import {marked} from '/assets/marked.esm.js?v=1';
       TmuxDownload.maybe(downloadButton.href,{name,meta});
     };
   }
-  async function openMarkdownViewer(href,title){
+  // A room has no single working directory. Never resolve arbitrary text
+  // against the adjacent pane or fetch remote images from an agent reply.
+  window.TmuxRoomMarkdown = text => {
+    const template=document.createElement('template');
+    template.innerHTML=markdown(text);
+    const nodes=template.content.querySelectorAll('*');
+    if(nodes.length>40)return null;
+    for(const node of nodes){
+      if(node.localName==='img'){node.replaceWith(node.alt||'');continue;}
+      if(node.localName==='a'){node.replaceWith(...node.childNodes);continue;}
+      if(!/^(p|br|hr|strong|em|del|pre|code|blockquote|ol|ul|li|table|thead|tbody|tr|th|td|h[1-6])$/.test(node.localName))return null;
+      for(const attr of node.getAttributeNames())node.removeAttribute(attr);
+    }
+    const box=document.createElement('div');
+    box.className='room-markdown';
+    box.append(template.content);
+    return box;
+  };
+  window.TmuxRoomPreview = (url,name) => {
+    if(!/^\/api\/rooms\/[a-zA-Z0-9_-]+\/files\/[a-f0-9]{32}$/.test(url))return;
+    return openMarkdownViewer(url+'?path='+encodeURIComponent(name),name,true);
+  };
+  async function openMarkdownViewer(href,title,roomFile=false){
     const body=$('md-body');
     const view=beginFileViewer();
     view.base=markdownViewerBase(href);
@@ -4462,7 +4484,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const downloadButton=$('md-download');
     if(downloadButton&&path){
       downloadButton.download=markdownViewerName(href);
-      downloadButton.setAttribute('href',href.includes('/files/raw?')?href.replace('/files/raw?','/files/download?'):fileDownloadHref(path));
+      downloadButton.setAttribute('href',roomFile?href+'&download=1':href.includes('/files/raw?')?href.replace('/files/raw?','/files/download?'):fileDownloadHref(path));
       bindPreviewDownload(downloadButton,path.split('/').filter(Boolean).pop()||'文件',path);
     }else if(downloadButton){
       downloadButton.hidden=true;
@@ -4492,7 +4514,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(state.viewer!==view)return;
       const path=markdownViewerName(href);
       $('md-path').textContent=(truncated?'仅预览前 128 KiB · ':'')+(new URL(href,location.origin).searchParams.get('path')||'');
-      showTextPreview(view,path,text,musePane(state.selected));
+      showTextPreview(view,path,text,roomFile||musePane(state.selected));
     }catch(error){
       if(state.viewer===view)body.textContent=String(error.message||error);
     }
@@ -4924,6 +4946,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const command=String(pane.command||'').split('/').pop();
     return pane.provider||/^(codex|claude|hermes|kimi)(?:\.exe)?$/i.test(command)?'chat':'terminal';
   }
+  window.addEventListener('tmuxweb:room-chat', event => {
+    const id = event.detail;
+    if (!state.panes.some(pane => pane.id === id)) return;
+    event.preventDefault();
+    selectPane(id, {mode:'chat'});
+    if (isMobile()) closeSidebar();
+  });
   function selectPane(id,{remember=true,mode,fromTab=false}={}){
     window.TmuxPanePreview?.hide();
     manualCopyDialog?.close();
@@ -7014,7 +7043,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const translating=new Set();
   async function sendInput(){
     if(passwordLock){toast('密码请在终端输入',3000);return;}
-    // 附件先上传到 <pane 目录>/upload_files，消息前面补一行 "user uploaded file “a & b”"
+    // 普通附件直接引用上传时的绝对路径，原生附件仍然提交服务端回执。
     const prompt=attachmentsPrompt();
     const typed=input.value;
     const pane=state.selected;

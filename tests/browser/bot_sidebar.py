@@ -32,6 +32,9 @@ def main():
                     bots = [] if host in removed else [{"id":bot_id,"name":"评审" * 30,"agent":"hermes"}]
                     return r.fulfill(json={"bots":bots,
                         "agents":[{"name":"hermes"}],"bot_agents":["hermes"],"launch_permissions":["hermes"]})
+                if path.endswith("/avatar"):
+                    assert r.request.method == "PUT" and r.request.post_data_json == {"avatar":"fox"}
+                    return r.fulfill(json={"avatar":"fox"})
                 if path.endswith("/share-link"):
                     writes.append((path,r.request.post_data_json))
                     return r.fulfill(json={"url":"/share/bot-example"})
@@ -104,6 +107,9 @@ def main():
                 expect(remote.locator("a")).to_be_visible()
                 page.locator("#bot-manage").click()
                 page.locator("#bot-host").select_option("test")
+                page.locator("#bot-manager .bot-avatar-change").click()
+                page.locator(".avatar-picker button",has_text="🦊").click()
+                expect(remote.locator(".bot-avatar")).to_have_text("🦊")
                 page.locator("#bot-new").click()
                 expect(page.get_by_label("首个 Chat 完整授权")).to_be_checked()
                 page.locator("#bot-name").fill("示例")

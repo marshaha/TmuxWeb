@@ -22,9 +22,8 @@
     return `/api/panes/${encodeURIComponent(pane)}/uploads/${encodeURIComponent(name)}`;
   }
 
-  function item(pane, name) {
-    const url = rawUrl(pane, name);
-    if (IMAGE_RE.test(name)) {
+  function item(pane, name, url = rawUrl(pane, name), thumbnail = true) {
+    if (thumbnail && IMAGE_RE.test(name)) {
       // 气泡里只用 320px 的缩略图（?thumb=1，服务端没有 sidecar 就回落到原图）；
       // 点开才是完整文件。原图直接进 <img> 会按原尺寸解码，十几张就能卡死浏览器。
       return `<a class="upload-thumb" data-upload="1" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(name)}">`
@@ -52,7 +51,7 @@
         matched = true;
         const before = body.slice(last, hit.index);
         out += esc(before.replace(/\n+$/, '\n')) + `<div class="upload-grid">`
-          + names.map(name => item(pane, name)).join('') + '</div>';
+          + names.map(name => item(pane, name.split('/').pop())).join('') + '</div>';
         last = hit.index + hit[0].length;
         if (body.slice(last, last + 1) === '\n') last += 1;   // 那一行的换行一起吃掉
       }
@@ -67,5 +66,9 @@
     return IMAGE_RE.test(String(name || ''));
   }
 
-  window.TmuxUploads = {bubbleHtml, rawUrl, isImage};
+  function roomCard(file, url) {
+    // Only small images are decoded inline. Previews of larger images are explicit.
+    return item(null, file.name, url, file.size <= 512*1024 && !/\.svg$/i.test(file.name));
+  }
+  window.TmuxUploads = {bubbleHtml, rawUrl, isImage, roomCard};
 })();

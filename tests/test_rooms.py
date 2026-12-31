@@ -430,13 +430,14 @@ class RoomAppTests(unittest.TestCase):
             "window": "0", "window_name": "editor", "index": "0",
             "command": "kimi", "title": "Kimi", "path": "/work/repo",
             "active": True, "pane_pid": "333"})
+        self.remote_store = FakeRemoteStore()
         self.app = create_app(
             self.tmux, password="unit-test-admin-password",
             session_secret="unit-test-session-secret",
             share_db=":memory:", queue_db=":memory:",
             needs_you_inbox_db=":memory:", calls_db=":memory:",
             rooms_db=":memory:", home_db=":memory:",
-            remote_store=FakeRemoteStore(),
+            remote_store=self.remote_store,
             remote_runner_factory=FakeSSHRunner)
         self.client = TestClient(self.app)
         self.client.__enter__()
@@ -1297,6 +1298,171 @@ class Room413AppTests(unittest.TestCase):
         delivery = self.wait_delivery(rid, "%5", {"pending"})
         self.assertIn("native turn is busy", delivery["error"])
         self.assertFalse(self.tmux.sent)
+
+    def test_room_file_paths_local_shared_and_verified_relay(self):
+        from pathlib import Path
+        import hashlib
+        import shlex
+        from types import SimpleNamespace
+        host = self.remote_store.add_host(name="remote", credential="test", hostname="fake",
+                                          username="test", port=22, auth_type="password")
+        remote = host["id"]+"~%9"
+        listing = FakeSSHRunner.list_panes
+        def panes(runner, *a, **kw):
+            return [dict(p, pane_pid="880") for p in listing(runner,*a,**kw)]
+        writes, copies = [], {}
+        def upload(runner, part, data, offset):
+            writes.append(part)
+            copies[part] = copies.get(part,b"")[:offset] + data
+            return len(copies[part])
+        def finish(runner, part, path):
+            copies[path] = copies.pop(part)
+        def run(runner, command, **kwargs):
+            if not command.startswith("p="):
+                return SimpleNamespace(returncode=0,stdout=b"",stderr=b"")
+            path = shlex.split(command.split(";",1)[0])[0][2:]
+            data = copies.get(path)
+            return SimpleNamespace(returncode=int(data is None),
+                stdout=hashlib.sha256(data or b"").hexdigest().encode())
+        with mock.patch.object(FakeSSHRunner,"list_panes",panes), \
+             mock.patch.object(FakeSSHRunner,"transcript",return_value={"provider":"claude","session_id":"remote-session-1","messages":[]}), \
+             mock.patch.object(FakeSSHRunner,"upload_chunk",upload,create=True), \
+             mock.patch.object(FakeSSHRunner,"finish_upload",finish,create=True), \
+             mock.patch.object(FakeSSHRunner,"run",run):
+            rid = self.make_room(members=["%5",remote])
+            path = "/api/rooms/"+rid
+            root = Path(self.client.get(path).json()["room"]["directory"])
+            self.assertTrue(root.is_absolute() and root.is_dir())
+            readers = {ref:self.issue(rid,ref)["token"] for ref in ("%5",remote)}
+            url = path+"/uploads/"+"f"*24+"?name=note.md&total=5&offset=0"
+            receipt = self.client.put(url, content=b"hello").json()["receipt"]
+            msg = self.client.post(path+"/messages",json={"text":"check", "mentions":["all"],
+                "client_msg_id":"abs-1", "file_ids":[receipt["id"]]}).json()["message"]
+            def accept(ref, start=True):
+                error, data = self.grant_mcp(readers[ref], "room_read", {
+                    "room":rid,"seqs":[msg["seq"]],"start":start})
+                self.assertFalse(error, data)
+                return data["messages"][0]
+            for ref in readers:
+                self.wait_delivery(rid,ref,{"submitted"})
+            self.assertNotIn("attachment_prompt",accept(remote,False))
+            local = accept("%5")
+            src = local["attachments"][0]["path"]
+            self.assertTrue(Path(src).is_relative_to(root))
+            self.assertEqual(Path(src).read_bytes(), b"hello")
+            self.assertIn(src, local["attachment_prompt"])
+            with mock.patch.object(tmux_web.room_mod, "remote_matches", return_value=False):
+                error, failure = self.grant_mcp(readers[remote], "room_read", {
+                    "room":rid, "seqs":[msg["seq"]], "start":True})
+                self.assertTrue(error, failure)
+                status = accept(remote, False)
+                peer = next(d for d in status["deliveries"] if d["member_ref"] == remote)
+                self.assertNotIn("started_at", peer)
+            copies.clear()
+            writes.clear()
+            copies[src] = b"hello"
+            self.assertEqual(accept(remote)["attachments"][0]["path"], src)
+            self.assertFalse(writes)
+            copies[src] = b"stale"
+            remote_msg = accept(remote)
+            dest = remote_msg["attachments"][0]["path"]
+            self.assertTrue(dest.startswith("/srv/work/upload_files/"+rid+"/"))
+            self.assertEqual(copies[dest], b"hello")
+            self.assertIn(dest, remote_msg["attachment_prompt"])
+            self.assertEqual(accept(remote)["attachments"][0]["path"],dest)
+            self.assertEqual(len(writes),1)
+
+    def test_private_files_and_avatars(self):
+        import hashlib
+        rid = self.make_room(members=["%5"])
+        path = f"/api/rooms/{rid}"
+        other = "/api/rooms/" + self.make_room(name="elsewhere", members=["%4"])
+        icon = {"member_ref": "%5", "avatar": "owl"}
+        self.assertEqual(self.client.post(path+"/avatar", json=icon).status_code, 200)
+        self.assertEqual(self.client.post(path+"/avatar", json={**icon, "avatar": "https://x"}).status_code, 422)
+        peers = self.client.get(path).json()["members"]
+        self.assertEqual(next(m for m in peers if m["member_ref"] == "%5")["avatar"], "owl")
+        url = path+"/uploads/"+"a"*24+"?name=test.md&total=6&offset="
+        self.assertEqual(TestClient(self.app).put(url+"0", content=b"foo").status_code, 401)
+        self.assertEqual(self.client.put(url+"0", content=b"foo").json(), {"offset": 3})
+        result = self.client.put(url+"3", content=b"bar").json()["receipt"]
+        self.assertEqual(result["sha256"], hashlib.sha256(b"foobar").hexdigest())
+        self.assertEqual(self.client.put(url+"3", content=b"bar").json()["receipt"], result)
+        suffix = "/files/"+result["id"]
+        self.assertEqual(self.client.get(path+suffix).status_code, 404)
+        data = {"client_msg_id": "test-private-file", "text": "test", "file_ids":[result["id"]]}
+        self.assertEqual(self.client.post(other+"/messages", json=data).status_code, 409)
+        msg = self.client.post(path+"/messages", json=data).json()["message"]
+        self.assertEqual(msg["attachments"], [result])
+        self.assertEqual(self.client.post(path+"/messages", json=data).json()["message"]["seq"], msg["seq"])
+        self.assertEqual(self.client.post(path+"/messages", json={**data,"file_ids":[]}).status_code, 409)
+        self.assertEqual(self.client.get(other+suffix).status_code, 404)
+        self.assertEqual(self.client.get(path+suffix+"?download=1").content, b"foobar")
+        grant = self.issue(rid,"%5",["read"])
+        headers = {"X-Tmuxweb-Room-Grant": grant["token"]}
+        self.assertEqual(self.client.get(path+suffix, headers=headers).content, b"foobar")
+        self.assertEqual(self.client.get(other+suffix, headers=headers).status_code, 403)
+        self.assertEqual(self.client.delete(path+"/grants/"+grant["grant_id"]).status_code, 200)
+        self.assertEqual(self.client.get(path+suffix, headers=headers).status_code, 401)
+
+    def test_bot_icon_inheritance_and_room_override(self):
+        from unittest.mock import patch
+        from tmux_web import agent_catalog, bot_home
+        ident = 'a' * 24
+        self.tmux.panes[1]["bot_chat"] = ident+"/chat1"
+        rid = self.make_room(members=["%5"])
+        path = "/api/rooms/"+rid
+        def peer():
+            return next(m for m in self.client.get(path).json()["members"] if m["member_ref"]=="%5")
+        with patch.object(bot_home, "listing", return_value=[{"id":ident}]), \
+             patch.object(agent_catalog, "probe_local", return_value=[]):
+            url = "/api/hosts/localhost/bots/"+ident+"/avatar"
+            self.assertEqual(self.client.put(url, json={"avatar":"fox"}).status_code, 200)
+            self.assertEqual(self.client.get("/api/hosts/localhost/agents").json()["bots"][0]["avatar"], "fox")
+        self.assertEqual(peer()["avatar"], "fox")
+        for icon, expected in (("owl","owl"), ("","fox")):
+            self.client.post(path+"/avatar",json={"avatar":icon, "member_ref":"%5"})
+            self.assertEqual(peer()["avatar"], expected)
+
+    def test_fresh_room_recipient_rechecks_original_wake_once(self):
+        original = self.tmux.transcript
+        def fresh(*args, **kwargs):
+            raise RuntimeError("this session has no messages yet")
+        self.tmux.transcript = fresh
+        self.tmux.panes[1]["bot_chat"] = "team/new"
+        rid = self.make_room(members=["%5"])
+        path = f"/api/rooms/{rid}"
+        def peer():
+            members = self.client.get(path).json()["members"]
+            return next(m for m in members if m["member_ref"] == "%5")
+        self.assertFalse(peer()["has_read_grant"])
+        self.assertNotIn("binding", peer())
+        self.assertTrue(peer()["provider"])
+        msg = self.client.post(path+"/messages", json={
+            "text": "MakeMoney", "mentions": ["all"]}).json()["message"]
+        seq = msg["seq"]
+        delivery = self.wait_delivery(rid, "%5", {"pending"})
+        self.assertIn("waiting for native conversation id", delivery["error"])
+        self.assertFalse(self.tmux.sent)
+        self.tmux.transcript = original
+        url = path+f"/deliveries/{seq}/%255/resolve"
+        self.issue(rid, "%5", ["send"])
+        self.assertFalse(peer()["has_read_grant"])
+        self.assertEqual(self.client.post(url, json={"action":"recheck"}).status_code, 200)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            row = self.wait_delivery(rid, "%5", {"pending"})
+            if "room read grant" in row["error"]:
+                break
+            time.sleep(.03)
+        self.assertIn("room read grant", row["error"])
+        self.assertFalse(self.tmux.sent)
+        self.issue(rid, "%5")
+        self.assertTrue(peer()["has_read_grant"])
+        self.assertEqual(self.client.post(url, json={"action":"recheck"}).status_code, 200)
+        self.wait_delivery(rid, "%5", {"submitted"})
+        self.assertEqual(self.client.post(url, json={"action":"recheck"}).status_code, 409)
+        self.assertEqual(sum(f"seq={seq} " in str(sent) for sent in self.tmux.sent), 1)
 
     def test_unbound_harness_without_native_session_never_pastes(self):
         self.tmux.transcript = lambda *a, **kw: {"messages": []}

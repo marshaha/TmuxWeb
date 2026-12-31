@@ -24,11 +24,10 @@
   }
   const providers = new Map([['microsoft','Microsoft'],['google','Google'],['google2','Google2'],
     ['yandexfree','Yandex Free'],['deeplfree','DeepL Free']]);
-  async function translate(text,target,onSource) {
+  async function translate(text,target,onSource,chat=currentChat(),config=prefs) {
     if (text.length>16000) throw Error('单条翻译最多 16000 字');
-    const {revision,tone}=prefs, stamp=version;
-    const chat=currentChat();
-    const origin=prefs.engine==='harness'?{source:chat?.id,session:chat?.session||''}:{};
+    const {revision,tone}=config, stamp=version;
+    const origin=chat?.room || config.engine==='harness'?{source:chat?.id,session:chat?.session||''}:{};
     const result=await request('',{revision,tone,target,text,...origin});
     if (stamp!==version || enabled===false) throw Error('翻译设置已变化');
     if (typeof result.text!=='string'||!result.text.trim()) throw Error('译文为空');
@@ -752,5 +751,12 @@
     });
   }
   window.TmuxExtensions?.registerSettings?.('translate',settings);
-  window.TmuxTranslation={plugins,settings,attach,outgoing,directMode,translateDirect,preview,cancelPreview,remember,forget,match,clearOriginals};
+  async function roomText(text,target,roomId) {
+    // A room must not inherit the adjacent pane's identity or per-chat overrides.
+    if(enabled===false)throw Error('智能翻译插件未启用');
+    const config=loaded ? prefs : await request('/preferences').then(data =>
+      ({...data.preferences,revision:data.revision,engine:data.engine}));
+    return translate(text,target,null,{id:'room:'+roomId,session:roomId,room:true},config);
+  }
+  window.TmuxTranslation={roomText,plugins,settings,attach,outgoing,directMode,translateDirect,preview,cancelPreview,remember,forget,match,clearOriginals};
 })();

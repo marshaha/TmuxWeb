@@ -96,6 +96,13 @@ def main():
 
                 def route(r):
                     url = urlsplit(r.request.url)
+                    if url.path == "/api/translate/preferences":
+                        return r.fulfill(json={"revision":"r1", "preferences":{"tone":"natural"}})
+                    if url.path == "/api/translate":
+                        data = r.request.post_data_json
+                        assert data["source"] == "room:" + room_id
+                        return r.fulfill(json={"text":"Note" if data["target"] == "en" else "笔记"})
+
                     if "/messages" in url.path and r.request.method == "GET":
                         queries.append(url.query)
                     resp = client.request(
@@ -172,6 +179,37 @@ def main():
                 assert any(pane == "%40" and pointer in text for pane, text, _s in tmux.sent)
                 assert not any(pane == "%4" and pointer in text for pane, text, _s in tmux.sent)
                 assert all(mention not in text for pane, text, _s in tmux.sent)
+                page.locator("#room-input").fill("@%40 笔记")
+                page.locator("#room-translate").click()
+                expect(page.locator("#room-chat-status")).to_contain_text("保留原文")
+                expect(page.locator("#room-input")).to_have_value("@%40 笔记")
+                page.locator("#room-input").fill("笔记")
+                page.locator("#room-translate").click()
+                expect(page.locator("#room-input")).to_have_value("Note")
+                page.locator("#room-input").fill("**Note**")
+                page.locator("#room-picker").set_input_files({
+                    "name": "sample.md", "mimeType": "text/markdown", "buffer": b"# Sample preview"})
+                expect(page.locator("#room-uploads .cf-item").first).to_be_visible()
+                page.wait_for_function("document.querySelector('#room-uploads .cf-item:not(.pending):not(.busy)') && !document.querySelector('#room-uploads .cf-progress')")
+                page.locator("#room-send").click()
+                card = page.locator('.room-message[data-key^="seq:"]').last
+                expect(card.locator(".room-markdown strong")).to_have_text("Note")
+                expect(card.locator(".upload-file")).to_contain_text("sample.md")
+                expect(card.locator(".room-download")).to_be_visible()
+                card.locator(".room-retry",has_text="翻译").click()
+                expect(card.locator(".room-translation")).to_contain_text("笔记")
+                card.locator(".upload-file").click()
+                expect(page.locator("#md-body")).to_contain_text("Sample preview")
+                page.locator("#md-close").click()
+                expect(page.locator("#room-overlay")).to_be_visible()
+                page.locator("#room-members-toggle").click()
+                face = page.locator('.room-member[data-ref="%5"] .room-face')
+                face.click()
+                page.locator(".avatar-picker button",has_text="🦉").click()
+                expect(face).to_have_text("🦉")
+                page.locator("#room-thread").click()
+                assert page.evaluate("document.querySelector('.room-main').scrollWidth <= document.querySelector('.room-main').clientWidth + 1")
+
 
                 if width == 1440:
                     # Owner controls on the real API: role, explicit

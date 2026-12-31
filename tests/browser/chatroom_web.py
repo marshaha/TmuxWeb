@@ -86,7 +86,8 @@ def main():
                                 "role": "owner", "state": "joined",
                                 "joined_at": 1700000000},
                                {"member_ref": pane["id"], "kind": "pane",
-                                "display_name": "编译日志",
+                                "display_name": "编译日志", "provider": "codex",
+                                "has_read_grant": False,
                                 "role": "member", "state": "joined",
                                 "joined_at": 1700000000},
                                {"member_ref": "%40", "kind": "pane",
@@ -282,11 +283,14 @@ def main():
                                 return r.fulfill(json={"message": existing})
                             room["last_seq"] += 1
                             message = {"seq": room["last_seq"], "room_id": room_id,
-                                       "sender_ref": "user", "sender_name": "我", "kind": "user",
+                                       "sender_ref": "human:owner", "sender_name": "我", "kind": "human",
                                        "body": body["text"], "mentions": body.get("mentions", []),
                                        "reply_to": body.get("reply_to"), "hop": 0,
                                        "created_at": 1700002000,
                                        "client_msg_id": body.get("client_msg_id")}
+                            if body.get("mentions") == ["all"]:
+                                message["deliveries"] = [{"member_ref": pane["id"], "state": "pending",
+                                                       "error": "waiting for native conversation id"}]
                             state["messages"][room_id].append(message)
                             room["last_message_at"] = 1700002000
                             return r.fulfill(json={"message": message})
@@ -404,15 +408,26 @@ def main():
                     pauses = [b for pth, b in writes if pth == "/api/rooms/r1/pause"]
                     assert pauses == [{"paused": False}], pauses
                     # submitted renders as 已提交, distinct from ack.
-                    expect(page.locator(".room-delivery-status")).to_contain_text(
+                    expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "已提交 1/3")
-                    expect(page.locator(".room-delivery-status")).to_contain_text(
+                    expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "不确定 1")
-                    expect(page.locator(".room-delivery-status")).to_contain_text(
+                    expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "失败 1")
                     # Explicit-mention default is stated in the composer.
                     expect(page.locator("#room-input")).to_have_attribute(
-                        "placeholder", "@成员唤醒，无 @ 为静默记录（Enter 发送，Shift+Enter 换行）")
+                        "placeholder", "输入消息，@ 提及成员")
+                    if width >= 1024:
+                        expect(page.locator(".room-chat")).to_have_attribute("role", "region")
+                        assert page.evaluate("""() => {
+                          const a = document.querySelector('.app').getBoundingClientRect();
+                          const b = document.querySelector('#room-overlay').getBoundingClientRect();
+                          return a.right <= b.left + 1 && b.right <= innerWidth + 1;
+                        }""")
+                    expect(page.locator('.room-recipient[data-ref="%4"]')).to_contain_text("Codex")
+                    page.locator('.room-recipient[data-ref="all"]').click()
+                    expect(page.locator("#room-input")).to_have_value("@all ")
+                    page.locator("#room-input").fill("")
                     expect(page.locator("#room-composer-hint")).to_contain_text(
                         "无 @ 为静默记录")
                     assert page.evaluate(
@@ -438,6 +453,10 @@ def main():
                     expect(page.locator(".room-message").last).to_contain_text("全体看一下")
                     sent = [b for p, b in writes if p == "/api/rooms/r1/messages"]
                     assert sent[-1]["mentions"] == ["all"], sent
+                    blocker = page.locator(".room-message.mine .room-blocker")
+                    expect(blocker).to_contain_text("未初始化")
+                    expect(blocker).to_contain_text("需授权读取")
+                    expect(blocker.get_by_text("重新检查")).to_be_visible()
                     # Exact tokens: @%40 wakes %40 only, never %4.
                     page.locator("#room-input").fill("@%40 看一下")
                     expect(page.locator("#room-composer-hint")).to_contain_text(
@@ -469,13 +488,13 @@ def main():
                     # Owner resolves uncertain/failed deliveries inline.
                     page.locator(".room-message").nth(1).get_by_role(
                         "button", name="重试投递给 %9").click()
-                    expect(page.locator(".room-delivery-status")).to_contain_text(
+                    expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "已提交 1/3")
-                    expect(page.locator(".room-delivery-status")).to_contain_text(
+                    expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "已投递 1/3")
                     page.locator(".room-message").nth(1).get_by_role(
                         "button", name="跳过投递给 %42").click()
-                    expect(page.locator(".room-delivery-status")).to_contain_text(
+                    expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "已跳过 1")
                     resolves = [(pth, b) for pth, b in writes if "/deliveries/" in pth]
                     assert resolves == [
@@ -491,6 +510,10 @@ def main():
                     page.locator("#room-candidate-search").fill("评审")
                     candidate = page.locator(".room-candidate", has_text="评审会话")
                     expect(candidate).to_have_count(1)
+                    expect(candidate.locator(".room-harness-badge")).to_have_text("Codex")
+                    assert page.evaluate("""() => [...document.querySelectorAll(
+                      '#room-overlay button, #room-side, #room-overlay select, .room-harness-badge'
+                    )].every(e => !e.offsetWidth || e.scrollWidth <= e.clientWidth+1)""")
                     candidate.click()
                     expect(page.locator("#room-members")).to_contain_text("评审会话")
                     for query in ("外部 Muse", "Muse 对话候选", "DSH 对话候选"):
@@ -582,6 +605,7 @@ def main():
                     expect(page.locator("#room-paused-banner")).to_be_hidden()
 
                     # Draft restore: r2 kept its own draft, r1 stayed clean.
+                    page.locator("#room-thread").click()
                     page.locator("#room-input").fill("r1 的草稿")
                     page.locator("#room-chat-close").click()
                     sidebar.locator('.room-row[data-room="r2"]').click()

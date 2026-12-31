@@ -84,7 +84,7 @@ from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware
                                 request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
 from tmuxweb import bot_activity, bot_mailbox, bot_relay
-from tmuxweb import rooms as room_mod
+from tmuxweb import rooms as room_mod, chunk_uploads
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
@@ -2357,7 +2357,13 @@ class RoomMemberRequest(RoomRequest):
     role: Literal["coordinator", "member", "observer"] | None = None
 
 
+class RoomAvatarRequest(RoomRequest):
+    avatar: str = Field(max_length=20)
+    member_ref: str = Field(default="", max_length=256)
+
+
 class RoomMessageRequest(RoomRequest):
+    file_ids: list[str] = Field(default_factory=list, max_length=8)
     text: str = Field(min_length=1, max_length=20000)
     mentions: list[str] = Field(default_factory=list, max_length=32)
     reply_to: int | None = Field(default=None, ge=1)
@@ -2374,7 +2380,7 @@ class RoomPauseRequest(RoomRequest):
 
 
 class RoomResolveRequest(RoomRequest):
-    action: Literal["retry", "skip"]
+    action: Literal["retry", "skip", "recheck"]
 
 
 class RoomHarnessRequest(RoomRequest):
@@ -6470,6 +6476,13 @@ def create_app(
         return FileResponse(WEB_DIR / "assets" / "path-links.js", media_type="text/javascript",
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/assets/room-tools.js")
+    async def room_tools_script():
+        # Home and Grid load the same composer helpers on first room open.
+        require = ("uploads.js", "composer-files.js", "upload-cards.js", "translation.js")
+        return Response(b";\n".join((WEB_DIR/"assets"/n).read_bytes() for n in require),
+                        media_type="text/javascript", headers={"Cache-Control":"no-cache"})
+
     @app.get("/assets/composer-files.css")
     async def composer_files_stylesheet() -> FileResponse:
         """Chat attachments: one stylesheet for the console composer and the embedded preview."""
@@ -6976,7 +6989,7 @@ def create_app(
                             tail=getattr(exc, "tail", "") or "")
 
     async def mcp_send_file_chunked(target: str, file_name: str, directory: str,
-                                    data: bytes, tag: str) -> dict:
+                                    data: bytes | Path, tag: str, *, pinned=None) -> dict:
         """Feed bytes through the shared chunked upload, 1MB at a time.
 
         Same chunk size, token and 409-resume semantics as the browser uploader
@@ -6984,13 +6997,23 @@ def create_app(
         its offset, and the loop resumes from there instead of starting over.
         """
         offset = 0
-        size = len(data)
+        size = (await asyncio.to_thread(data.stat)).st_size if isinstance(data, Path) else len(data)
+        def block(at):
+            if isinstance(data, Path):
+                with data.open("rb") as f:
+                    f.seek(at)
+                    return f.read(mcp_relay.SEND_CHUNK)
+            return data[at:at + mcp_relay.SEND_CHUNK]
+        if not size:
+            return await upload_response(target, file_name, directory, 0, 0, "", b"", pinned=pinned)
         conflicts = 0
         result: dict = {}
         while offset < size:
-            chunk = data[offset:offset + mcp_relay.SEND_CHUNK]
+            chunk = await asyncio.to_thread(block, offset) if isinstance(data, Path) else block(offset)
+            if not chunk:
+                raise HTTPException(409, "source file changed")
             out = await upload_response(target, file_name, directory, offset, size, tag,
-                                        chunk)
+                                        chunk, pinned=pinned)
             if isinstance(out, JSONResponse):
                 if out.status_code != 409:
                     raise HTTPException(status_code=out.status_code,
@@ -8495,6 +8518,8 @@ def create_app(
                 raise HTTPException(403, "该子节点已停用")
             try:
                 data = await asyncio.to_thread(federation.FedTransport(node).client.bot_catalog, refresh)
+                if data.get("bots"):
+                    data = dict(data, bots=await room_op(room_store.bot_icons, host_id, data["bots"]))
                 return dict(data, host=host_id, structured_chat=[], allow_bot_create=node["allow_bot_create"])
             except federation.FederationAccessError as exc:
                 raise HTTPException(403, "子节点未授予整机管理权限") from exc
@@ -8507,7 +8532,8 @@ def create_app(
             structured.append("agy")
         return {"host": host_id, "agents": agents, "kimi_chat": local_chat,
                 "launch_permissions": list(agent_catalog.FULL_ACCESS_FLAGS),
-                **({"bots":await asyncio.to_thread(bot_home.listing), "bot_agents":list(bot_home.PROFILES)}
+                **({"bots":await room_op(room_store.bot_icons, host_id, await asyncio.to_thread(bot_home.listing)),
+                    "bot_agents":list(bot_home.PROFILES)}
                    if host_id == "localhost" else {}),
                 "structured_chat": structured if local_chat else []}
 
@@ -12404,7 +12430,7 @@ def create_app(
         return await zip_response(pane_id, list(payload.paths or []), payload.base or "")
 
     async def upload_response(pane_id: str, name: str, dir: str, offset: int, total: int,
-                            token: str, body: bytes):
+                            token: str, body: bytes, *, pinned=None):
         """写一个 pane 文件（可分块）；普通路由和票据路由 (/t/upload) 共用。"""
         """Write a file, optionally one chunk at a time.
 
@@ -12419,7 +12445,7 @@ def create_app(
         if token and (len(token) > 64 or not all(ch.isalnum() or ch in "-_" for ch in token)):
             raise HTTPException(status_code=422, detail="invalid upload token")
         try:
-            transport, _actual, pane = await file_target(pane_id)
+            transport, _actual, pane = pinned or await file_target(pane_id)
             directory = dir or pane.get("path") or "."
             if len(body) > upload_limit:
                 raise HTTPException(status_code=413,
@@ -14517,6 +14543,51 @@ def create_app(
                     422, f"unknown mention target: {value}") from exc
         return mentions
 
+    room_file_locks = [asyncio.Lock() for _ in range(16)]
+    room_copy_slots = asyncio.Semaphore(3)
+
+    async def room_materialize(room_id, actor, messages):
+        """Only for accepted exact wake seqs. No transfer on polling/history."""
+        ref = actor["member_ref"]
+        host, _ = split_pane_ref(ref)
+        pinned = await file_target(ref) if host != "localhost" else None
+        if pinned:
+            transport, _, pane = pinned
+            binding = actor.get("binding") or {}
+            if any(binding.get(k) and str(binding[k]) != str(pane.get(k) or "")
+                   for k in ("pane_pid", "session", "bot_chat")):
+                raise HTTPException(403, "attachment recipient changed")
+        paths = {}
+        for msg in messages:
+            for item in msg.get("attachments", []):
+                ident = item["id"]
+                source, _ = await room_op(room_store.attached_file, room_id, ident, actor)
+                if not await asyncio.to_thread(room_mod.content_matches, source, item):
+                    raise HTTPException(409, "room attachment integrity check failed")
+                if not pinned:
+                    paths[ident] = str(source)
+                    continue
+                # A mounted room share can avoid a copy entirely. Presence or
+                # a matching filename/size alone doesn't prove file identity.
+                async with room_file_locks[hash((host, ident)) % len(room_file_locks)], room_copy_slots:
+                    async def matches(path):
+                        return await asyncio.to_thread(room_mod.remote_matches, transport, str(path), item)
+                    if await matches(source):
+                        paths[ident] = str(source)
+                        continue
+                    cwd = pane.get("path") or ""
+                    if not os.path.isabs(cwd):
+                        raise HTTPException(409, "attachment target has no absolute working directory")
+                    directory = Path(cwd) / "upload_files" / room_id / ident
+                    dest = directory / source.name
+                    if not await matches(dest):
+                        await mcp_send_file_chunked(ref, source.name, str(directory), source,
+                                                    "room-" + secrets.token_hex(8), pinned=pinned)
+                        if not await matches(dest):
+                            raise HTTPException(503, "relay file verification failed; retry the same room_read")
+                    paths[ident] = str(dest)
+        return paths
+
     async def room_tool(actor: dict, name: str, args: dict,
                         grant: dict | None = None) -> dict:
         """The eight room tools, grant-scoped.  Membership and role are
@@ -14570,13 +14641,27 @@ def create_app(
         elif name == "room_members":
             return room_public(await room_op(room_store.members, room_id, actor))
         elif name == "room_read":
-            return room_public(await room_op(
-                room_store.read, room_id, actor,
-                after_seq=args.get("after_seq") or 0,
-                limit=args.get("limit") or 100,
-                before_seq=args.get("before_seq"),
-                latest=args.get("latest") is True,
-                seqs=args.get("seqs"), start=args.get("start", False)))
+            options = dict(after_seq=args.get("after_seq") or 0, limit=args.get("limit") or 100,
+                           before_seq=args.get("before_seq"), latest=args.get("latest") is True,
+                           seqs=args.get("seqs"), start=args.get("start", False),
+                           grant_id=grant["grant_id"] if grant else None)
+            result = await room_op(room_store.read, room_id, actor, prepare=True, **options)
+            if options["start"] and any(m.get("attachments") for m in result["messages"]):
+                try:
+                    paths = await room_materialize(room_id, actor, result["messages"])
+                except (OSError, RuntimeError, ValueError, TmuxError, federation.FederationError) as exc:
+                    raise HTTPException(503, "room file relay unavailable; retry the same room_read") from exc
+                if grant:
+                    await room_grant_actor(grant)
+                result = await room_op(room_store.read, room_id, actor, **options)
+                for message in result["messages"]:
+                    files = message.get("attachments", [])
+                    for file in files:
+                        file["path"] = paths[file["id"]]
+                    if files:
+                        names = " & ".join(f["path"] for f in files)
+                        message["attachment_prompt"] = f"user uploaded file “{names}”"
+            return room_public(result)
         elif name == "room_invite":
             target = await room_descriptor(str(args.get("target") or ""),
                                            with_conversation=True)
@@ -14677,6 +14762,10 @@ def create_app(
             transcript = await read_pane_transcript(
                 ref, pane, 1, True, target=(transport, actual))
         except Exception as exc:
+            # Both local TmuxError and SSH RuntimeError use the exact empty
+            # session sentinel. Distinguish first-run setup from binding drift.
+            if not bound_conversation and str(exc) == "this session has no messages yet":
+                raise room_mod.DeliveryDefer(5.0, "waiting for native conversation id") from exc
             raise room_mod.DeliveryDefer(
                 5.0, "cannot verify bound conversation identity "
                 f"({type(exc).__name__})") from exc
@@ -14768,6 +14857,55 @@ def create_app(
         poll=float(os.environ.get("TMUX_WEB_ROOM_POLL") or 1))
     app.state.room_dispatcher = room_dispatcher
 
+    room_uploads = chunk_uploads.Uploads()
+
+    @app.put("/api/rooms/{room_id}/uploads/{token}")
+    async def room_upload(request: Request, room_id: str, token: str, name: str,
+                          total: int, offset: int):
+        require_room_owner(request)
+        await room_op(room_store.check_files_room, room_id)
+        if not re.fullmatch("[a-f0-9]{24,32}", token):
+            raise HTTPException(422, "invalid upload id")
+        if total > 32 * 1024 * 1024:
+            raise HTTPException(413, "聊天室单个附件最多 32 MiB")
+
+        async def finish(stream):
+            return await room_op(room_store.store_file, room_id, name, total, stream)
+        return await room_uploads.chunk((room_id, token), name, total, offset, request, finish)
+
+    @app.get("/api/rooms/{room_id}/files/{ident}")
+    async def room_file(request: Request, room_id: str, ident: str, download: bool = False):
+        grant = await room_grant_from_header(request)
+        if grant is None:
+            require_room_owner(request)
+            actor = room_mod.HUMAN
+        else:
+            if grant["room_id"] != room_id or "read" not in grant["ops"]:
+                raise HTTPException(403, "room file read denied")
+            actor = await room_grant_actor(grant)
+        path, name = await room_op(room_store.attached_file, room_id, ident, actor)
+        media = mimetypes.guess_type(name)[0]
+        inline = not download and media in {"image/png","image/jpeg","image/gif","image/webp",
+                                           "image/avif","application/pdf"}
+        return FileResponse(path, filename=name,
+            media_type=media if inline else "application/octet-stream",
+            content_disposition_type="inline" if inline else "attachment",
+            headers={"Cache-Control":"private, no-store", "X-Content-Type-Options":"nosniff",
+                     "Content-Security-Policy":"default-src 'none'; sandbox"})
+
+    @app.post("/api/rooms/{room_id}/avatar")
+    async def set_member_icon(request: Request, room_id: str, payload: RoomAvatarRequest):
+        require_room_owner(request)
+        return await room_op(room_store.set_icon, room_id, payload.member_ref, payload.avatar)
+
+    @app.put("/api/hosts/{host_id}/bots/{ident}/avatar")
+    async def set_bot_icon(request: Request, host_id: str, ident: str, payload: RoomAvatarRequest):
+        require_room_owner(request)
+        data = await list_host_agents(request, host_id)
+        if not any(bot["id"] == ident for bot in data.get("bots", [])):
+            raise HTTPException(404, "unknown bot")
+        return await room_op(room_store.set_icon, "bot:"+host_id, ident, payload.avatar)
+
     @app.get("/api/rooms")
     async def list_rooms_route(request: Request):
         require_room_owner(request)
@@ -14790,8 +14928,9 @@ def create_app(
     @app.get("/api/rooms/{room_id}")
     async def get_room_route(request: Request, room_id: str):
         require_room_owner(request)
-        return room_public(await room_op(room_store.get_room, room_id,
-                                         room_mod.HUMAN))
+        detail = await room_op(room_store.owner_detail, room_id)
+        detail["room"]["directory"] = str(await room_op(room_store.directory, room_id))
+        return room_public(detail)
 
     @app.patch("/api/rooms/{room_id}")
     async def patch_room_route(request: Request, room_id: str,
@@ -14860,7 +14999,7 @@ def create_app(
         result = await room_op(
             room_store.send, room_id, dict(room_mod.HUMAN), payload.text,
             mentions=mentions, reply_to=payload.reply_to,
-            client_msg_id=payload.client_msg_id or "")
+            client_msg_id=payload.client_msg_id or "", file_ids=payload.file_ids)
         room_dispatcher.notify()
         return room_public(result)
 

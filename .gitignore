@@ -93,3 +93,6 @@ plugins/workbuddy/tasks.json
 plugins/workbuddy/model.txt
 plugins/workbuddy/uploads/
 plugins/workbuddy/profile/
+
+# Room file bodies, stored outside the SQLite database
+*.db.files/

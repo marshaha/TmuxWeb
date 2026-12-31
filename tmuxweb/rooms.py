@@ -37,11 +37,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import shlex
 import json
 import os
 import re
 import secrets
 import sqlite3
+import tempfile
+from pathlib import Path
 import threading
 import time
 
@@ -145,6 +148,14 @@ CREATE TABLE IF NOT EXISTS room_members(
  last_read_seq INTEGER NOT NULL DEFAULT 0, roster_seen INTEGER NOT NULL DEFAULT 0,
  muted INTEGER NOT NULL DEFAULT 0, observer INTEGER NOT NULL DEFAULT 0,
  joined_at REAL, PRIMARY KEY(room_id, member_ref));
+CREATE TABLE IF NOT EXISTS room_avatars(
+ scope TEXT NOT NULL, subject TEXT NOT NULL, avatar TEXT NOT NULL,
+ PRIMARY KEY(scope,subject));
+CREATE TABLE IF NOT EXISTS room_files(
+ id TEXT PRIMARY KEY, room_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
+ sha256 TEXT NOT NULL, created REAL NOT NULL, seq INTEGER);
+CREATE INDEX IF NOT EXISTS room_file_page ON room_files(room_id,seq);
+CREATE INDEX IF NOT EXISTS room_file_expiry ON room_files(created) WHERE seq IS NULL;
 CREATE TABLE IF NOT EXISTS room_messages(
  room_id TEXT NOT NULL, seq INTEGER NOT NULL, sender_ref TEXT NOT NULL,
  sender_name TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -346,6 +357,9 @@ class RoomStore:
 
     def __init__(self, path: str = ""):
         self.path = path or os.environ.get("TMUX_WEB_ROOMS_DB") or "rooms.db"
+        self._temporary = tempfile.TemporaryDirectory() if self.path == ":memory:" else None
+        self.files_dir = Path(self._temporary.name if self._temporary else
+                              os.getenv("TMUXWEB_ROOM_FILES_DIR") or str(self.path)+".files").expanduser().resolve()
         self._lock = threading.RLock()
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -362,6 +376,7 @@ class RoomStore:
             # reserved/uncertain/created/failed state, reserved before the
             # session exists so a retry reconciles instead of duplicating.
             for table, additions in (
+                    ("room_messages", {"attachments": "TEXT NOT NULL DEFAULT '[]'"}),
                     ("room_deliveries", {"started_at": "REAL"}),
                     ("session_idempotency",
                      {"scope": "TEXT NOT NULL DEFAULT ''",
@@ -506,6 +521,8 @@ class RoomStore:
                   "client_msg_id": row["client_msg_id"],
                   "wake": wake, "note": not wake,
                   "created_at": row["created_at"]}
+        if row["attachments"] != "[]":
+            result["attachments"] = json.loads(row["attachments"])
         if deliveries:
             rows = self._db.execute(
                 "SELECT * FROM room_deliveries WHERE room_id=? AND seq=?"
@@ -675,6 +692,7 @@ class RoomStore:
         if len(invited) + 1 > clean["max_members"]:
             raise RoomError(409, "room member limit reached")
         room_id = "room_" + secrets.token_hex(6)
+        self.directory(room_id)
         now = time.time()
         with self._lock, self._db:
             self._db.execute(
@@ -746,6 +764,122 @@ class RoomStore:
             return {"room": self._room_dict(
                         room, _descriptor(actor) if actor else None),
                     "members": self._members(room_id)}
+
+    def bot_icons(self, host, bots):
+        with self._lock:
+            icons = dict(self._db.execute(
+                "SELECT subject,avatar FROM room_avatars WHERE scope=?", ("bot:"+host,)))
+        return [dict(bot, avatar=icons[bot["id"]]) if bot["id"] in icons else bot
+                for bot in bots]
+
+    def set_icon(self, scope, subject, avatar):
+        if avatar and avatar not in ("fox","owl","panda","orca","cat","dog","frog","bee",
+                                     "octopus","lion","robot","alien","rocket","moon","sun","tree"):
+            raise RoomError(422, "unknown avatar")
+        with self._lock, self._db:
+            if not scope.startswith("bot:"):
+                self._room_row(scope)
+                member = self._member_row(scope, subject)
+                if not member or member["state"] not in ("joined", "invited"):
+                    raise RoomError(404, "unknown member")
+            if avatar:
+                self._db.execute("INSERT OR REPLACE INTO room_avatars VALUES(?,?,?)",
+                                 (scope, subject, avatar))
+            else:
+                self._db.execute("DELETE FROM room_avatars WHERE scope=? AND subject=?",
+                                 (scope, subject))
+            return {"avatar": avatar}
+
+    def directory(self, room_id):
+        if not re.fullmatch(r"room_[a-f0-9]{12}", room_id):
+            raise RoomError(404, "no such room")
+        root = self.files_dir / room_id
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.is_symlink():
+            raise RoomError(409, "invalid room directory")
+        return root
+
+    def check_files_room(self, room_id):
+        with self._lock:
+            self._room_row(room_id)
+
+    def store_file(self, room_id, name, total, stream):
+        self.check_files_room(room_id)
+        ident = secrets.token_hex(16)
+        folder = self.directory(room_id) / ident
+        folder.mkdir(mode=0o700)
+        path = folder / disk_name(name)
+        digest = hashlib.sha256()
+        try:
+            with path.open("xb") as dest:
+                while block := stream.read(256 * 1024):
+                    digest.update(block)
+                    dest.write(block)
+                if dest.tell() != total:
+                    raise RoomError(422, "upload size mismatch")
+            now = time.time()
+            with self._lock, self._db:
+                self._room_row(room_id)
+                expired = self._db.execute(
+                    "SELECT id,room_id,name FROM room_files WHERE seq IS NULL AND created<? LIMIT 64",
+                    (now-86400,)).fetchall()
+                for old in expired:
+                    parent = self.files_dir / old["room_id"] / old["id"]
+                    if not parent.is_symlink() and not parent.parent.is_symlink():
+                        (parent / disk_name(old["name"])).unlink(missing_ok=True)
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            pass
+                    self._db.execute("DELETE FROM room_files WHERE id=?", (old["id"],))
+                count, size = self._db.execute(
+                    "SELECT count(*),coalesce(sum(size),0) FROM room_files WHERE seq IS NULL").fetchone()
+                if count >= 512 or size + total > 512*1024*1024:
+                    raise RoomError(429, "too many unsent attachments")
+                self._db.execute("INSERT INTO room_files VALUES(?,?,?,?,?,?,NULL)",
+                                 (ident, room_id, name, total, digest.hexdigest(), now))
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        return {"receipt": {"id": ident, "name": name, "size": total, "sha256": digest.hexdigest()}}
+
+    def attached_file(self, room_id, ident, actor):
+        with self._lock:
+            room = self._room_row(room_id)
+            self._require_member(room, actor, joined=True)
+            row = self._db.execute(
+                "SELECT name FROM room_files WHERE room_id=? AND id=? AND seq IS NOT NULL",
+                (room_id, ident)).fetchone()
+            if not row:
+                raise RoomError(404, "no such room file")
+            path = self.files_dir / room_id / ident / disk_name(row["name"])
+            if path.resolve() != path or not path.is_file():
+                raise RoomError(404, "room attachment missing")
+            return path, row["name"]
+
+    def owner_detail(self, room_id: str) -> dict:
+        """Expose readiness to the owner without returning grants or private bindings."""
+        with self._lock:
+            result = self.get_room(room_id, HUMAN)
+            readers = {row["member_ref"] for row in self._db.execute(
+                "SELECT member_ref, ops FROM room_grants WHERE room_id=? AND revoked_at IS NULL",
+                (room_id,)) if "read" in json.loads(row["ops"])}
+            icons = dict(self._db.execute(
+                "SELECT subject,avatar FROM room_avatars WHERE scope=?", (room_id,)))
+            for member in result["members"]:
+                ref = member["member_ref"]
+                if ref in icons:
+                    member["avatar"] = icons[ref]
+                elif bot := member["binding"].get("bot_chat"):
+                    host = ref.split("~",1)[0] if "~" in ref else "localhost"
+                    row = self._db.execute("SELECT avatar FROM room_avatars WHERE scope=? AND subject=?",
+                                           ("bot:"+host, bot.split("/",1)[0])).fetchone()
+                    if row:
+                        member["avatar"] = row[0]
+                if member["kind"] == "pane":
+                    member["provider"] = member["binding"].get("provider", "")
+                    member["has_read_grant"] = member["member_ref"] in readers
+            return result
 
     def patch_room(self, room_id: str, *, name=None, topic=None, settings=None) -> dict:
         """Human-owner REST only (enforced by the route)."""
@@ -1028,8 +1162,12 @@ class RoomStore:
 
     # -------------------------------------------------------------- sending
     def send(self, room_id: str, actor: dict, text: str, *,
-             mentions=(), reply_to=None, client_msg_id="") -> dict:
+             mentions=(), reply_to=None, client_msg_id="", file_ids=()) -> dict:
         actor = _descriptor(actor)
+        if file_ids and (not self._is_human(actor) or not client_msg_id.strip()
+                         or len(file_ids) > 8 or len(set(file_ids)) != len(file_ids)
+                         or any(not re.fullmatch("[a-f0-9]{32}", key) for key in file_ids)):
+            raise RoomError(422, "attachments require a client message id and up to 8 distinct files")
         body = str(text or "").strip()
         if not body:
             raise RoomError(422, "text must not be empty")
@@ -1082,6 +1220,7 @@ class RoomStore:
                     (room_id, actor["member_ref"], client_msg_id)).fetchone()
                 if prior:
                     if (prior["body"] != body or prior["reply_to"] != reply_to or
+                            [f["id"] for f in json.loads(prior["attachments"])] != list(file_ids) or
                             set(json.loads(prior["mentions"])) != set(raw_mentions)):
                         raise RoomError(409, "idempotency_conflict: client_msg_id already used "
                                              "with different text, mentions or reply_to")
@@ -1145,10 +1284,27 @@ class RoomStore:
                              "a human message or a fresh thread resets the chain")
             else:
                 hop = 0
+            attachments = []
+            for ident in file_ids:
+                row = self._db.execute(
+                    "SELECT id,name,size,sha256 FROM room_files WHERE id=? AND room_id=?"
+                    " AND seq IS NULL AND created>=?", (ident, room_id, now-86400)).fetchone()
+                if not row:
+                    raise RoomError(409, "attachment unavailable, upload again")
+                attachments.append(dict(row))
             message = self._insert_message(
                 room, actor, kind, body, mentions=mention_refs,
                 reply_to=reply_to, hop=hop, client_msg_id=client_msg_id,
                 recipients=recipients, wake=wake, now=now)
+            if attachments:
+                for item in attachments:
+                    updated = self._db.execute("UPDATE room_files SET seq=? WHERE id=? AND seq IS NULL",
+                                               (message["seq"], item["id"]))
+                    if updated.rowcount != 1:
+                        raise RoomError(409, "attachment already sent")
+                self._db.execute("UPDATE room_messages SET attachments=? WHERE room_id=? AND seq=?",
+                                 (json.dumps(attachments), room_id, message["seq"]))
+                message["attachments"] = attachments
             if kind == "human":
                 self._db.execute(
                     "UPDATE rooms SET agent_streak=0, agent_paused=0 WHERE id=?",
@@ -1175,7 +1331,7 @@ class RoomStore:
 
     def read(self, room_id: str, actor: dict, *, after_seq: int = 0,
              limit: int = 100, before_seq: int | None = None,
-             latest: bool = False, seqs=None, start=False) -> dict:
+             latest: bool = False, seqs=None, start=False, prepare=False, grant_id=None) -> dict:
         """Message pages for clients and agents.
 
         Default is the incremental tail (``seq > after_seq``).
@@ -1191,6 +1347,10 @@ class RoomStore:
         with self._lock, self._db:
             room = self._room_row(room_id)
             self._require_member(room, actor, joined=True)
+            if grant_id is not None and not self._db.execute(
+                    "SELECT 1 FROM room_grants WHERE room_id=? AND id=? AND member_ref=? AND revoked_at IS NULL",
+                    (room_id, grant_id, actor["member_ref"])).fetchone():
+                raise RoomError(403, "room grant revoked")
             if type(start) is not bool:
                 raise RoomError(422, "start must be boolean")
             if seqs is not None and (not isinstance(seqs, list) or not 1 <= len(seqs) <= 500
@@ -1208,10 +1368,15 @@ class RoomStore:
                     f"SELECT COUNT(*) FROM room_deliveries WHERE {match}", params).fetchone()[0]
                 if found != len(set(seqs)):
                     raise RoomError(409, "start requires your own submitted deliveries")
-                now = time.time()
-                self._db.execute(
-                    f"UPDATE room_deliveries SET started_at=?, updated_at=? WHERE {match} "
-                    "AND started_at IS NULL", (now, now, *params))
+                # A relay copy must be verified before the first start receipt.
+                needs_files = prepare and self._db.execute(
+                    f"SELECT 1 FROM room_messages WHERE room_id=? AND seq IN ({marks}) "
+                    "AND attachments <> '[]' LIMIT 1", (room_id, *seqs)).fetchone()
+                if not needs_files:
+                    now = time.time()
+                    self._db.execute(
+                        f"UPDATE room_deliveries SET started_at=?, updated_at=? WHERE {match} "
+                        "AND started_at IS NULL", (now, now, *params))
             if seqs:
                 wanted = sorted({int(seq) for seq in seqs
                                  if int(seq) > 0})[:500]
@@ -1645,6 +1810,14 @@ class RoomStore:
             if any(m["kind"] != "system" for m in messages) and (
                     member["state"] != "joined" or member["role"] == "observer"):
                 raise DeliveryFailed("member no longer eligible for wake")
+            # A Bot receives only a pointer. Without permission to fetch it,
+            # a successful paste would consume a delivery the Bot cannot read.
+            if json.loads(member["binding"] or "{}").get("bot_chat"):
+                grants = self._db.execute(
+                    "SELECT ops FROM room_grants WHERE room_id=? AND member_ref=?"
+                    " AND revoked_at IS NULL", (room_id, ref))
+                if not any("read" in json.loads(g["ops"]) for g in grants):
+                    raise DeliveryDefer(10.0, "waiting for room read grant")
             if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
                 raise DeliveryDefer(5.0, "agent delivery paused")
 
@@ -1703,7 +1876,9 @@ class RoomStore:
                          member_ref: str, action: str) -> dict:
         """Manual resolution of a stopped delivery (owner/coordinator)."""
         actor = _descriptor(actor)
-        if action not in ("retry", "skip"):
+        if action == "recheck" and not self._is_human(actor):
+            raise RoomError(403, "only the human owner can recheck pending deliveries")
+        if action not in ("retry", "skip", "recheck"):
             raise RoomError(422, "action must be retry or skip")
         now = time.time()
         with self._lock, self._db:
@@ -1721,7 +1896,16 @@ class RoomStore:
                     "uncertain", "failed", "pending"):
                 raise RoomError(409, f"delivery in state {row['state']} cannot "
                                      "be skipped")
-            if action == "retry":
+            if action == "recheck":
+                if row["state"] != "pending":
+                    raise RoomError(409, "only pending deliveries can be rechecked")
+                # Make the FIFO prefix due together. Never move an uncertain head,
+                # reset the retry budget, or create an additional delivery.
+                self._db.execute(
+                    "UPDATE room_deliveries SET next_at=?, updated_at=? WHERE room_id=?"
+                    " AND member_ref=? AND seq<=? AND state='pending' AND next_at>?",
+                    (now, now, room_id, member_ref, seq, now))
+            elif action == "retry":
                 self._db.execute(
                     "UPDATE room_deliveries SET state='pending', attempts=0,"
                     " next_at=?, error='manual retry', updated_at=?"
@@ -1734,6 +1918,42 @@ class RoomStore:
             fresh = self._db.execute(
                 "SELECT * FROM room_deliveries WHERE id=?", (row["id"],)).fetchone()
             return {"delivery": {"seq": seq, **self._delivery_dict(fresh)}}
+
+
+def content_matches(path, item):
+    if path.stat().st_size != item["size"]:
+        return False
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        while block := stream.read(256 * 1024):
+            digest.update(block)
+        return digest.hexdigest() == item["sha256"]
+
+
+def remote_matches(transport, path, item):
+    """Verify on the receiving host where possible. For a federation
+    connection use the existing bounded file stream and file permission."""
+    if hasattr(transport, "run"):
+        result = transport.run(
+            "p=" + shlex.quote(path) + '; test -f "$p" && test -r "$p" && '
+            '(sha256sum < "$p" 2>/dev/null || shasum -a 256 < "$p")',
+            timeout=30, resolve_tmux=False)
+        return result.returncode == 0 and result.stdout.split()[:1] == [item["sha256"].encode()]
+    if transport.file_size(path) != item["size"]:
+        return False
+    digest = hashlib.sha256()
+    for data in transport.stream_file(path, item["size"] + 1):
+        digest.update(data)
+    return digest.hexdigest() == item["sha256"]
+
+
+def disk_name(name):
+    # Preserve the displayed name separately. Also leave space for the
+    # relay's temporary token prefix and avoid ambiguous prompt separators.
+    safe = re.sub(r"[^\w. -]", "_", name).lstrip(". ").rstrip() or "attachment"
+    if len(safe.encode()) <= 190:
+        return safe
+    return safe.encode()[:155].decode(errors="ignore") + Path(safe).suffix[:8]
 
 
 def envelope(room: dict, member: dict, members: list[dict],

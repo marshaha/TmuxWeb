@@ -192,10 +192,13 @@
   overlay.innerHTML = `
     <section class="room-chat" role="dialog" aria-modal="true" aria-labelledby="room-chat-title">
       <header class="room-chat-head">
-        <button type="button" id="room-chat-close" aria-label="关闭聊天室">←</button>
+        <button type="button" id="room-chat-close" aria-label="关闭聊天室"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
         <div class="room-chat-heading"><h2 id="room-chat-title"></h2><small id="room-chat-topic"></small></div>
-        <button type="button" id="room-members-toggle" aria-expanded="false" aria-controls="room-side">成员</button>
+        <div class="room-segments">
+          <button type="button" id="room-thread" aria-pressed="true">对话</button>
+          <button type="button" id="room-members-toggle" aria-expanded="false" aria-controls="room-side">成员</button>
         <button type="button" id="room-settings-toggle" aria-expanded="false" aria-controls="room-side">设置</button>
+        </div>
       </header>
       <div id="room-paused-banner" role="alert" hidden>
         <span>成员唤醒已暂停：消息仍会记录，但不会唤醒成员。</span>
@@ -208,10 +211,17 @@
           <div id="room-reply-chip" hidden><span id="room-reply-text"></span>
             <button type="button" id="room-reply-cancel" aria-label="取消回复">×</button></div>
           <div id="room-mention-candidates" hidden></div>
+          <div id="room-recipients" role="group" aria-label="提及成员"></div>
+          <div id="room-uploads" class="cf-strip" hidden></div>
           <form id="room-composer">
-            <textarea id="room-input" rows="2" placeholder="@成员唤醒，无 @ 为静默记录（Enter 发送，Shift+Enter 换行）"
+            <input id="room-picker" type="file" multiple hidden>
+            <button id="room-attach" type="button" aria-label="上传附件" disabled>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m20 11-8.7 8.7a5.7 5.7 0 0 1-8-8L13 2a4 4 0 0 1 5.7 5.7l-9.6 9.6a2 2 0 0 1-2.8-2.8L15 5.8"/></svg>
+            </button>
+            <button id="room-translate" type="button" aria-label="翻译成英文后编辑" title="翻译成英文后编辑">译</button>
+            <textarea id="room-input" rows="1" placeholder="输入消息，@ 提及成员"
               aria-label="聊天室消息"></textarea>
-            <button type="submit" id="room-send">发送</button>
+            <button type="submit" id="room-send" aria-label="发送"><svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" fill="none" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
           </form>
           <p id="room-composer-hint" role="status"></p>
         </div>
@@ -255,6 +265,7 @@
           </section>
           <section id="room-settings-section" aria-label="房间设置" hidden>
             <h3>房间设置</h3>
+            <label id="room-directory-row" hidden>聊天室附件目录<code id="room-directory"></code></label>
             <form id="room-settings-form">
               <label>名称<input id="room-settings-name" maxlength="80" autocomplete="off"></label>
               <label>主题<input id="room-settings-topic" maxlength="200" autocomplete="off"></label>
@@ -279,6 +290,22 @@
       </div>
     </section>`;
   document.body.append(overlay);
+  const wide = matchMedia('(min-width: 1024px) and (min-height: 481px)');
+  function syncDock() {
+    const dock = wide.matches && document.documentElement.dataset.screen === 'index';
+    overlay.classList.toggle('docked', dock);
+    document.body.classList.toggle('room-docked', dock && !overlay.hidden && !document.body.matches('.viewer-open'));
+    const surface = overlay.querySelector('.room-chat');
+    surface.setAttribute('role', dock ? 'region' : 'dialog');
+    if (dock) surface.removeAttribute('aria-modal');
+    else surface.setAttribute('aria-modal', 'true');
+  }
+  wide.addEventListener('change', syncDock);
+  // The preview and collaboration views share the same dock slot.
+  new MutationObserver(() => {
+    if (open && document.body.matches('.agents-open')) closeRoom(false);
+    else if (open) syncDock();
+  }).observe(document.body, {attributes:true, attributeFilter:['class']});
   const messagesEl = el('room-messages'), chatStatus = el('room-chat-status');
   const side = el('room-side'), input = el('room-input');
 
@@ -291,6 +318,113 @@
   function roomPath(suffix = '', room = open) {
     return '/api/rooms/' + encodeURIComponent(room.id) + suffix;
   }
+  let files, helpers;
+  function mountFiles() {
+    if (!window.TmuxFiles || !window.TmuxUploads || !window.TmuxTranslation) {
+      if (helpers) return;
+      for (const name of ['composer-files','upload-cards']) {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = '/assets/' + name + '.css';
+        document.head.append(link);
+      }
+      helpers = document.createElement('script');
+      helpers.src = '/assets/room-tools.js';
+      helpers.onload = () => { mountFiles(); renderMessages(true); };
+      helpers.onerror = () => { helpers = null; chatStatus.textContent = '加载附件失败，请重新打开聊天室'; };
+      document.head.append(helpers);
+      return;
+    }
+    files ||= TmuxFiles.mount({
+      strip:el('room-uploads'), picker:el('room-picker'), button:el('room-attach'),
+      drop:el('room-composer'), pane:() => open?.id, maxBytes:32*1024*1024, maxFiles:8,
+      nativeUpload:id => item => {
+        item.token ||= newId();
+        const url = roomPath('/uploads/' + item.token, {id});
+        return {chunkUrl:(offset,total) => url + '?' + new URLSearchParams({name:item.name,offset,total})};
+      },
+      onError:error => { chatStatus.textContent = error; }
+    });
+    files.syncButton();
+  }
+
+  function appendFiles(body, list) {
+    for (const file of list || []) {
+      const url = roomPath('/files/' + encodeURIComponent(file.id));
+      const grid = element('div', null, 'upload-grid');
+      if (window.TmuxUploads?.roomCard) {
+        grid.innerHTML = TmuxUploads.roomCard(file, url);
+        if (window.TmuxRoomPreview) grid.firstElementChild.onclick = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          TmuxRoomPreview(url, file.name);
+        };
+      }
+      const download = element('a', '下载', 'room-download');
+      download.download = file.name;
+      download.href = url + '?download=1';
+      download.setAttribute('aria-label', '下载 ' + file.name);
+      download.onclick = e => {
+        if (window.TmuxDownload?.maybe(download.href,{name:file.name})) e.preventDefault();
+      };
+      grid.append(download);
+      body.append(grid);
+    }
+  }
+
+  function avatar(member, fallback) {
+    return TmuxAvatars.icon(member?.avatar, member?.display_name || fallback);
+  }
+  function editAvatar(member) {
+    const room = open, member_ref = member.member_ref;
+    TmuxAvatars.choose(member.display_name || member_ref, member.avatar, async avatar => {
+      if (open !== room) return;
+      await api(roomPath('/avatar',room), {member_ref, avatar});
+      if (open === room) await loadDetail();
+    });
+  }
+
+  el('room-translate').onclick = async event => {
+    const room = open, text = input.value, control = event.currentTarget;
+    if (!room?.detailAt || !text.trim()) { input.focus(); return; }
+    const before = mentionsIn(text);
+    control.disabled = true;
+    chatStatus.textContent = '正在翻译…';
+    try {
+      const result = await TmuxTranslation.roomText(text,'en',room.id);
+      if (open !== room || input.value !== text) return;
+      if (JSON.stringify(before) !== JSON.stringify(mentionsIn(result)))
+        throw Error('译文改变了提及对象，已保留原文');
+      input.value = result;
+      input.dispatchEvent(new Event('input'));
+      input.focus();
+    } catch (e) { if (open === room) chatStatus.textContent = e.message; }
+    finally {
+      if (open === room) {
+        control.disabled = false;
+        if (chatStatus.textContent.startsWith('正在翻译')) chatStatus.textContent = '';
+      }
+    }
+  };
+  async function translateRow(body, message) {
+    const room = open;
+    const previous = body.querySelector('.room-translation');
+    if (previous) { previous.hidden = !previous.hidden; return; }
+    const result = element('div','翻译中…','room-translation');
+    body.append(result);
+    try {
+      const text = await TmuxTranslation.roomText(message.body,'zh',room.id);
+      if (open === room && result.isConnected) {
+        const formattedText = formatted(text) && TmuxRoomMarkdown(text);
+        if (formattedText && messagesEl.getElementsByTagName('*').length < 11950) result.replaceChildren(formattedText);
+        else result.textContent = text;
+      }
+    } catch (e) {
+      result.remove();
+      if (open === room) chatStatus.textContent = e.message;
+    }
+  }
+
   function saveDraft() {
     if (!open) return;
     if (input.value) drafts.set(open.id, input.value);
@@ -324,6 +458,51 @@
     const member = (open?.members || []).find(m => m.member_ref === ref);
     return member?.display_name || ref;
   }
+  function harnessName(provider) {
+    const raw = String(provider || '').trim();
+    return ({codex:'Codex', kimi:'Kimi', 'kimi-code':'Kimi', claude:'Claude Code',
+      hermes:'Hermes', agy:'Antigravity'})[raw.toLowerCase()] || raw || '未知工具';
+  }
+  function memberChat(ref) {
+    const event = new CustomEvent('tmuxweb:room-chat', {detail:ref, cancelable:true});
+    if (window.dispatchEvent(event)) location.assign('/?pane=' + encodeURIComponent(ref));
+    else if (!overlay.classList.contains('docked')) closeRoom(false);
+  }
+  function explain(row) {
+    const reason = row.error || '';
+    if (reason.includes('waiting for room read grant')) return '等待聊天室读取授权';
+    if (reason.includes('waiting for native conversation id')) return '未初始化，先在成员 Chat 开始对话';
+    if (reason.includes('cannot verify bound')) return '无法核对会话，请检查成员 Chat';
+    if (reason.includes('busy retry exhausted')) return '等待超时，请检查后重试';
+    if (reason.includes('busy')) return '成员忙碌';
+    if (/permission|decision/.test(reason)) return '成员等待确认';
+    if (reason.includes('ambiguous')) return '无法确认成员是否空闲';
+    if (reason.includes('changed')) return '会话已变更，请核对成员';
+    return reason ? '暂未送达，请检查成员 Chat' : '';
+  }
+  function deliveryDetails(message, note) {
+    if (message.kind === 'system' || !humanIsOwner()) return;
+    const rows = message.deliveries || [];
+    if (!rows.length && message.wake === false) note.append(element('small','仅记录 · 未唤醒'));
+    for (const row of rows) {
+      const ref = row.member_ref;
+      const member = open.members.find(m => m.member_ref === ref);
+      const reason = explain(row);
+      const waiting = row.state === 'pending';
+      if (!reason || !(waiting || row.state === 'failed')) continue;
+      const line = element('div', null, 'room-blocker');
+      const detail = [memberLabel(ref), reason];
+      if (member?.has_read_grant === false && !row.error?.includes('room read grant')) detail.push('需授权读取');
+      line.append(element('span',detail.join(' · ')));
+      if (member?.kind === 'pane') {
+        line.append(button('打开 Chat', () => memberChat(ref)));
+        if (member.has_read_grant === false)
+          line.append(button('去授权', () => { setSide('members'); selectGrantTarget(member); }));
+      }
+      if (waiting) line.append(button('重新检查', () => resolveDelivery(message,ref,'recheck')));
+      note.append(line);
+    }
+  }
   const DELIVERY_KIND = state => {
     const value = String(state || '').toLowerCase();
     // submitted = pasted and submitted to the harness; it is not an
@@ -342,12 +521,14 @@
     for (const row of rows) counts[DELIVERY_KIND(row?.state)] += 1;
     const parts = [];
     if (counts.submitted) parts.push('已提交 ' + counts.submitted + '/' + rows.length);
-    if (counts.delivered || !counts.submitted)
+    if (counts.delivered)
       parts.push('已投递 ' + counts.delivered + '/' + rows.length);
     if (counts.waiting) parts.push('等待 ' + counts.waiting);
     if (counts.uncertain) parts.push('不确定 ' + counts.uncertain);
     if (counts.failed) parts.push('失败 ' + counts.failed);
     if (counts.skipped) parts.push('已跳过 ' + counts.skipped);
+    const started = rows.filter(d => d.started_at > 0).length;
+    if (started) parts.push('已接单 ' + started);
     return {counts, label: parts.join(' · ')};
   }
   // Exact mention tokens: @%40 must not wake %4.  A hit needs a
@@ -374,10 +555,15 @@
     }
     return hits;
   }
+  function uniqueToken(member) {
+    const name = member.display_name;
+    return name && name !== 'all' && !open.members.some(m => m !== member &&
+      (m.display_name === name || m.member_ref === name)) ? name : member.member_ref;
+  }
   function mentionCandidates(room = open) {
     const candidates = [{token: 'all', ref: 'all'}];
     for (const member of room?.members || []) {
-      if (member.display_name)
+      if (member.display_name && uniqueToken(member) === member.display_name)
         candidates.push({token: member.display_name, ref: member.member_ref});
       if (member.member_ref)
         candidates.push({token: member.member_ref, ref: member.member_ref});
@@ -385,7 +571,15 @@
     return candidates;
   }
   // Highlight exact @mentions of current members (and names the server lists).
+  function formatted(text) {
+    return window.TmuxRoomMarkdown && text?.length <= 16000 && !text.includes('@')
+      && /[*][*]|^#{1,6} |^[>-] |[`]|^\|.+\|/m.test(text);
+  }
   function renderBody(body, mentions) {
+    if (formatted(body)) {
+      const rich = TmuxRoomMarkdown(body);
+      if (rich) return rich;
+    }
     const candidates = mentionCandidates();
     for (const mention of mentions || []) {
       const label = typeof mention === 'string' ? null
@@ -410,8 +604,8 @@
   }
   function renderMessages(force = false) {
     if (!open) return;
-    const signature = JSON.stringify(open.messages.map(m =>
-      [m.seq, m.client_msg_id, m.sender_ref, m.body, m._state, m.mentions, m.reply_to, m.deliveries, humanIsOwner()]));
+    const signature = memberSignature + JSON.stringify(open.messages.map(m =>
+      [m.seq, m.client_msg_id, m.sender_ref, m.body, m._state, m.mentions, m.reply_to, m.attachments, m.deliveries, humanIsOwner()]));
     if (!force && signature === msgSignature) return;
     msgSignature = signature;
     const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
@@ -424,7 +618,7 @@
       const marks = mentionHits(message.body, mentionCandidates()).length;
       const actions = (message.deliveries || []).filter(d =>
         ['uncertain', 'failed'].includes(DELIVERY_KIND(d?.state))).length * 3;
-      const estimate = 10 + marks + actions;
+      const estimate = 16 + (formatted(message.body) ? 41 : 0) + (message.attachments || []).length * 9 + marks + actions + (message.deliveries || []).length * 5;
       if (renderable.length && estimate > nodeBudget) break;
       nodeBudget -= estimate;
       renderable.unshift(message);
@@ -439,30 +633,39 @@
         row = element('article', null, 'room-message');
         row.dataset.key = key;
         const head = element('header');
-        head.append(element('strong', null, 'room-sender'), element('time', null, 'room-when'));
+        head.append(element('span', null, 'room-face'), element('strong', null, 'room-sender'), element('time', null, 'room-when'));
         row.append(head, element('div', null, 'room-body'), element('div', null, 'room-message-note'));
       }
       const system = message.kind === 'system' || message.sender_ref === 'system';
       row.classList.toggle('system', system);
+      row.classList.toggle('mine', ['human:owner','me'].includes(message.sender_ref) || message.kind === 'human');
       row.classList.toggle('pending', message._state === 'pending');
       row.classList.toggle('failed', message._state === 'failed');
       row.querySelector('.room-sender').textContent =
-        system ? '系统' : (message.sender_name || message.sender_ref || '成员');
+        system ? '系统' : row.classList.contains('mine') ? '我' : (message.sender_name || message.sender_ref || '成员');
+      if (!system) {
+        const ref = message.sender_ref === 'me' ? 'human:owner' : message.sender_ref;
+        const index = open.members.findIndex(m => m.member_ref === ref);
+        row.style.setProperty('--room-hue', String((212 + Math.max(index,0) * 137) % 360));
+        row.querySelector('.room-face').textContent = avatar(open.members[index],message.sender_name || ref);
+      }
       const when = row.querySelector('.room-when');
       when.textContent = message._state === 'pending' ? '发送中…'
         : message._state === 'failed' ? '发送失败' : timeLabel(message.created_at);
       if (message.created_at) when.title = new Date(stamp(message.created_at)).toLocaleString();
       const bodyEl = row.querySelector('.room-body');
-      const bodyKey = JSON.stringify([message.body, message.mentions, memberNames()]);
+      const bodyKey = JSON.stringify([message.body, message.mentions, memberNames(),message.attachments,!!window.TmuxUploads]);
       if (bodyEl.dataset.key !== bodyKey) {
         bodyEl.dataset.key = bodyKey;
         bodyEl.replaceChildren(renderBody(message.body, message.mentions));
+        appendFiles(bodyEl, message.attachments);
       }
       const note = row.querySelector('.room-message-note');
       note.replaceChildren();
       if (message.reply_to != null)
         note.append(element('small', '回复 #' + message.reply_to));
       const delivery = deliverySummary(message);
+      deliveryDetails(message, note);
       if (delivery)
         note.append(element('small', delivery.label, 'room-delivery-status'));
       if (humanIsOwner() && message.seq != null)
@@ -477,8 +680,10 @@
           note.append(button('跳过', () => resolveDelivery(message, ref, 'skip'),
             '跳过投递给 ' + memberLabel(ref), 'room-retry'));
         }
-      if (!system && message.seq != null)
+      if (!system && message.seq != null && !row.classList.contains('mine'))
         note.append(button('回复', () => setReply(message), null, 'room-retry'));
+      if (!system && message.seq != null && message.body)
+        note.append(button('翻译', () => translateRow(bodyEl, message), '翻译成中文', 'room-retry'));
       if (message._state === 'failed') {
         note.append(button('重试发送', () => sendMessage(message), null, 'room-retry'));
       }
@@ -486,6 +691,10 @@
       next = row.nextElementSibling;
     }
     for (const row of old.values()) row.remove();
+    // Expanded translations and delivery actions can outgrow the estimate.
+    const nodes = messagesEl.getElementsByTagName('*');
+    while (nodes.length > 12000 && messagesEl.childElementCount > 1)
+      messagesEl.firstElementChild.remove();
     if (!open.messages.length)
       messagesEl.replaceChildren(element('p', '还没有消息，发第一条吧。', 'room-empty'));
     if (nearBottom || force) messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -596,7 +805,7 @@
       await api(roomPath('/deliveries/' + encodeURIComponent(message.seq) + '/' +
         encodeURIComponent(memberRef) + '/resolve', room), {action});
       if (open !== room) return;
-      chatStatus.textContent = action === 'retry' ? '已请求重试投递' : '已跳过该投递';
+      chatStatus.textContent = action === 'recheck' ? '已请求检查队列' : action === 'retry' ? '已请求重试投递' : '已跳过该投递';
       await pullMessages();
     } catch (error) {
       if (open === room) chatStatus.textContent = '投递处理失败：' + error.message;
@@ -622,9 +831,32 @@
     if (!open) return;
     el('room-member-count').textContent = '（' + open.members.length + '）';
     const signature = JSON.stringify([capabilities(), open.members.map(m =>
-      [m.member_ref, m.display_name, m.kind, m.role, m.state])]);
+      [m.member_ref, m.display_name, m.kind, m.role, m.state, m.provider, m.avatar, m.has_read_grant])]);
     if (signature !== memberSignature) {
       memberSignature = signature;
+      const choices = open.members.filter(m => m.kind === 'pane' && !m.observer && m.role !== 'observer' && m.state === 'joined');
+      const chips = [];
+      const chip = (title, token, ref) => {
+        const item = button(title, () => {
+          if (!mentionsIn(input.value).includes(ref)) {
+            input.value = (input.value.trimEnd().replace(/(^|\s)@$/, '$1') + ' @' + token + ' ').trimStart();
+            saveDraft();
+            paintComposerHint();
+          }
+          input.focus({preventScroll:true});
+        }, '提及 ' + title, 'room-recipient');
+        item.dataset.ref = ref;
+        chips.push(item);
+      };
+      if (choices.length && humanIsOwner()) chip('@全体','all','all');
+      for (const member of choices) {
+        const label = member.display_name || member.member_ref;
+        const agent = member.provider && harnessName(member.provider);
+        const title = agent && !label.toLowerCase().includes(agent.toLowerCase())
+          ? label + ' · ' + agent : label;
+        chip(title, uniqueToken(member), member.member_ref);
+      }
+      el('room-recipients').replaceChildren(...chips);
       const box = el('room-members');
       const old = new Map([...box.children].map(row => [row.dataset.ref, row]));
       let next = box.firstElementChild;
@@ -635,23 +867,29 @@
           row = element('div', null, 'room-member');
           row.dataset.ref = member.member_ref;
           const labels = element('span', null, 'room-member-labels');
-          labels.append(element('strong'), element('small'));
+          labels.append(button('', () => editAvatar(row._member), null, 'room-face'),
+            element('strong'), element('small'));
           const role = element('select', null, 'room-member-role');
           for (const value of ['coordinator', 'member', 'observer'])
-            role.append(new Option(value, value));
+            role.append(new Option({member:'成员', coordinator:'协调员', observer:'观察员'}[value], value));
           role.onchange = () => setMemberRole(row._member, role.value);
-          row.append(labels, role,
+          row.append(labels, button('打开 Chat', () => memberChat(row._member.member_ref), null, 'room-open-chat'), role,
             button('签发 grant', () => selectGrantTarget(row._member), null, 'room-member-grant'),
             button('移除', () => removeMember(row._member), null, 'room-member-remove'));
         }
         row._member = member;
+        const face = row.querySelector('.room-face');
+        face.textContent = avatar(member,member.member_ref);
+        face.setAttribute('aria-label','更换头像 ' + (member.display_name || member.member_ref));
         row.querySelector('strong').textContent = member.display_name || member.member_ref;
         row.querySelector('small').textContent =
-          [member.kind, member.role, member.state, member.member_ref].filter(Boolean).join(' · ');
+          [member.provider && harnessName(member.provider), member.kind === 'human' ? '房主' : member.role, member.kind !== 'human' && member.member_ref,
+           member.has_read_grant === false ? '未授权读取' : ''].filter(Boolean).join(' · ');
         const caps = capabilities();
         const isHuman = ['user', 'human'].includes(
           String(member.kind || '').toLowerCase()) ||
           member.member_ref === 'human:owner';
+        row.querySelector('.room-open-chat').hidden = isHuman;
         const remove = row.querySelector('.room-member-remove');
         remove.setAttribute('aria-label', '移除成员 ' + (member.display_name || member.member_ref));
         remove.hidden = member.role === 'owner' || isHuman || !caps.can_invite;
@@ -688,6 +926,7 @@
     room.detailAt = Date.now();
     el('room-send').disabled = false;
     renderMembers();
+    renderMessages();
     paintComposerHint();
   }
   function paintHead() {
@@ -703,6 +942,8 @@
     if (document.activeElement?.closest('#room-settings-form')) return;
     el('room-settings-name').value = open.room.name || '';
     el('room-settings-topic').value = open.room.topic || '';
+    el('room-directory-row').hidden = !open.room.directory;
+    el('room-directory').textContent = open.room.directory || '';
   }
   function paintPauseSetting() {
     if (!open) return;
@@ -738,6 +979,8 @@
       harnessIntent: null, timer: 0, detailAt: 0, pulling: false,
       opener: document.activeElement};
     open = instance;
+    el('room-translate').disabled = false;
+    mountFiles();
     msgSignature = memberSignature = candidateSignature = '';
     clearGrantToken();
     el('room-grant-ops').hidden = true;
@@ -749,6 +992,8 @@
     messagesEl.replaceChildren(element('p', '正在读取消息…', 'room-empty'));
     chatStatus.textContent = '';
     el('room-members').replaceChildren();
+    el('room-recipients').replaceChildren();
+    el('room-mention-candidates').hidden = true;
     el('room-candidates').replaceChildren();
     el('room-candidate-search').value = '';
     el('room-members-status').textContent = '';
@@ -756,7 +1001,11 @@
     setSide(null);
     paintHead();
     paintSettings();
+    window.TmuxAgents?.close();
+    if (document.body.classList.contains('viewer-open')) el('md-fold')?.click();
     overlay.hidden = false;
+    syncDock();
+    el('room-chat-close').focus({preventScroll:true});
     document.body.classList.add('room-open');
     renderList();
     try { await loadDetail(); } catch (error) {
@@ -766,9 +1015,9 @@
     await pullMessages(true);
     if (open !== instance) return;
     paintComposerHint();
-    input.focus({preventScroll: true});
+
     instance.timer = setInterval(() => {
-      if (open !== instance || document.hidden) return;
+      if (open !== instance || document.hidden || document.body.matches('.viewer-open')) return;
       pullMessages();
       if (Date.now() - instance.detailAt > DETAIL_POLL_MS)
         loadDetail().catch(() => {});
@@ -778,11 +1027,13 @@
     if (!open) return;
     saveDraft();
     clearInterval(open.timer);
+    files?.clear();
     clearGrantToken();
     el('room-grant-ops').hidden = true;
     const opener = open.opener;
     open = null;
     overlay.hidden = true;
+    syncDock();
     document.body.classList.remove('room-open');
     listSignature = '';
     renderList();
@@ -790,8 +1041,12 @@
   }
   el('room-chat-close').onclick = () => closeRoom();
   overlay.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { event.stopPropagation(); closeRoom(); }
-    if (event.key === 'Tab') {
+    if (event.key === 'Escape' && !event.isComposing) {
+      event.stopPropagation();
+      if (!side.hidden) { setSide(null); el('room-thread').focus(); }
+      else closeRoom();
+    }
+    if (event.key === 'Tab' && !overlay.classList.contains('docked')) {
       const focusable = [...overlay.querySelectorAll(
         'button:not([disabled]),input,select,textarea,[tabindex]')]
         .filter(item => item.offsetParent !== null);
@@ -822,15 +1077,25 @@
     // Sending before the roster arrives would turn an explicit
     // mention into a silent note. Keep the draft intact instead.
     if (!room.detailAt) { paintComposerHint(); return; }
-    const text = retry ? retry.body : input.value.trim();
+    if (!retry && el('room-translate').disabled) return;
+    if (!retry && files?.blocked()) { chatStatus.textContent = '请等待上传完成，或重试失败的附件'; return; }
+    const items = retry ? [] : files?.snapshot() || [];
+    if (items.some(item => item.pane !== room.id || !item.receipt?.id)) {
+      chatStatus.textContent = '附件未确认，请重新添加';
+      return;
+    }
+    const attachments = items.map(item => item.receipt);
+    const text = retry ? retry.body : input.value.trim() || (items.length ? '附件' : '');
     if (!text) return;
     const message = retry || {seq: null, room_id: room.id, sender_ref: 'me',
-      sender_name: '我', kind: 'user', body: text, mentions: mentionsIn(text),
+      sender_name: '我', kind: 'user', body: text, attachments, mentions: mentionsIn(text),
       reply_to: room.reply?.seq ?? null, created_at: Date.now(),
       client_msg_id: newId()};
     message._state = 'pending';
     if (!retry) {
+      chatStatus.textContent = '';
       room.messages.push(message);
+      files?.consume(items);
       input.value = '';
       drafts.delete(room.id);
     }
@@ -839,6 +1104,7 @@
       const data = await api(roomPath('/messages', room), {text: message.body,
         ...(message.mentions?.length ? {mentions: message.mentions} : {}),
         ...(message.reply_to != null ? {reply_to: message.reply_to} : {}),
+        ...(message.attachments?.length ? {file_ids:message.attachments.map(file => file.id)} : {}),
         client_msg_id: message.client_msg_id});
       if (!retry) room.reply = null;
       if (data.message) mergeMessages(room, [data.message]);
@@ -868,8 +1134,10 @@
     if (!open) { hint.textContent = ''; return; }
     if (!open.detailAt) { hint.textContent = '正在读取成员…'; return; }
     const mentions = mentionsIn(input.value);
+    for (const chip of el('room-recipients').children)
+      chip.setAttribute('aria-pressed', String(mentions.includes(chip.dataset.ref)));
     if (!mentions.length)
-      hint.textContent = '@成员唤醒，无 @ 为静默记录（note，不唤醒任何成员）。';
+      hint.textContent = '无 @ 为静默记录 · 选择上方成员唤醒';
     else
       hint.textContent = '将唤醒：' + mentions.map(ref =>
         ref === 'all' ? '@all 全体成员' : '@' + memberLabel(ref)).join('、');
@@ -885,14 +1153,15 @@
       ...open.members
         .filter(m => !['user', 'human'].includes(String(m.kind || '').toLowerCase()))
         .map(m => ({label: '@' + (m.display_name || m.member_ref),
-                    insert: '@' + (m.display_name || m.member_ref),
-                    sub: m.member_ref})),
-    ].filter(row => row.label.toLowerCase().includes(query)).slice(0, 8);
+                    insert: '@' + uniqueToken(m),
+                    sub: [m.provider && harnessName(m.provider), m.member_ref].filter(Boolean).join(' · ')})),
+    ].filter(row => (row.label + ' ' + row.sub).toLowerCase().includes(query)).slice(0, 8);
     box.replaceChildren(...rows.map(row => {
       const item = button('', () => {
         const at = input.selectionStart ?? input.value.length;
         const before = input.value.slice(0, at).replace(/@[^\s@]*$/, row.insert + ' ');
         input.value = before + input.value.slice(at);
+        saveDraft();
         input.focus({preventScroll: true});
         paintComposerHint();
       }, '提及 ' + row.label, 'room-mention-candidate');
@@ -908,6 +1177,9 @@
   function setSide(which) {
     const showMembers = which === 'members', showSettings = which === 'settings';
     side.hidden = !(showMembers || showSettings);
+    el('room-thread').setAttribute('aria-pressed', String(side.hidden));
+    overlay.querySelector('.room-main').hidden = !side.hidden;
+    side.scrollTop = 0;
     el('room-members-section').hidden = !showMembers;
     el('room-settings-section').hidden = !showSettings;
     el('room-members-toggle').setAttribute('aria-expanded', String(showMembers));
@@ -916,6 +1188,7 @@
     if (showMembers) { renderCandidates(); loadGrants(); syncHarnessHosts(); }
     if (showSettings) { paintSettings(); paintPauseSetting(); }
   }
+  el('room-thread').onclick = () => setSide(null);
   el('room-members-toggle').onclick = () =>
     setSide(side.dataset.view === 'members' ? null : 'members');
   el('room-settings-toggle').onclick = () =>
@@ -938,12 +1211,13 @@
             /^(muse|dsh|workbuddy):/.test(String(pane.id))) continue;
         seen.add(pane.id);
         const name = pane.custom_name || pane.title || pane.window_name || pane.id;
+        const harness = harnessName(pane.provider || pane.agent || pane.command);
         const sub = [host.name || host.id,
           pane.number ? '#' + pane.number : '',
-          pane.bot_chat ? 'Bot Chat' : pane.provider || pane.command || '']
+          pane.bot_chat ? 'Bot Chat' : '']
           .filter(Boolean).join(' · ');
-        rows.push({target: pane.id, name, sub,
-          hay: [name, sub, pane.id, pane.session, pane.target, pane.bot_chat]
+        rows.push({target: pane.id, name, sub, harness,
+          hay: [name, sub, harness, pane.id, pane.session, pane.target, pane.bot_chat]
             .filter(Boolean).join(' ').toLowerCase()});
       }
     }
@@ -959,7 +1233,7 @@
       .filter(row => terms.every(term =>
         window.TmuxSearch ? window.TmuxSearch.matches(row.hay, term) : row.hay.includes(term)))
       .slice(0, 40);
-    const signature = JSON.stringify([query, rows.map(r => r.target), [...memberRefs]]);
+    const signature = JSON.stringify([query, rows.map(r => [r.target,r.harness,r.name,r.sub]), [...memberRefs]]);
     if (signature === candidateSignature) return;
     candidateSignature = signature;
     const box = el('room-candidates');
@@ -967,7 +1241,8 @@
       const item = button('', () => addMember(row), '添加 ' + row.name + ' 到聊天室', 'room-candidate');
       const labels = element('span', null, 'room-member-labels');
       labels.append(element('strong', row.name), element('small', row.sub));
-      item.append(labels, element('span', '添加', 'room-candidate-add'));
+      item.append(element('span', row.harness, 'room-harness-badge'), labels,
+        element('span', '添加', 'room-candidate-add'));
       return item;
     }));
     if (!rows.length)
@@ -1122,7 +1397,8 @@
           (check.disabled ? '（需 coordinator）' : '')));
         return label;
       }));
-    el('room-grant-issue').focus();
+    box.scrollIntoView({block:'nearest'});
+    el('room-grant-issue').focus({preventScroll:true});
   }
   el('room-grant-cancel').onclick = () => {
     if (open) open.grantTarget = null;

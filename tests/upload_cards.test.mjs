@@ -80,3 +80,22 @@ test('扩展名判断只认图片', () => {
     assert.ok(!cards.isImage(name), name);
   }
 });
+
+test('absolute prompts retain the same safe pane thumbnail URL', () => {
+  const cards = load();
+  const html = cards.bubbleHtml('user uploaded file “/srv/work/upload_files/report.png”', '%4');
+  assert.match(html,/uploads\/report\.png\?thumb=1/);
+  assert.doesNotMatch(html,/srv|work|%2F/);
+});
+
+test('chat uses the original upload directory after a pane changes directory', async () => {
+  const code = readFileSync(join(here, '..', 'web', 'assets', 'composer-files.js'), 'utf8');
+  const window = {TmuxUpload:{upload: async () => ({})}};
+  const document = {body:{addEventListener(){}}};
+  vm.runInNewContext(code, {window,document,encodeURIComponent});
+  let cwd = '/srv/project alpha';
+  const composer = window.TmuxFiles.mount({pane:()=>'%4',path:()=>cwd});
+  await composer.add([{name:'report.md',size:4,type:'text/plain'}]);
+  cwd = '/other';
+  assert.equal(composer.prompt(),'user uploaded file “/srv/project alpha/upload_files/report.md”');
+});

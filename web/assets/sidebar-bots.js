@@ -1,3 +1,38 @@
+// Presets are stable wire IDs. The picker never accepts external image URLs.
+window.TmuxAvatars = (() => {
+  const faces = {fox:'🦊',owl:'🦉',panda:'🐼',orca:'🐳',cat:'🐱',dog:'🐶',frog:'🐸',bee:'🐝',
+    octopus:'🐙',lion:'🦁',robot:'🤖',alien:'👽',rocket:'🚀',moon:'🌙',sun:'☀️',tree:'🌲'};
+  function choose(label, current, save) {
+    const dlg = document.createElement('dialog');
+    dlg.className = 'avatar-picker';
+    const title = document.createElement('strong');
+    title.textContent = label + ' · 更换头像';
+    dlg.setAttribute('aria-label',title.textContent);
+    const grid = document.createElement('div'), status = document.createElement('p');
+    status.setAttribute('role','status');
+    const cancel = document.createElement('button');
+    cancel.textContent = '取消';
+    cancel.onclick = () => dlg.close();
+    for (const [id,icon] of Object.entries({...faces, '':'默认'})) {
+      const pick = document.createElement('button');
+      pick.textContent = icon;
+      pick.setAttribute('aria-pressed', String(id === (current || '')));
+      pick.onclick = async () => {
+        if (dlg.dataset.busy) return;
+        dlg.dataset.busy = '1';
+        try { await save(id); dlg.close(); }
+        catch (e) { status.textContent = e.message; delete dlg.dataset.busy; }
+      };
+      grid.append(pick);
+    }
+    dlg.append(title,grid,status,cancel);
+    dlg.onclose = () => dlg.remove();
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+  return {choose, icon:(id, fallback) => faces[id] || Array.from(fallback || '?')[0]};
+})();
+
 // Shared by Chat, Home and Grid. Catalogs load only while browsing Bots.
 (() => {
   const el = id => document.getElementById(id);
@@ -381,7 +416,11 @@
     const old = [...list.children].filter(g => g.dataset.host === id);
     const previous = new Map(old.map(g => [g.dataset.id,g]));
     for (const bot of data?.bots || []) {
-      if (previous.delete(bot.id)) continue;
+      const existing = previous.get(bot.id);
+      if (previous.delete(bot.id)) {
+        existing.querySelector('.bot-avatar').textContent = TmuxAvatars.icon(bot.avatar,bot.name);
+        continue;
+      }
       const group = element('div',null,'bot-group');
       group.dataset.id = bot.id;
       group.dataset.host = id;
@@ -394,7 +433,7 @@
       });
       title.className = 'bot-heading';
       title.setAttribute('aria-expanded','true');
-      const badge = element('span',Array.from(bot.name)[0],'bot-avatar');
+      const badge = element('span',TmuxAvatars.icon(bot.avatar,bot.name),'bot-avatar');
       badge.setAttribute('aria-hidden','true');
       const hue = Array.from(id + '/' + bot.id).reduce((value,char) => (value * 31 + char.codePointAt(0)) % 360,0);
       badge.style.setProperty('--bot-hue',String(hue));
@@ -446,6 +485,17 @@
       const owner = shared ? [] : [['share','分享'],...(bot.agent === 'hermes' ? [['tools','导入工具']] : []),['delete','删除']];
       for (const [kind,label] of [['soul','Soul'],['user','User'],['memory','Memory'],...owner]) {
         actions.append(button(label,() => edit(host,bot,kind)));
+      }
+      if (!shared) {
+        const face = button(TmuxAvatars.icon(bot.avatar, bot.name), () =>
+          TmuxAvatars.choose(bot.name,bot.avatar,async avatar => {
+            await api(pathFor(host,bot)+'/avatar',{avatar},'PUT');
+            bot.avatar = avatar;
+            face.textContent = TmuxAvatars.icon(avatar,bot.name);
+            renderHost(host);
+          }),bot.name+' · 更换头像');
+        face.className = 'bot-avatar-change';
+        actions.prepend(face);
       }
       row.append(title,actions);
       return row;
