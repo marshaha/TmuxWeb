@@ -215,8 +215,10 @@
   .relay-location .relay-receipt,.relay-location.relay-receipt{outline:2px solid var(--green);outline-offset:-2px}
   #relay-receipts{margin-inline:auto;min-width:0;font-size:13px;overflow-wrap:anywhere}
   .relay-receipt{margin:6px 0;padding:9px 12px;border:1px dashed var(--green);border-radius:10px;background:var(--card)}
-  #relay-receipts .relay-receipt{inline-size:fit-content;max-inline-size:min(100%,68ch);margin-inline-start:auto;padding:5px 9px}
-  #relay-receipts .relay-receipt p{margin:3px 0}
+  #relay-receipts summary{cursor:pointer;color:var(--muted);padding:10px 0;text-align:end}
+  .chat-user-wrap.outgoing-relay{min-width:0;max-width:100%;font-size:13px;overflow-wrap:anywhere}
+  :is(#relay-receipts,.outgoing-relay) .relay-receipt{box-sizing:border-box;inline-size:fit-content;max-inline-size:min(100%,68ch);margin-inline-start:auto;padding:5px 9px}
+  :is(#relay-receipts,.outgoing-relay) .relay-receipt p{margin:3px 0}
   .receipt-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 10px}
   .receipt-head time{color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
   .receipt-route{color:var(--muted);font-weight:650;font-variant-numeric:tabular-nums}

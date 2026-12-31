@@ -1628,19 +1628,46 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const changed=ledger.calls.length || result.calls.length;
       ledger.calls=result.calls;
       if(!changed)return;
-      const anchor=state.stick?null:firstVisibleMessage();
-      renderTranscriptNow();
-      if(anchor)restoreAnchor(anchor);
-      else if(state.stick)scroll.scrollTop=scroll.scrollHeight;
-      if(outboundSnapshot?.pane===pane)showOutbound(outboundSnapshot.calls,outboundSnapshot.panes,outboundSnapshot.at);
+      redrawRelayTimeline();
     }).catch(()=>{}).finally(()=>{ledger.pending=false;});
+  }
+  function redrawRelayTimeline(){
+    // A queued streaming frame already reads the latest receipts. Never cancel its newer messages.
+    if(transcriptRenderPending || state.mode!=='chat')return;
+    const anchor=state.stick?null:firstVisibleMessage();
+    renderTranscriptNow();
+    if(anchor)restoreAnchor(anchor);
+    else if(state.stick)scroll.scrollTop=scroll.scrollHeight;
   }
   function relayTimeline(live){
     const view=relayView;
-    if(view?.history)return view.history;
+    if(view?.history){renderUnplacedReceipts([]);return view.history;}
     const slot=senderSlot(view,live);
     const rows=slot<0?live:[...live.slice(0,slot),view.sender,...live.slice(slot)];
-    const calls=senderLedger?.pane===state.selected && senderLedger.session===state.transcriptSession ? senderLedger.calls : [];
+    const history=senderLedger?.pane===state.selected && senderLedger.session===state.transcriptSession ? senderLedger.calls : [];
+    const snapshot=outboundSnapshot?.pane===state.selected ? outboundSnapshot.calls : [];
+    let calls=history;
+    const unplaced=[];
+    if(snapshot.length){
+      // Status includes calls (e.g. plugin asks) that never enter relay-history.
+      // A bound ledger record owns the full question. Status previews are limited to 280 chars.
+      const seen=new Set(history.map(call=>call.id)),extra=[];
+      let first;
+      for(const row of live){
+        first=messageDate(row.timestamp)?.getTime()/1000;
+        if(first)break;
+      }
+      for(const call of snapshot){
+        if(seen.has(call.id) || (slot>=0 && call.id===view.id))continue;
+        seen.add(call.id);
+        const at=sentAt(call);
+        if(first && Number.isFinite(at) && at>=first)extra.push(call);
+        else if(!first || !Number.isFinite(at) || awaitingRelay(call))unplaced.push(call);
+      }
+      if(extra.length)calls=history.concat(extra).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
+    }
+    if(view?.outbound && slot<0 && !calls.some(c=>c.id===view.id) && !unplaced.some(c=>c.id===view.id))unplaced.push(view.outbound);
+    renderUnplacedReceipts(unplaced);
     if(!calls.length)return slot===0?rows.slice(0,TRANSCRIPT_PAGE_MAX):rows;
     const merged=[];
     let i=0;
@@ -1650,7 +1677,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     for(const row of rows){
       const at=messageDate(row.timestamp)?.getTime()/1000;
-      while(i<calls.length && calls[i].created<=at)insert(calls[i++]);
+      while(i<calls.length && calls[i].created<at)insert(calls[i++]);
       merged.push(row);
     }
     while(i<calls.length)insert(calls[i++]);
@@ -1683,18 +1710,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
           // A history poll may have placed the sender while context was loading.
           const placed=state.renderedMessages.get('relay:'+view.id)?.node;
           if(placed){focusRelay(view,placed);return;}
-          view.outbound=result.call;
-          const box=$('relay-receipts');
-          let receipt=box.querySelector('[data-call-id="'+view.id+'"]');
-          if(!receipt){
-            const later=[...box.children].find(card=>Number(card.dataset.sentAt)>sentAt(result.call));
-            const html=relayCard(result.call,{text:result.call.question},result.notice);
-            if(later)later.insertAdjacentHTML('beforebegin',html);
-            else box.insertAdjacentHTML('beforeend',html);
-            box.hidden=false;
-            receipt=box.querySelector('[data-call-id="'+view.id+'"]');
-          }
-          focusRelay(view,receipt);
+          view.outbound={...result.call,deliveryLabel:result.notice};
+          renderTranscriptNow();
+          const receipt=state.renderedMessages.get('relay:'+view.id)?.node ||
+            $('relay-receipts').querySelector('[data-call-id="'+view.id+'"]');
+          if(receipt)focusRelay(view,receipt);
         }
         toast(result.notice||'会话记录已切换，无法定位原消息。',5000);
         view.failed=true;
@@ -1740,43 +1760,60 @@ import {marked} from '/assets/marked.esm.js?v=1';
       readRelayHistory(view);
     }
   }
-  function showOutbound(calls, panes, observedAt){
+  function awaitingRelay(call){
+    return ['waiting','ready','sending'].includes(call.return_state) || ['assigned','working'].includes(call.task_stage)
+      || call.status==='running';
+  }
+  function outboundLabel(call,panes,observedAt){
+    const live=panes.find(p=>p.id===call.child);
+    const recent=observedAt>=call.created&&Date.now()/1000-observedAt<90;
+    const phase=({submitted:'已提交 · 尚未确认接收',pasted:'已粘贴',unsubmitted:'已粘贴 · 回车未确认',
+      retrying:'正在重试回车',working:'对方已开始',blocked:'等待人工确认'})[call.progress]||'尚未确认接收';
+    let label=phase;
+    if(call.status==='timeout')label='等待超时 · '+phase;
+    else if(call.status==='error'&&call.progress!=='unsubmitted')label='发送失败';
+    else if(call.status==='ok'&&call.source!=='message')label='已回复';
+    else if(recent&&live?.needs_input&&['submitted','working','blocked'].includes(call.progress))label='目标会话等待人工处理';
+    else if(call.source==='message'&&call.progress==='submitted'&&recent&&live?.status==='busy')label='已提交 · 目标会话运行中';
+    if(call.received_at && !(call.relay_ask && ['ok','timeout','error'].includes(call.status)))label='目标会话已接收';
+    const returned={ready:'已回复 · 等待发送方空闲',sending:'正在回传 · 待确认',submitted:'回复已提交给发送方',received:'发送方已接收回复',uncertain:'回传未确认，请核对发送方 Chat',session_changed:'原会话已切换，回复保留在此'};
+    if(returned[call.return_state])label=returned[call.return_state];
+    return label;
+  }
+  function renderUnplacedReceipts(calls){
     const box=$('relay-receipts');
-    outboundSnapshot={pane:state.selected,calls,panes,at:observedAt};
-    const historyIds=new Set(senderLedger?.pane===state.selected && senderLedger.session===state.transcriptSession
-      && !relayView?.history ? senderLedger.calls.map(call=>call.id) : []);
-    calls=calls.filter(call=>!historyIds.has(call.id));
-    // What was sent before the first message on screen belongs to the history above it, not under the
-    // conversation: after a compaction every notice of the last day used to pile up here. Work that is
-    // still owed an answer stays.
-    const shownFrom=messageDate(state.transcriptMessages.find(m=>m.timestamp)?.timestamp)?.getTime()/1000 || 0;
-    const owed=call=>['waiting','ready','sending'].includes(call.return_state) || ['assigned','working'].includes(call.task_stage);
-    if(shownFrom)calls=calls.filter(call=>call.created>=shownFrom || owed(call));
-    if(relayView?.outbound && !state.renderedMessages?.has('relay:'+relayView.id) && !calls.some(call=>call.id===relayView.id))calls=[...calls,relayView.outbound];
-    const current=relayView?.sender && calls.find(call=>call.id===relayView.id);
-    if(current && (current.received_at!==relayView.call.received_at || current.status!==relayView.call.status || current.return_state!==relayView.call.return_state || current.task_stage!==relayView.call.task_stage)){
-      relayView.call={...relayView.call,...current};
-      renderTranscriptNow();
+    if(!calls.length){
+      if(!box.hidden){box.hidden=true;box.replaceChildren();delete box.dataset.sig;}
+      return;
     }
-    const html=calls.filter(call=>!relayView?.sender || call.id!==relayView.id || !state.renderedMessages?.has(relayView.sender.id))
-      .sort((a,b)=>sentAt(a)-sentAt(b)).map(call=>{
-      const live=panes.find(p=>p.id===call.child);
-      const recent=observedAt>=call.created&&Date.now()/1000-observedAt<90;
-      const phase=({submitted:'已提交 · 尚未确认接收',pasted:'已粘贴',unsubmitted:'已粘贴 · 回车未确认',
-        retrying:'正在重试回车',working:'对方已开始',blocked:'等待人工确认'})[call.progress]||'尚未确认接收';
-      let label=phase;
-      if(call.status==='timeout')label='等待超时 · '+phase;
-      else if(call.status==='error'&&call.progress!=='unsubmitted')label='发送失败';
-      else if(call.status==='ok'&&call.source!=='message')label='已回复';
-      else if(recent&&live?.needs_input&&['submitted','working','blocked'].includes(call.progress))label='目标会话等待人工处理';
-      else if(call.source==='message'&&call.progress==='submitted'&&recent&&live?.status==='busy')label='已提交 · 目标会话运行中';
-      if(call.received_at && !(call.relay_ask && ['ok','timeout','error'].includes(call.status)))label='目标会话已接收';
-      const returned={ready:'已回复 · 等待发送方空闲',sending:'正在回传 · 待确认',submitted:'回复已提交给发送方',received:'发送方已接收回复',uncertain:'回传未确认，请核对发送方 Chat',session_changed:'原会话已切换，回复保留在此'};
-      if(returned[call.return_state])label=returned[call.return_state];
-      return relayCard(call,{text:call.question},label);
-    }).join('');
-    box.hidden=!html;
-    if(box.dataset.sig!==html){box.dataset.sig=html;box.innerHTML=html;}
+    const html=calls.sort((a,b)=>sentAt(a)-sentAt(b)).map(call=>
+      relayCard(call,{text:call.question},call.deliveryLabel)).join('');
+    const target=relayView?.outbound && calls.some(c=>c.id===relayView.id);
+    if(box.dataset.sig!==html){
+      const expanded=box.firstElementChild?.open;
+      const waiting=calls.filter(awaitingRelay).length;
+      box.dataset.sig=html;
+      box.innerHTML='<details><summary>其他协作记录 · '+calls.length+(waiting?' · '+waiting+' 待处理':'')+'</summary>'+html+'</details>';
+      box.firstElementChild.open=!!expanded;
+      box.hidden=false;
+    }
+    if(target && relayView.pending)box.firstElementChild.open=true;
+  }
+  function showOutbound(calls,panes,observedAt){
+    const pane=state.selected;
+    const rows=calls.filter(c=>c.id && c.parent===pane).map(call=>({
+      ...call,deliveryLabel:outboundLabel(call,panes,observedAt)
+    }));
+    // Duration changes every poll. Only redraw for changes visible in Chat.
+    const sig=JSON.stringify(rows.map(c=>[c.id,c.created,c.child,c.question,c.deliveryLabel,c.task_stage,c.status,c.return_state,c.received_at,c.progress]));
+    if(outboundSnapshot?.pane===pane && outboundSnapshot.sig===sig)return;
+    const hadCalls=outboundSnapshot?.calls.length;
+    outboundSnapshot={pane,calls:rows,sig};
+    if(!rows.length && !hadCalls)return;
+    const current=relayView?.sender && rows.find(call=>call.id===relayView.id);
+    if(current)relayView.call={...relayView.call,...current};
+    if(state.transcriptMessages.length || senderLedger?.calls.length)redrawRelayTimeline();
+    else if(!relayView?.history)renderUnplacedReceipts(rows.slice());
   }
   async function refreshPaneStates(){
     const now=Date.now();
@@ -1784,9 +1821,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     state.stateAt=now;
     refreshSenderLedger();
     try{
-      const sender=state.selected;
+      const sender=state.selected,selection=paneSelection;
       const {panes=[],outbound=[],observed_at=0}=await api('/api/panes/status'+(sender?'?sender='+encodeURIComponent(sender):''));
-      if(sender===state.selected)showOutbound(outbound,panes,observed_at);
+      if(sender===state.selected && selection===paneSelection)showOutbound(outbound,panes,observed_at);
       state.paneState=new Map(panes.map(p=>[p.id,p.status]));
       const needs=new Map(panes.filter(p=>p.needs_input&&p.prompt).map(p=>[p.id,p.prompt]));
       const changed=needs.size!==(state.needsInput?.size||0) ||
@@ -4861,7 +4898,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     syncAttachTitle(id);
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
-    $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
+    $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');renderUnplacedReceipts([]);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
       const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('handoff-open').disabled=!selectedCaps().handoff_source||!!window.TmuxShare;$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!harnessPane(id))TmuxAgents.refresh();
     const searchBtn=$('chat-search-button');if(searchBtn)searchBtn.disabled=false;syncFavButton();
     queueState.items=[];renderQueueStrip();
@@ -5213,8 +5250,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   function transcriptBubble(message, plain=false, receipt='', call=null, wire=null, allowQuote=false){
     if(call){
-      const label=call.return_state==='received'?'发送方已接收回复':call.relay_ask && call.status==='ok'?'已回复':call.status==='timeout'?'等待超时':call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收');
-      return `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${relayCard(call,message,label)}</div></article>`;
+      const label=call.deliveryLabel || (call.return_state==='received'?'发送方已接收回复':call.relay_ask && call.status==='ok'?'已回复':call.status==='timeout'?'等待超时':call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收'));
+      return `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap outgoing-relay">${relayCard(call,message,label)}</div></article>`;
     }
     if(message.role==='delivery' && dshPane(state.selected)){
       const files=message.files || [], shown=files.slice(0,8);
@@ -5386,7 +5423,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const senderCall=message.senderCall || (message===relayView?.sender?relayView.call:null);
       const wire=wireTurns.get(source);
       const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,
-        message.role==='assistant' && selectedCaps().translate,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,JSON.stringify(message.widgets||null),message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
+        message.role==='assistant' && selectedCaps().translate,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.deliveryLabel,senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,JSON.stringify(message.widgets||null),message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
         message.attachments?JSON.stringify(message.attachments):null,message.remote_files?JSON.stringify(message.remote_files):null,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child),allowQuote];
@@ -5422,14 +5459,6 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(steps)syncStepActivity(agentWorking());
     host.classList.add('active');$('message-shell').hidden=true;
     if(changed){enhancePathsLazy(host,true);if(PERF_MODE)watchVisibility(host);clientTrace(messages,'update');}
-    if(relayView?.side==='sent' && (relayView.sender || relayView.outbound)){
-      const placed=state.renderedMessages.get('relay:'+relayView.id)?.node;
-      const box=$('relay-receipts'),duplicate=box.querySelector('[data-call-id="'+relayView.id+'"]');
-      if(placed && duplicate){
-        if(document.activeElement===duplicate)focusRelay(relayView,placed);
-        duplicate.remove();delete box.dataset.sig;box.hidden=!box.childElementCount;
-      }
-    }
     locateRelay();
   }
   const CODE_LANG_RE=/language-([\w+#-]+)/;

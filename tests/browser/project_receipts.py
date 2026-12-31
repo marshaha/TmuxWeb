@@ -120,9 +120,10 @@ def main():
                 empty_group=page.locator(f'details[data-tree="project:{extra}"]')
                 expect(empty_group.locator('summary')).to_contain_text('· 0')
                 page.goto('http://tmuxweb.test/?pane=%254',wait_until='domcontentloaded')
-                expect(page.locator('#relay-receipts')).to_contain_text('等待人工处理')
-                expect(page.locator('#relay-receipts a')).to_have_attribute('href','/?pane=robo~%254&relay=abc123def456&side=received')
-                receipt=page.locator('#relay-receipts article')
+                receipt=page.locator('#transcript-messages .outgoing-relay article')
+                expect(receipt).to_contain_text('等待人工处理')
+                expect(receipt.locator('a')).to_have_attribute('href','/?pane=robo~%254&relay=abc123def456&side=received')
+                expect(page.locator('#relay-receipts')).to_be_hidden()
                 expect(receipt.locator('.receipt-route')).to_have_text('#4 → #125')
                 expect(receipt.locator('p')).to_have_text('检查超时原因 <RTL> '+('abcdefgh'*24))
                 assert receipt.evaluate("""card=>{

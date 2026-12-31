@@ -45,6 +45,8 @@ def main():
                             created=1700000000, received_at=1700000500, status="ok", progress="submitted", task_stage="delivered", task_result=answer)
             for width in (1440,1180,1024,900,834,768,390):
                 displayed=turns
+                extra=[]
+                held_status=[]
                 page=browser.new_page(viewport={"width":width,"height":844},service_workers="block",timezone_id="Asia/Shanghai")
                 def route(r):
                     path=urlsplit(r.request.url).path
@@ -57,9 +59,14 @@ def main():
                         return r.fulfill(json={"revision":"fixture","calls":[dict(outbound,id="12"*6,
                             created=1700000001,question="已归档协作记录",return_state="received")]})
                     if path=="/api/panes/status":
-                        return r.fulfill(json={"panes":[], "outbound":[dict(outbound, id="ef"*6, created=1700000060, received_at=1700000061, question="进度？"), outbound,
-                            dict(outbound, id="aa"*6, created=1699990000, received_at=1699990001, question="昨天的旧通知")]
-                                               if "sender=child" in r.request.url else []})
+                        status={"panes":[], "outbound":[dict(outbound, id="ef"*6, created=1700000060, received_at=1700000061, question="进度？"), outbound,
+                            dict(outbound, id="aa"*6, created=1699990000, received_at=1699990001, question="昨天的旧通知"),
+                            dict(outbound,id="12"*6,created=1700000001,question="短预览不应重复"),*extra]
+                                               if "sender=child" in r.request.url else []}
+                        if extra and status["outbound"]:
+                            held_status.append((r,status))
+                            return
+                        return r.fulfill(json=status)
                     if path.endswith("/transcript"):
                         return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":f"{len(displayed)}:{displayed[-1]['id']}"})
                     return r.fulfill(json={"panes":[],"messages":[],"items":[],"prefs":{}})
@@ -140,18 +147,26 @@ def main():
                     expect(cards.locator("time")).to_have_count(500)
                     nodes=page.locator("*").count()
                     assert nodes<=12000,nodes
-                displayed=[{"id":"history-start","role":"assistant","text":"已开始","timestamp":1700000000}]
+                displayed=[{"id":"history-start","role":"assistant","text":"已开始","timestamp":1700000000},
+                           {"id":"mid","role":"user","text":"下一步","timestamp":1700000030000},
+                           {"id":"latest","role":"assistant","text":"最新答复","timestamp":"2023-11-14T22:15:20Z"}]
                 page.goto("http://tmuxweb.test/?pane=child~%250")
                 archived=page.locator('#transcript-messages [data-call-id="'+('12'*6)+'"]')
                 expect(archived).to_contain_text("已归档协作记录")
                 page.reload()
                 expect(archived).to_have_count(1)
                 expect(archived).to_contain_text("发送方已接收回复")
-                receipts=page.locator("#relay-receipts .relay-receipt")
-                expect(receipts).to_have_count(2, timeout=20000)
+                receipts=page.locator("#transcript-messages .outgoing-relay .relay-receipt")
+                expect(receipts).to_have_count(3, timeout=20000)
+                expect(page.locator("#relay-receipts")).to_be_hidden()
+                expect(page.locator("#transcript-messages")).not_to_contain_text("短预览不应重复")
+                expect(page.locator("#transcript-messages")).not_to_contain_text("昨天的旧通知")
+                rows=page.locator("#transcript-messages > .chat-message")
+                assert rows.evaluate_all("items=>items.map(m=>m.dataset.id)")==[
+                    "history-start","relay:"+call["id"],"relay:"+"12"*6,"mid","relay:"+"ef"*6,"latest"]
                 # A notice sent before the first message on screen is history, not something pending below it.
                 expect(page.locator("#relay-receipts")).not_to_contain_text("昨天的旧通知")
-                progress, short = receipts.nth(0), receipts.nth(1)
+                progress, short = receipts.nth(0), receipts.nth(2)
                 expect(progress.locator(".receipt-route")).to_have_text("child#1 → #42")
                 expect(progress.locator("time")).to_have_attribute("datetime","2023-11-14T22:13:20.000Z")
                 expect(progress.locator("time")).to_contain_text("06:13:20")
@@ -170,6 +185,33 @@ def main():
                 assert bounds["width"]<=720 and bounds["chrome"]<65,bounds
                 assert short.bounding_box()["width"] < bounds["width"]-30,bounds
                 print(f"  outbound receipt {bounds['width']:.0f}×{bounds['height']:.0f}",flush=True)
+                # A batch of completed plugin asks from status only, in reverse delivery order.
+                # No time-matched ledger entry, no lingering stack below the latest assistant turn.
+                extra=[dict(outbound,id=f"{i:012x}",source="plugin",created=1700000000+i,
+                            task_stage="",relay_ask=False,received_at=0,question=f"第{i}条") for i in range(8,0,-1)]
+                extra.append(dict(outbound,id="ff"*6,status="running",task_stage="working",
+                                  created=1699990000,question="之前仍在处理的任务"))
+                page.reload()
+                expect(archived).to_have_count(1)
+                expect(rows.last).to_have_attribute("data-id","latest")
+                latest_node=rows.last.element_handle()
+                assert held_status
+                for request,status in held_status:
+                    request.fulfill(json=status)
+                expect(receipts).to_have_count(11)
+                assert latest_node.evaluate("el=>el.isConnected")
+                expect(receipts.filter(has_text="第").get_by_text("已回复", exact=True)).to_have_count(8)
+                expect(rows.last).to_have_attribute("data-id","latest")
+                times=receipts.evaluate_all("items=>items.map(el=>Number(el.dataset.sentAt))")
+                assert times==sorted(times),times
+                other=page.locator("#relay-receipts summary")
+                expect(other).to_contain_text("1 待处理")
+                prior=page.locator("#relay-receipts article")
+                expect(prior).to_have_count(1)
+                expect(prior).to_be_hidden()
+                other.click()
+                expect(prior).to_be_visible()
+                expect(prior).to_contain_text("之前仍在处理的任务")
                 page.close()
                 print(f"{width}px pass",flush=True)
             browser.close()
