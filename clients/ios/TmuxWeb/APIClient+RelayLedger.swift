@@ -180,7 +180,7 @@ struct RelayLedgerCard: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
-                if let created = call.created, created > 0 {
+                if let created = RelayTimeline.validTimestamp(call.created) {
                     Text(Date(timeIntervalSince1970: created),
                          format: .dateTime.month().day().hour().minute())
                         .font(.caption2)

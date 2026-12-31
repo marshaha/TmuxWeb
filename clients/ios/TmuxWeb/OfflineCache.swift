@@ -57,7 +57,7 @@ enum OfflineCache {
     }
 
     /// Transcript messages kept per pane (tail only).
-    static let transcriptMessageLimit = 40
+    static let transcriptMessageLimit = TailSwitchLogic.initialLimit
 
     private struct Envelope: Codable {
         var savedAt: Double
@@ -169,9 +169,14 @@ enum OfflineCache {
     /// the parsed JSON (the model is Decodable-only); `signature`
     /// / `unchanged` are stripped so a later poll cannot be told
     /// "unchanged" against this shortened copy.
-    static func saveTranscriptData(paneId: String, data: Data) {
-        save(truncatedTranscript(data),
-             key: transcriptKey(paneId: paneId))
+    /// Explicit scope (profile|baseURL): a late response for
+    /// profile A landing after a switch to B must write A's
+    /// entry, never B's (same rule as workspace tabs).
+    static func saveTranscriptData(paneId: String, data: Data,
+                                   scope: String) {
+        saveFull(truncatedTranscript(data),
+                 fullKey: scopeHash(scope) + ":"
+                     + transcriptKey(paneId: paneId))
     }
 
     /// Persist the merged in-memory tail after an incremental
@@ -182,7 +187,8 @@ enum OfflineCache {
                                        messages: [ChatMessage],
                                        provider: String?,
                                        model: String?,
-                                       hasMore: Bool) {
+                                       hasMore: Bool,
+                                       scope: String) {
         let tail = messages.suffix(transcriptMessageLimit)
         let rows: [[String: Any]] = tail.map { m in
             var row: [String: Any] = ["id": m.id]
@@ -194,13 +200,17 @@ enum OfflineCache {
             if let v = m.failed { row["failed"] = v }
             return row
         }
-        var object: [String: Any] = ["messages": rows,
-                                     "has_more": hasMore]
+        var object: [String: Any] = [
+            "messages": rows,
+            "has_more": TailSwitchLogic.seedHasMore(
+                serverHasMore: hasMore, total: messages.count,
+                kept: tail.count)]
         if let provider { object["provider"] = provider }
         if let model { object["model"] = model }
         if let data = try? JSONSerialization.data(
             withJSONObject: object) {
-            save(data, key: transcriptKey(paneId: paneId))
+            saveFull(data, fullKey: scopeHash(scope) + ":"
+                         + transcriptKey(paneId: paneId))
         }
     }
 
@@ -216,6 +226,7 @@ enum OfflineCache {
         if let messages = object["messages"] as? [Any],
            messages.count > transcriptMessageLimit {
             object["messages"] = Array(messages.suffix(transcriptMessageLimit))
+            object["has_more"] = true
         }
         object.removeValue(forKey: "signature")
         object.removeValue(forKey: "unchanged")

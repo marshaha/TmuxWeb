@@ -39,7 +39,8 @@ extension APIClient {
     /// Unchanged stubs and incremental appends are not saved: they
     /// would overwrite the cached tail with a fragment.
     func transcriptCaching(pane: Pane, signature: String?, since: String?,
-                           wait: Int = 20, limit: Int = 200) async throws -> TranscriptResponse {
+                           wait: Int = 20,
+                           limit: Int = TailSwitchLogic.initialLimit) async throws -> TranscriptResponse {
         var q = [URLQueryItem(name: "limit", value: String(limit)),
                  URLQueryItem(name: "wait", value: String(wait))]
         if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }
@@ -52,9 +53,13 @@ extension APIClient {
         // empty read) poisoned the seed, so the next entry
         // painted 加载更早消息 over a blank chat and a
         // following 500 left nothing to fall back to (ui37).
-        if let messages = resp.messages, !messages.isEmpty,
+        if !Task.isCancelled,
+           let messages = resp.messages, !messages.isEmpty,
            resp.incremental != true, resp.unchanged != true {
-            OfflineCache.saveTranscriptData(paneId: pane.id, data: data)
+            OfflineCache.saveTranscriptData(
+                paneId: pane.id, data: data,
+                scope: config.profileId + "|"
+                    + config.baseURL.absoluteString)
         }
         return resp
     }

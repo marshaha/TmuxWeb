@@ -219,7 +219,8 @@ final class APIClient {
     }
 
     func transcript(pane: Pane, signature: String?, since: String?,
-                    wait: Int = 20, limit: Int = 200) async throws -> TranscriptResponse {
+                    wait: Int = 20,
+                    limit: Int = TailSwitchLogic.initialLimit) async throws -> TranscriptResponse {
         var q = [URLQueryItem(name: "limit", value: String(limit)),
                  URLQueryItem(name: "wait", value: String(wait))]
         if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }

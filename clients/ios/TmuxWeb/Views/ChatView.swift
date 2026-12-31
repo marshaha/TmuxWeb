@@ -277,7 +277,7 @@ struct ChatView: View {
     }
 
     // History paging / scroll anchoring.
-    @State private var limit = 200
+    @State private var limit = TailSwitchLogic.initialLimit
     @State private var hasMore = false
     @State private var loadingEarlier = false
     /// Anchor being restored after load-earlier; while set,
@@ -1582,6 +1582,7 @@ struct ChatView: View {
         }
         .onChange(of: activity, initial: true) { PerfProbe.context(mode: immersive ? "chatImm" : "chat", activity: activity.label) }
         .onChange(of: transcriptSessionId) {
+            syncRelayScope()
             directStore.updateChatKey(paneId: pane.id,
                                       chatKey: translateChatKey)
         }
@@ -3007,7 +3008,9 @@ struct ChatView: View {
         }
     }
 
-    /// Double the window (200 → 400 → 500) and stay put: the
+    /// Explicit earlier only: 40 → 80 → 160 → 320 → 500.
+    /// Growth commits only on success; a failed page keeps the
+    /// current limit/signature so the next poll stays incremental. The
     /// previously-first message keeps its place so the user
     /// can keep scrolling up from where they were, instead of
     /// being thrown to the last message. The count-change
@@ -3025,14 +3028,21 @@ struct ChatView: View {
         restoringAnchor = anchor
         atBottom = false
         pinnedToBottom = false
-        limit = min(500, limit * 2)
-        signature = nil
+        guard let next = TailSwitchLogic.nextLimit(after: limit) else {
+            restoringAnchor = nil
+            loadingEarlier = false
+            return
+        }
         if let resp = try? await client.transcriptCaching(
-            pane: pane, signature: nil, since: nil, wait: 0, limit: limit),
-           let full = resp.messages, !full.isEmpty {
+            pane: pane, signature: nil, since: nil, wait: 0, limit: next),
+           let full = resp.messages, !full.isEmpty,
+           !Task.isCancelled {
+            limit = next
+            tailWindow = max(tailWindow, full.count)
             // An empty page must not wipe the displayed
-            // transcript (same guard as pollLoop).
-            messages = full
+            // transcript (same guard as pollLoop); an
+            // identical page must not reassign the list.
+            if full != messages { messages = full }
             hasMore = resp.hasMore ?? hasMore
             signature = resp.signature ?? signature
             let target = anchorMessage.flatMap { old in
@@ -3514,11 +3524,11 @@ struct ChatView: View {
     /// Unchanged stubs cost a few dozen bytes; incremental responses
     /// append; anything else replaces the list.
     private func pollLoop() async {
-        // First read is always a full immediate fetch (Web
-        // needsFullTranscript): the cache seed is only first
-        // paint. Sending since=<cached tail> with wait=20 let
-        // the server long-poll against a stale baseline, so
-        // today's messages arrived late or not at all on entry.
+        // First read is an authoritative tail only (limit=40,
+        // wait=0, no sig/since): a cached bare last ID can be
+        // stale/shifted, and a 200-row full read made switching
+        // to remote panes stall. No automatic widening; earlier
+        // history is explicit (loadEarlier).
         var firstRead = true
         while !Task.isCancelled {
             do {
@@ -3527,6 +3537,10 @@ struct ChatView: View {
                     signature: firstRead ? nil : signature,
                     since: firstRead ? nil : messages.last?.id,
                     wait: firstRead ? 0 : 20, limit: limit)
+                // A→B→A: this view's task is cancelled on
+                // switch; a late response must not write
+                // state or cache for the new entry.
+                if Task.isCancelled { return }
                 firstRead = false
                 PerfProbe.mark(resp.unchanged == true ? "pollSame" : "pollNew", value: resp.messages?.count ?? 0)
                 // Guard every assignment: equal-value @State
@@ -3603,11 +3617,13 @@ struct ChatView: View {
                     let provider = providerName
                     let model = modelName
                     let more = hasMore
+                    let scope = client.config.profileId + "|"
+                        + client.config.baseURL.absoluteString
                     Task.detached(priority: .utility) {
                         OfflineCache.saveTranscriptMessages(
                             paneId: paneId, messages: snapshot,
                             provider: provider, model: model,
-                            hasMore: more)
+                            hasMore: more, scope: scope)
                     }
                 }
                 reconcileOptimistic()
