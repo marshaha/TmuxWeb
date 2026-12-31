@@ -15407,23 +15407,38 @@ def create_app(
     async def agent_calls_list(request: Request, pane: str = "", limit: int = 50, full: bool = False, relations: bool = False):
         """谁问过谁：这个 pane 相关的调用（父或子），新的在前。"""
         require_auth(request)
-        if relations and pane:
-            canonical = resolve_pane_ref(pane)
-            aliases = {canonical, pane}
-            if canonical.startswith("%"):
-                aliases.add("localhost~" + canonical)
-            number = home.existing_number(canonical)
+        if not pane:
+            items = await asyncio.to_thread(calls_store.recent, "", limit)
+            return {"pane": "", "calls": [item.as_dict(full=full) for item in items]}
+
+        canonical = resolve_pane_ref(pane)
+        if canonical.startswith("localhost~%"):
+            canonical = canonical.split("~", 1)[1]
+        hosts = (hosts_snapshot["value"] or {}).get("hosts") or []
+        routes = pane_aliases.history_ids(hosts, canonical)
+        aliases = routes | {pane}
+        for ref in routes:
+            if ref.startswith("%"):
+                aliases.add("localhost~" + ref)
+            number = home.existing_number(ref)
             if number:
                 aliases.update((str(number), f"#{number}", f"@{number}"))
-            for host in (hosts_snapshot["value"] or {}).get("hosts", []):
-                if host.get("kind") == "fed":
-                    for entry in host.get("panes") or []:
-                        if entry["id"] == canonical and entry.get("number"):
-                            aliases.update(host["prefix"] + sep + str(entry["number"]) for sep in ("#", "/", ":"))
-            items = await asyncio.to_thread(calls_store.relationships, aliases, limit)
-            return {"pane": canonical, "calls": items}
-        items = await asyncio.to_thread(calls_store.recent, pane, limit)
-        return {"pane": pane, "calls": [item.as_dict(full=full) for item in items]}
+        for host in hosts:
+            if host.get("kind") == "fed":
+                for entry in host.get("panes") or []:
+                    if entry["id"] in routes and entry.get("number"):
+                        aliases.update(host["prefix"] + sep + str(entry["number"]) for sep in ("#", "/", ":"))
+        if relations:
+            rows = await asyncio.to_thread(calls_store.relationships, aliases, limit)
+        else:
+            items = await asyncio.to_thread(calls_store.recent, aliases, limit)
+            # Keep original endpoints for links and receipts. The selected route
+            # may differ from the recorded one, so report direction explicitly.
+            rows = [dict(item.as_dict(full=full),
+                         relation="parent" if item.child in aliases else "child",
+                         peer=item.parent if item.child in aliases else item.child)
+                    for item in items]
+        return {"pane": canonical, "calls": rows}
 
     @app.get("/api/agents/calls/{call_id}")
     async def agent_call_detail(request: Request, call_id: str):

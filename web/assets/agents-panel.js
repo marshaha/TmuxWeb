@@ -56,7 +56,7 @@
     head.type = 'button';
     head.className = 'ag-head';
     const history = tab === 'history';
-    const incoming = call.relation === 'parent' || (history && call.child === getPane());
+    const incoming = call.relation === 'parent' || (!call.relation && history && call.child === getPane());
     const peer = call.peer || (incoming ? call.parent : call.child);
     const target = findPane(peer);
     const who = target?.label || peer || '外部调用';

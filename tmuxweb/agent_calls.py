@@ -670,14 +670,18 @@ class AgentCallStore:
             row = self._connection.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
         return self._call(row) if row else None
 
-    def recent(self, pane: str = "", limit: int = 50) -> list[Call]:
+    def recent(self, pane: str | set[str] = "", limit: int = 50) -> list[Call]:
         """Calls that touched this pane (either side), newest first."""
         limit = max(1, min(int(limit), 500))
         with self._lock:
-            if pane:
+            if pane or isinstance(pane, set):
+                refs = sorted(pane) if isinstance(pane, set) else [pane]
+                if not refs:
+                    return []
+                slots = ",".join("?" for _ in refs)
                 rows = self._connection.execute(
-                    "SELECT * FROM calls WHERE parent=? OR child=? ORDER BY created DESC LIMIT ?",
-                    (pane, pane, limit)).fetchall()
+                    f"SELECT * FROM calls WHERE parent IN ({slots}) OR child IN ({slots}) "
+                    "ORDER BY created DESC, id DESC LIMIT ?", (*refs, *refs, limit)).fetchall()
             else:
                 rows = self._connection.execute(
                     "SELECT * FROM calls ORDER BY created DESC LIMIT ?", (limit,)).fetchall()

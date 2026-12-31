@@ -344,6 +344,69 @@ class AgentCallApiTests(unittest.TestCase):
         self.client = TestClient(self.app)
         self.login_response = self.client.post("/login", data={"password": "pw"})
 
+    def test_collaboration_tabs_share_one_verified_pane_across_routes(self):
+        import federation
+        from tmuxweb import pane_aliases
+        self.tmux.panes[0]["pane_pid"] = "314"
+        fingerprint = pane_aliases.fingerprint(self.tmux.panes[0])
+        fed = federation.FederationStore(":memory:")
+        fed.add("alias", "old", "http://node.invalid", "", "fed_x.y")
+        ref = fed.listing()[0]["id"] + "~%4"
+        path = str(Path(self.tmp.name) / "alias-calls.db")
+        store = agent_calls.AgentCallStore(path)
+        self.addCleanup(store.close)
+        store.start("%4", "%21", "direct")
+        store.start("%22", ref, "federated")
+        store.start("%22", "old#32", "again")
+        store.start("other~%4", "%23", "unrelated")
+        initial = store.start("", "%4", "anonymous")
+        store.finish(initial.id, "ok")
+        app = tmux_web.create_app(self.tmux, password="pw", session_secret="unit",
+                terminal_factory=FakeTerminalFactory(), share_db=":memory:", calls_db=path,
+                home_db=":memory:", fed_store=fed, remote_store=FakeRemoteStore(),
+                remote_runner_factory=FakeSSHRunner)
+        with TestClient(app) as client, patch.object(federation.FedTransport, "ping"), \
+             patch.object(federation.FedTransport, "list_panes", return_value=[
+                 dict(id=ref, pane_id="%4", number=32, pane_fingerprint=fingerprint)]):
+            client.post("/login", data={"password":"pw"})
+            hosts = client.get("/api/hosts?refresh=1").json()["hosts"]
+            number = hosts[0]["panes"][0]["number"]
+            def read(pane, **opts):
+                res = client.get("/api/agents/calls", params=dict(pane=pane, **opts))
+                self.assertEqual(res.status_code, 200, res.text)
+                return res.json()["calls"]
+            expected = ["anonymous", "again", "federated", "direct"]
+            for route in ("%4", f"#{number}", ref, "old#32"):
+                with self.subTest(pane=route):
+                    rows = read(route)
+                    self.assertEqual([c["question"] for c in rows], expected)
+                    self.assertEqual([c["peer"] for c in rows], ["", "%22", "%22", "%21"])
+                    self.assertEqual(rows[2]["child"], ref)
+                    self.assertEqual(rows[2]["relation"], "parent")
+                    self.assertEqual(rows[3]["relation"], "child")
+                    self.assertEqual([c["question"] for c in read(route,limit=2)], expected[:2])
+                    self.assertEqual([c["question"] for c in read(route,relations=True)], ["again", "direct"])
+            self.tmux.panes[0]["pane_pid"] = "315"
+            client.get("/api/hosts?refresh=1")
+            self.assertEqual([c["question"] for c in read("%4")], ["anonymous", "direct"])
+            self.assertEqual([c["question"] for c in read(ref)], ["again", "federated"])
+
+    def test_history_never_follows_labels_ambiguous_or_stale_pairs(self):
+        from tmuxweb import pane_aliases
+        a = dict(id="ssh~%2", pane_pid="432", session="s", number=413)
+        b = dict(id="fed~%2", pane_fingerprint=pane_aliases.fingerprint(a), number=32)
+        hosts = [dict(kind="ssh",status="online",panes=[a]),
+                 dict(kind="fed",status="online",prefix="old",panes=[b])]
+        self.assertEqual(pane_aliases.history_ids(hosts, a["id"]), {a["id"],b["id"]})
+        hosts[1]["stale"] = True
+        self.assertEqual(pane_aliases.history_ids(hosts, a["id"]), {a["id"]})
+        hosts[1]["stale"] = False
+        hosts[0]["panes"].append(dict(a, id="other~%2"))
+        self.assertEqual(pane_aliases.history_ids(hosts, b["id"]), {b["id"]})
+        hosts[0]["panes"].pop()
+        b.update(search_aliases=["#413"],pane_fingerprint="")
+        self.assertEqual(pane_aliases.history_ids(hosts, a["id"]), {a["id"]})
+
     def test_file_review_needs_destination_browser_and_does_not_touch_pane(self):
         info = {"target":"%4", "requester":"remote#5", "operation":"read", "path":"some/file.txt"}
         created = self.client.post("/api/relay/file-reviews", json=info)

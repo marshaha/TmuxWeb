@@ -46,8 +46,8 @@ def main():
                         if "relations=true" in r.request.url:
                             return r.fulfill(json={"calls": calls})
                         return r.fulfill(json={"calls":[
-                            dict(row,id=f"{i:012x}",relation=None,parent="%8" if i!=1 else "%5",
-                                 child="%5" if i!=1 else "%8",created=1700000040-i,source="message")
+                            dict(row,id=f"{i:012x}",relation="parent" if i==1 else None,parent="%8" if i!=1 else "%5",
+                                 child="%5" if i!=1 else "alias~%8",created=1700000040-i,source="message")
                             for i,row in enumerate(calls)]})
                     if path.startswith("/api/agents/calls/"):
                         return r.fulfill(json={"question": "完整问题", "reply": "完整回答"})
