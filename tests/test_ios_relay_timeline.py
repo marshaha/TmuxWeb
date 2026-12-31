@@ -48,7 +48,7 @@ class RelayTimelineContractTest(unittest.TestCase):
 
     def test_combined_visible_rows_capped(self):
         assert "static let visibleLimit = 500" in LOGIC
-        assert "pendingCount: pendingRows.count" in CHAT
+        assert "pendingCount: pending.count" in CHAT
         assert "RelayTimeline.visibleLimit" in CHAT
 
     def test_rendered_reverse_reply_not_duplicated(self):

@@ -409,6 +409,21 @@ struct ChatView: View {
         "\(client.config.profileId)|\(client.config.baseURL.absoluteString)"
             + "|\(pane.id)|\(transcriptSessionId ?? "")"
     }
+    /// Combined visible rows (timeline + ledger + unplaced
+    /// + pending) stay within RelayTimeline.visibleLimit.
+    /// Computed outside `body`: the generic merge inside the
+    /// view builder pushed ChatView past the compiler's
+    /// type-check budget.
+    private var relayMerged: (items: [ChatTimelineItem],
+                              unplaced: [RelayCall],
+                              pending: [OptimisticMessage]) {
+        let pending = Array(displayedOptimistic.suffix(
+            RelayTimeline.visibleLimit))
+        let merged = RelayTimeline.merge(
+            messages: displayedMessages, history: relayCalls,
+            outbound: outboundCalls, pendingCount: pending.count)
+        return (merged.items, merged.unplaced, pending)
+    }
     private func syncRelayScope() {
         guard relayGate.enter(relayScope) else { return }
         if !relayCalls.isEmpty { relayCalls = [] }
@@ -797,18 +812,7 @@ struct ChatView: View {
                         let hitIds = searchHitIds
                         let pieces = searchPieces
                         let currentHit = currentSearchHitId
-                        // Combined visible rows (timeline +
-                        // ledger + unplaced + pending) stay
-                        // within RelayTimeline.visibleLimit.
-                        let pendingRows: [OptimisticMessage] = Array(
-                            displayedOptimistic.suffix(
-                                RelayTimeline.visibleLimit))
-                        let relayMerged: (items: [ChatTimelineItem],
-                                          unplaced: [RelayCall])
-                            = RelayTimeline.merge(
-                            messages: displayedMessages,
-                            history: relayCalls, outbound: outboundCalls,
-                            pendingCount: pendingRows.count)
+                        let relayMerged = relayMerged
                         ForEach(relayMerged.items) { item in
                             switch item {
                             case .message(let message):
@@ -872,7 +876,7 @@ struct ChatView: View {
                             }
                             .padding(.horizontal, 12)
                         }
-                        ForEach(pendingRows) { bubble in
+                        ForEach(relayMerged.pending) { bubble in
                             OptimisticRow(
                                 bubble: bubble,
                                 onResend: { resendBubble(bubble) },
