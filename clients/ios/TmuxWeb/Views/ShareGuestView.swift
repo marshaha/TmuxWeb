@@ -28,6 +28,11 @@ struct ShareGuestView: View {
     @State private var sending = false
     @State private var error: String?
     @State private var draft: String = ""
+    /// Last guest revision (`sig`): polls echo it so an
+    /// unchanged share answers a stub, not 40 rows.
+    @State private var signature: String?
+    @State private var sessionId: String?
+    @State private var gate = GenerationGate()
 
     private var client: ShareGuestClient? {
         guard let activeSlug else { return nil }
@@ -262,40 +267,57 @@ struct ShareGuestView: View {
             error = "无法识别分享链接或 slug"
             return
         }
+        // Source change: drop the previous share's rows,
+        // revision and permissions before any await, and
+        // invalidate in-flight completions from it.
+        let generation = gate.begin()
+        meta = nil
+        transcript = nil
+        signature = nil
+        sessionId = nil
         activeSlug = parsed.slug
         activeBase = parsed.origin
         loading = true
-        defer { loading = false }
+        defer { if gate.isCurrent(generation) { loading = false } }
         let guest = ShareGuestClient(baseURL: parsed.origin ?? serverURL,
                                      slug: parsed.slug)
         do {
-            meta = try await guest.meta()
+            let freshMeta = try await guest.meta()
+            guard gate.isCurrent(generation) else { return }
+            meta = freshMeta
             needsPassword = false
             error = nil
             await refresh()
         } catch let guestError as ShareGuestError where guestError.status == 401 {
+            guard gate.isCurrent(generation) else { return }
             // No cookie yet (or password required): login — with
             // the typed password, empty for open shares — then
             // retry meta once.
             do {
                 try await guest.login(password: password)
-                meta = try await guest.meta()
+                guard gate.isCurrent(generation) else { return }
+                let freshMeta = try await guest.meta()
+                guard gate.isCurrent(generation) else { return }
+                meta = freshMeta
                 needsPassword = false
                 error = nil
                 await refresh()
             } catch let retryError as ShareGuestError
                 where retryError.status == 401 {
+                guard gate.isCurrent(generation) else { return }
                 meta = nil
                 needsPassword = true
                 error = password.isEmpty
                     ? nil
                     : "密码不正确，或分享已过期：\(retryError.message)"
             } catch {
+                guard gate.isCurrent(generation) else { return }
                 meta = nil
                 needsPassword = true
                 self.error = error.localizedDescription
             }
         } catch {
+            guard gate.isCurrent(generation) else { return }
             meta = nil
             self.error = error.localizedDescription
         }
@@ -303,43 +325,100 @@ struct ShareGuestView: View {
 
     private func refresh(silent: Bool = false) async {
         guard let client, meta != nil else { return }
+        let generation = gate.current
+        let slug = activeSlug
         if !silent { loading = true }
-        defer { if !silent { loading = false } }
+        defer {
+            if !silent, gate.isCurrent(generation) {
+                loading = false
+            }
+        }
         do {
-            transcript = try await client.transcript(limit: 300)
+            // Legacy guest route: limit 40 + sig only,
+            // distinct from the owner cursor API.
+            let resp = try await client.transcript(
+                signature: signature)
+            guard gate.isCurrent(generation),
+                  activeSlug == slug else { return }
+            switch ShareGuestLogic.applyDecision(
+                currentSession: sessionId,
+                responseSession: resp.sessionId,
+                unchanged: resp.unchanged == true) {
+            case .preserveRows:
+                // Stub: keep rows/screen, apply the fresh
+                // permissions it carries.
+                if let permissions = resp.permissions,
+                   var current = transcript {
+                    current.permissions = permissions
+                    transcript = current
+                }
+            case .replace:
+                transcript = resp
+                signature = resp.signature
+                if let sid = resp.sessionId { sessionId = sid }
+            case .clearSourceChanged:
+                clearShareState()
+                error = "共享会话已改变，请重新打开分享"
+                return
+            }
             if !silent { error = nil }
         } catch let guestError as ShareGuestError
-            where guestError.status == 401 {
-            // Cookie expired / share revoked: back to entry.
-            meta = nil
-            transcript = nil
-            needsPassword = true
-            error = "分享登录已失效，请重新输入密码"
+            where ShareGuestLogic.isRevocation(
+                status: guestError.status) {
+            guard gate.isCurrent(generation),
+                  activeSlug == slug else { return }
+            // Revoked/expired/source gone: clear rows,
+            // revision and permissions back to entry.
+            let wasAuth = guestError.status == 401
+            clearShareState()
+            needsPassword = wasAuth
+            error = wasAuth
+                ? "分享登录已失效，请重新输入密码"
+                : "分享已失效或已被撤销"
         } catch {
+            guard gate.isCurrent(generation),
+                  activeSlug == slug else { return }
             if !silent { self.error = error.localizedDescription }
         }
+    }
+
+    private func clearShareState() {
+        gate.invalidate()
+        meta = nil
+        transcript = nil
+        signature = nil
+        sessionId = nil
+        activeSlug = nil
+        activeBase = nil
+        draft = ""
     }
 
     private func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let client, !text.isEmpty, !sending else { return }
+        let generation = gate.current
+        let slug = activeSlug
         sending = true
         defer { sending = false }
         do {
             try await client.sendInput(text: text)
+            guard gate.isCurrent(generation),
+                  activeSlug == slug else { return }
             draft = ""
             error = nil
+            // Post-send refresh echoes sig like a poll:
+            // the new row moves the revision, so this
+            // still returns the fresh 40-row tail.
             await refresh(silent: true)
         } catch {
+            guard gate.isCurrent(generation),
+                  activeSlug == slug else { return }
             self.error = error.localizedDescription
         }
     }
 
     private func reset() {
-        meta = nil
-        transcript = nil
-        activeSlug = nil
-        activeBase = nil
+        clearShareState()
         needsPassword = false
         password = ""
         draft = ""
@@ -458,10 +537,13 @@ struct ShareGuestClient {
         _ = try await send(req)
     }
 
-    func transcript(limit: Int = 300) async throws -> ShareGuestTranscript {
-        try await get("/api/transcript",
-                      query: [URLQueryItem(name: "limit",
-                                           value: String(limit))])
+    func transcript(signature: String? = nil) async throws -> ShareGuestTranscript {
+        try await get(
+            "/api/transcript",
+            query: ShareGuestLogic.transcriptQuery(
+                signature: signature).map {
+                    URLQueryItem(name: $0.name, value: $0.value)
+                })
     }
 
     /// POST /share/{slug}/api/input {text, submit:true} → {status}.
@@ -548,9 +630,13 @@ struct ShareGuestTranscript: Decodable {
     /// Terminal screen text in screen mode.
     var content: String?
     var signature: String?
+    var unchanged: Bool?
+    var sessionId: String?
 
     enum CodingKeys: String, CodingKey {
         case messages, permissions, mode, content, signature
+        case unchanged
+        case sessionId = "session_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -561,5 +647,7 @@ struct ShareGuestTranscript: Decodable {
         mode = c.flexibleString(forKey: .mode)
         content = c.flexibleString(forKey: .content)
         signature = c.flexibleString(forKey: .signature)
+        unchanged = c.flexibleBool(forKey: .unchanged)
+        sessionId = c.flexibleString(forKey: .sessionId)
     }
 }

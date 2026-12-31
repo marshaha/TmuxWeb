@@ -165,7 +165,10 @@ struct ChatView: View {
         self.pane = pane
         self.immersive = immersive
         _toolRequest = toolRequest
-        let cached = OfflineCache.cachedTranscript(paneId: pane.id)
+        let cached = OfflineCache.cachedTranscript(
+            identity: Self.cacheIdentity(client: client,
+                                         pane: pane,
+                                         session: nil))
         _messages = State(initialValue: cached?.messages ?? [])
         _hasMore = State(initialValue: cached?.hasMore ?? false)
         _beforeCursor = State(initialValue: cached?.beforeCursor)
@@ -176,7 +179,41 @@ struct ChatView: View {
         _translateStore = StateObject(wrappedValue: TranslationStore(api: client))
     }
 
+    /// Explicit cache identity: profile/server scope the
+    /// file; host/pane/native-session + reuse fingerprint
+    /// validate seeds and gate writes.
+    static func cacheIdentity(
+        client: APIClient, pane: Pane,
+        session: String?) -> OfflineCache.TranscriptIdentity {
+        OfflineCache.TranscriptIdentity(
+            profileId: client.config.profileId,
+            server: client.config.baseURL.absoluteString,
+            hostId: pane.hostId ?? "",
+            paneId: pane.id,
+            sessionId: session,
+            fingerprint: [
+                "host": pane.hostId ?? "",
+                "panePid": pane.panePid ?? "",
+                "tmuxSession": pane.session ?? "",
+                "window": pane.window ?? "",
+                "command": pane.command ?? "",
+                "provider": pane.provider ?? "",
+                "nativeSession": session ?? "",
+            ])
+    }
+
+    private func cacheIdentity(
+        session: String?) -> OfflineCache.TranscriptIdentity {
+        Self.cacheIdentity(client: client, pane: pane,
+                           session: session)
+    }
+
     @State private var messages: [ChatMessage] = []
+    /// Bumped on session rotation and baseline resets:
+    /// any poll/loadEarlier completion minted under an
+    /// older generation is discarded before state writes.
+    @State private var transcriptGeneration = 0
+    @State private var liveTailLanded = false
     @State private var toolSteps: ToolSteps?
     @State private var toolStepsExpanded = false
     @State private var signature: String?
@@ -3027,14 +3064,21 @@ struct ChatView: View {
               let session = transcriptSessionId, !session.isEmpty,
               let pageLimit = TailSwitchLogic.earlierPageLimit(
                 loadedCount: messages.count) else {
-            // No cursor yet (first poll still in flight, or
-            // a pre-contract cache seed): the live tail
-            // supplies one; never guess a wider limit.
-            if messages.count < TailSwitchLogic.maxLimit {
+            if liveTailLanded, beforeCursor == nil,
+               messages.count < TailSwitchLogic.maxLimit {
+                // Live tail landed but carried no cursor:
+                // a pre-0.231.2 (legacy) host. Actionable
+                // upgrade hint, never a wider limit guess.
+                error = "服务器未提供历史游标，请将服务器升级到 0.231.2 后重试。"
+            } else if messages.count < TailSwitchLogic.maxLimit {
+                // No cursor yet (first poll still in
+                // flight, or a pre-contract cache seed):
+                // the live tail supplies one.
                 error = "请刷新最近消息后重试。"
             }
             return
         }
+        let generation = transcriptGeneration
         loadingEarlier = true
         let anchorMessage = messages.first
         let anchor = anchorMessage?.id
@@ -3046,17 +3090,21 @@ struct ChatView: View {
             loadingEarlier = false
         }
         do {
-            let resp = try await client.transcriptCaching(
+            let resp = try await client.transcriptWindowed(
                 pane: pane, signature: nil, since: nil, wait: 0,
                 limit: pageLimit, before: cursor,
                 cachedSession: session)
-            // Scope: a switch, session rotation or a newer
-            // cursor landing mid-flight invalidates this
-            // page; never prepend across sessions.
+            // Generation gate BEFORE any state write,
+            // success path included: a stale page (session
+            // B already loaded) writes nothing, not even
+            // an error.
             guard !Task.isCancelled,
+                  transcriptGeneration == generation,
                   beforeCursor == cursor,
-                  transcriptSessionId == session,
-                  resp.sessionId == session,
+                  transcriptSessionId == session else {
+                return
+            }
+            guard resp.sessionId == session,
                   let older = resp.messages,
                   let mergedIds = TailSwitchLogic.mergedEarlierIds(
                     currentIds: messages.map(\.id),
@@ -3088,7 +3136,9 @@ struct ChatView: View {
                 // early scrolls drift as lazy rows above the
                 // anchor render and grow.
                 try? await Task.sleep(for: .milliseconds(600))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      transcriptGeneration == generation
+                else { return }
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {
@@ -3098,13 +3148,24 @@ struct ChatView: View {
         } catch is CancellationError {
             return
         } catch {
-            if Task.isCancelled { return }
+            // Failure path is generation-gated too: a late
+            // error for session A must not clear session
+            // B's cursor/signature or set B's error.
+            guard !Task.isCancelled,
+                  transcriptGeneration == generation,
+                  beforeCursor == cursor,
+                  transcriptSessionId == session else {
+                return
+            }
             if case let APIError.http(code, _) = error,
                code == 409 || code == 422 {
                 // Cursor stale / session changed / invalid:
                 // contract requires a new baseline. Keep the
-                // displayed rows; the next poll (signature
-                // cleared) replaces them with the live tail.
+                // displayed rows; bump the generation so an
+                // in-flight older poll cannot undo the
+                // reset, and let the next poll (signature
+                // cleared) replace them with the live tail.
+                transcriptGeneration += 1
                 beforeCursor = nil
                 signature = nil
                 self.error = "历史记录已变化，请刷新后重试。"
@@ -3583,8 +3644,9 @@ struct ChatView: View {
         // history is explicit cursor paging (loadEarlier).
         var firstRead = true
         while !Task.isCancelled {
+            let pollGeneration = transcriptGeneration
             do {
-                let resp = try await client.transcriptCaching(
+                let resp = try await client.transcriptWindowed(
                     pane: pane,
                     signature: firstRead ? nil : signature,
                     since: firstRead ? nil : messages.last?.id,
@@ -3592,9 +3654,17 @@ struct ChatView: View {
                     limit: TailSwitchLogic.initialLimit)
                 // A→B→A: this view's task is cancelled on
                 // switch; a late response must not write
-                // state or cache for the new entry.
+                // state or cache for the new entry. A
+                // baseline reset (loadEarlier 409/422) or
+                // session rotation during the flight also
+                // discards it whole: it must not undo the
+                // reset. The next poll is the new baseline.
                 if Task.isCancelled { return }
+                if transcriptGeneration != pollGeneration {
+                    continue
+                }
                 firstRead = false
+                var adoptedChange = false
                 let priorSession = transcriptSessionId
                 let priorCursor = beforeCursor
                 let priorHasMore = hasMore
@@ -3607,6 +3677,11 @@ struct ChatView: View {
                 }
                 if let sessionId = resp.sessionId,
                    sessionId != transcriptSessionId {
+                    if transcriptSessionId != nil {
+                        // Rotation: in-flight older work
+                        // (loadEarlier) is now stale.
+                        transcriptGeneration += 1
+                    }
                     transcriptSessionId = sessionId
                 }
                 if let w = resp.waiting, w != waiting { waiting = w }
@@ -3645,7 +3720,10 @@ struct ChatView: View {
                             : merged
                         AppLog.log("transcript", "incremental pane=\(pane.id) "
                                    + "msgs \(messages.count)->\(capped.count)")
-                        if capped != messages { messages = capped }
+                        if capped != messages {
+                            messages = capped
+                            adoptedChange = true
+                        }
                         if capped.count >= TailSwitchLogic.maxLimit,
                            !hasMore {
                             hasMore = true
@@ -3679,7 +3757,11 @@ struct ChatView: View {
                                        + "retain=\(retain) "
                                        + "hasMore=\(resp.hasMore ?? false)")
                         }
-                        if accepted != messages { messages = accepted }
+                        if accepted != messages {
+                            messages = accepted
+                            adoptedChange = true
+                        }
+                        liveTailLanded = true
                         if retain > 0 {
                             // Paged prefix kept: cursor and
                             // has_more still describe its
@@ -3701,26 +3783,27 @@ struct ChatView: View {
                     }
                 }
                 if !messages.isEmpty { emptySession = false }
-                if resp.unchanged != true, !messages.isEmpty {
-                    // JSON + atomic write off the main thread;
-                    // streaming returns made this per-frame.
-                    let snapshot = messages
-                    let paneId = pane.id
-                    let provider = providerName
-                    let model = modelName
-                    let more = hasMore
-                    let session = transcriptSessionId
-                    let cursor = beforeCursor
-                    let scope = client.config.profileId + "|"
-                        + client.config.baseURL.absoluteString
-                    Task.detached(priority: .utility) {
-                        OfflineCache.saveTranscriptMessages(
-                            paneId: paneId, messages: snapshot,
-                            provider: provider, model: model,
-                            hasMore: more, scope: scope,
-                            sessionId: session,
-                            beforeCursor: cursor)
-                    }
+                if adoptedChange, !messages.isEmpty {
+                    // Single serialized, generation-checked
+                    // writer, after validation/merge only:
+                    // unchanged and ignored responses never
+                    // rewrite the cache, and only the last
+                    // 40 rows are captured.
+                    let identity = cacheIdentity(
+                        session: transcriptSessionId)
+                    let generation = OfflineCache
+                        .nextTranscriptGeneration(
+                            identity: identity)
+                    OfflineCache.saveTranscriptTail(
+                        identity: identity,
+                        tail: Array(messages.suffix(
+                            TailSwitchLogic.initialLimit)),
+                        totalCount: messages.count,
+                        provider: providerName,
+                        model: modelName,
+                        hasMore: hasMore,
+                        beforeCursor: beforeCursor,
+                        generation: generation)
                 }
                 reconcileOptimistic()
                 // Widget 生成中 handoff: waiting=true means the
@@ -3746,6 +3829,11 @@ struct ChatView: View {
             } catch is CancellationError {
                 return
             } catch {
+                // A late failure from before a baseline
+                // reset/rotation writes nothing.
+                if transcriptGeneration != pollGeneration {
+                    continue
+                }
                 // Fetch failure (500/network) never clears
                 // displayed messages. If nothing is on screen
                 // yet, fall back to the cached tail (it may
@@ -3779,8 +3867,10 @@ struct ChatView: View {
                     if waitingSince != nil { waitingSince = nil }
                     if providerName != nil { providerName = nil }
                     if modelName != nil { modelName = nil }
-                    OfflineCache.remove(
-                        key: OfflineCache.transcriptKey(paneId: pane.id))
+                    transcriptGeneration += 1
+                    OfflineCache.purgeTranscript(
+                        identity: cacheIdentity(
+                            session: transcriptSessionId))
                     if !emptySession { emptySession = true }
                     if self.error != nil { self.error = nil }
                     try? await Task.sleep(for: .seconds(5))
@@ -3799,7 +3889,8 @@ struct ChatView: View {
                 } else {
                     if messages.isEmpty,
                        let cached = OfflineCache.cachedTranscript(
-                           paneId: pane.id),
+                           identity: cacheIdentity(
+                               session: transcriptSessionId)),
                        let cachedMessages = cached.messages,
                        !cachedMessages.isEmpty {
                         messages = cachedMessages

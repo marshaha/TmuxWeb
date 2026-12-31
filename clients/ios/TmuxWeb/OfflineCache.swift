@@ -48,6 +48,8 @@ enum OfflineCache {
             serverScope = next
             memoLock.lock()
             memo.removeAll()
+            memoOrder.removeAll()
+            memoBytes = 0
             memoLock.unlock()
         }
     }
@@ -70,6 +72,13 @@ enum OfflineCache {
 
     // MARK: - generic store
 
+    /// Hard serialized-envelope cap for generic entries
+    /// (hosts/skills/models/sidebar). Transcript entries
+    /// are stricter (256 KiB) and isolated below.
+    static let genericEnvelopeByteLimit = 2 * 1024 * 1024
+    static let memoMaxEntries = 32
+    static let memoMaxBytes = 4 * 1024 * 1024
+
     /// Store `data` under `key`, replacing any previous entry.
     static func save(_ data: Data, key: String) {
         saveFull(data, fullKey: scoped(key))
@@ -80,21 +89,30 @@ enum OfflineCache {
     /// profile scope (workspace tabs) must never write
     /// through whichever profile happens to be current when
     /// an async completion lands.
-    private static func saveFull(_ data: Data, fullKey: String) {
+    private static func saveFull(
+        _ data: Data, fullKey: String,
+        maxEnvelopeBytes: Int = genericEnvelopeByteLimit) {
+        // Envelope overhead (base64 + JSON) counts: an
+        // entry that cannot be read back under the cap
+        // is never written.
+        guard TranscriptCacheLogic.envelopeBytes(
+                payloadBytes: data.count) <= maxEnvelopeBytes
+        else { return }
         // Write throttle: identical payload (the common poll
         // outcome) skips the disk write entirely.
-        if readEnvelope(fullKey: fullKey)?.payload == data { return }
+        if readEnvelope(fullKey: fullKey,
+                        maxEnvelopeBytes: maxEnvelopeBytes)?
+            .payload == data { return }
         guard let url = fileURL(forKey: fullKey) else { return }
         let envelope = Envelope(savedAt: Date().timeIntervalSince1970,
                                 payload: data)
-        guard let encoded = try? JSONEncoder().encode(envelope) else { return }
+        guard let encoded = try? JSONEncoder().encode(envelope),
+              encoded.count <= maxEnvelopeBytes else { return }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true)
         try? encoded.write(to: url, options: [.atomic])
-        memoLock.lock()
-        memo[fullKey] = envelope
-        memoLock.unlock()
+        memoStore(fullKey: fullKey, envelope: envelope)
     }
 
     /// Payload for `key`, or nil when absent / unreadable / older
@@ -128,17 +146,20 @@ enum OfflineCache {
     }
 
     private static func removeFull(fullKey: String) {
-        memoLock.lock()
-        memo[fullKey] = nil
-        memoLock.unlock()
+        memoRemove(fullKey: fullKey)
         guard let url = fileURL(forKey: fullKey) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
     /// Drop every cached entry (logout / server switch).
+    /// Transcript files live in a subdir of the same root,
+    /// so one removal clears both; drafts/pending live
+    /// outside OfflineCache and are untouched.
     static func clearAll() {
         memoLock.lock()
         memo.removeAll()
+        memoOrder.removeAll()
+        memoBytes = 0
         memoLock.unlock()
         guard let dir = cacheDirectory() else { return }
         try? FileManager.default.removeItem(at: dir)
@@ -162,127 +183,298 @@ enum OfflineCache {
         return (try? JSONDecoder().decode(HostsResponse.self, from: data))?.hosts
     }
 
-    // MARK: - transcript (per pane, tail only)
+    // MARK: - transcript (isolated, tail only, bounded)
+
+    /// Explicit write identity: profile + server scope the
+    /// file, host/pane/native-session validate the seed
+    /// and gate the writer generation. Nothing reads the
+    /// ambient serverScope on the write path.
+    struct TranscriptIdentity: Equatable {
+        var profileId: String
+        var server: String
+        var hostId: String
+        var paneId: String
+        var sessionId: String?
+        /// Pane-reuse fingerprint (panePid discriminates a
+        /// recycled pane id; host/session/window/command
+        /// corroborate when pid is absent).
+        var fingerprint: [String: String]
+
+        var fileKey: String {
+            OfflineCache.scopeHash(profileId + "|" + server)
+                + ":transcript:" + paneId
+        }
+    }
 
     static func transcriptKey(paneId: String) -> String {
         "transcript:\(paneId)"
     }
 
-    /// Cache a raw transcript body, keeping only the last
-    /// `transcriptMessageLimit` messages. Truncation happens on
-    /// the parsed JSON (the model is Decodable-only); `signature`
-    /// / `unchanged` are stripped so a later poll cannot be told
-    /// "unchanged" against this shortened copy.
-    /// Explicit scope (profile|baseURL): a late response for
-    /// profile A landing after a switch to B must write A's
-    /// entry, never B's (same rule as workspace tabs).
-    static func saveTranscriptData(paneId: String, data: Data,
-                                   scope: String) {
-        let key = scopeHash(scope) + ":"
-            + transcriptKey(paneId: paneId)
-        if let bounded = truncatedTranscript(data) {
-            saveFull(bounded, fullKey: key)
-        } else {
-            removeFull(fullKey: key)
+    // Single serialized writer: every transcript save and
+    // purge runs on this queue in enqueue order, and each
+    // save carries the generation minted at adoption time.
+    // A stale save executing after a newer save or a purge
+    // sees a moved generation and drops itself.
+    private static let transcriptQueue = DispatchQueue(
+        label: "tmuxweb.transcript-cache", qos: .utility)
+    private static var transcriptGenerations: [String: Int] = [:]
+    private static let generationLock = NSLock()
+
+    /// Mint the write generation for an adopted response.
+    /// Call synchronously when the response is adopted.
+    static func nextTranscriptGeneration(
+        identity: TranscriptIdentity) -> Int {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        let next = (transcriptGenerations[identity.fileKey] ?? 0) + 1
+        transcriptGenerations[identity.fileKey] = next
+        return next
+    }
+
+    private static func isCurrentGeneration(
+        identity: TranscriptIdentity, generation: Int) -> Bool {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return transcriptGenerations[identity.fileKey] == generation
+    }
+
+    /// Persist the adopted tail (caller passes at most the
+    /// last 40 rows plus the total count). Only ever
+    /// called after validation/merge — unchanged or
+    /// ignored responses never reach here.
+    static func saveTranscriptTail(
+        identity: TranscriptIdentity,
+        tail: [ChatMessage],
+        totalCount: Int,
+        provider: String?,
+        model: String?,
+        hasMore: Bool,
+        beforeCursor: String?,
+        generation: Int) {
+        let rows = Array(tail.suffix(transcriptMessageLimit))
+        transcriptQueue.async {
+            guard isCurrentGeneration(identity: identity,
+                                      generation: generation)
+            else { return }
+            guard let url = transcriptFileURL(
+                    fullKey: identity.fileKey) else { return }
+            guard let payload = boundedTranscriptPayload(
+                    identity: identity, rows: rows,
+                    totalCount: totalCount, provider: provider,
+                    model: model, hasMore: hasMore,
+                    beforeCursor: beforeCursor) else {
+                // Nothing cacheable (oversize/binary tail):
+                // drop any older seed for this pane.
+                try? FileManager.default.removeItem(at: url)
+                pruneTranscripts(keeping: nil)
+                return
+            }
+            let envelope = Envelope(
+                savedAt: Date().timeIntervalSince1970,
+                payload: payload)
+            guard let encoded = try? JSONEncoder().encode(envelope),
+                  encoded.count
+                    <= TranscriptCacheLogic.maxEnvelopeBytes
+            else { return }
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? encoded.write(to: url, options: [.atomic])
+            pruneTranscripts(keeping: url.lastPathComponent)
         }
     }
 
-    /// Persist the merged in-memory tail after an incremental
-    /// append. Without this the cache only ever held the last
-    /// full response, so re-entering a chat seeded yesterday's
-    /// tail every time and today's messages had to reload.
-    static func saveTranscriptMessages(paneId: String,
-                                       messages: [ChatMessage],
-                                       provider: String?,
-                                       model: String?,
-                                       hasMore: Bool,
-                                       scope: String,
-                                       sessionId: String? = nil,
-                                       beforeCursor: String? = nil) {
-        let tail = messages.suffix(transcriptMessageLimit)
-        let rows: [[String: Any]] = tail.map { m in
-            var row: [String: Any] = ["id": m.id]
-            if let v = m.role { row["role"] = v }
-            if let v = m.text { row["text"] = v }
-            if let v = m.timestamp { row["timestamp"] = v }
-            if let v = m.kind { row["kind"] = v }
-            if let v = m.turnFinal { row["turn_final"] = v }
-            if let v = m.failed { row["failed"] = v }
-            return row
-        }
-        var object: [String: Any] = [
-            "messages": rows,
-            "has_more": TailSwitchLogic.seedHasMore(
-                serverHasMore: hasMore, total: messages.count,
-                kept: tail.count)]
-        if let provider { object["provider"] = provider }
-        if let model { object["model"] = model }
-        if let sessionId { object["session_id"] = sessionId }
-        // The cursor anchors at the first loaded row; it
-        // stays valid only when the cache holds that row,
-        // i.e. nothing was truncated away in front of it.
-        if let beforeCursor, messages.count <= tail.count {
-            object["before_cursor"] = beforeCursor
-        }
-        let key = scopeHash(scope) + ":"
-            + transcriptKey(paneId: paneId)
-        if let data = boundedTranscriptData(object) {
-            saveFull(data, fullKey: key)
-        } else {
-            removeFull(fullKey: key)
+    /// Authoritative-empty / logout purge: bump the
+    /// generation synchronously (queued older saves drop
+    /// themselves) and remove on the same serial queue.
+    static func purgeTranscript(identity: TranscriptIdentity) {
+        _ = nextTranscriptGeneration(identity: identity)
+        transcriptQueue.async {
+            if let url = transcriptFileURL(
+                fullKey: identity.fileKey) {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
     }
 
-    static func cachedTranscript(paneId: String) -> TranscriptResponse? {
-        guard let data = load(key: transcriptKey(paneId: paneId),
-                              maxAge: transcriptTTL) else { return nil }
-        // Entries written before the byte budget (or by a
-        // wider legacy read) must not seed an unbounded
-        // first paint.
-        guard data.count <= transcriptByteLimit,
+    /// Seed read: size-preflighted, TTL-checked, identity-
+    /// validated. A recycled pane (pid/host/session moved)
+    /// never paints the previous occupant's tail.
+    static func cachedTranscript(
+        identity: TranscriptIdentity) -> TranscriptResponse? {
+        pruneLegacyTranscripts()
+        guard let url = transcriptFileURL(
+                fullKey: identity.fileKey),
+              let envelope = readEnvelope(
+                  url: url,
+                  maxEnvelopeBytes:
+                    TranscriptCacheLogic.maxEnvelopeBytes)
+        else { return nil }
+        let age = Date().timeIntervalSince1970 - envelope.savedAt
+        guard age <= transcriptTTL,
+              envelope.payload.count <= transcriptByteLimit,
+              let object = (try? JSONSerialization.jsonObject(
+                  with: envelope.payload)) as? [String: Any],
               let resp = try? JSONDecoder().decode(
-                TranscriptResponse.self, from: data),
-              (resp.messages?.count ?? 0) <= transcriptMessageLimit
+                  TranscriptResponse.self, from: envelope.payload),
+              (resp.messages?.count ?? 0)
+                <= transcriptMessageLimit
         else {
-            remove(key: transcriptKey(paneId: paneId))
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        let cachedIdentity =
+            (object["_identity"] as? [String: Any])?
+                .compactMapValues { $0 as? String } ?? [:]
+        guard TranscriptCacheLogic.identityMatches(
+                cached: cachedIdentity,
+                current: identity.fingerprint)
+        else {
+            try? FileManager.default.removeItem(at: url)
             return nil
         }
         return resp
     }
 
-    private static func truncatedTranscript(_ data: Data) -> Data? {
-        guard var object = (try? JSONSerialization.jsonObject(with: data))
-                as? [String: Any] else { return nil }
-        if let messages = object["messages"] as? [Any],
-           messages.count > transcriptMessageLimit {
-            object["messages"] = Array(messages.suffix(transcriptMessageLimit))
-            object["has_more"] = true
-            // The cursor anchored at a row we just dropped.
-            object.removeValue(forKey: "before_cursor")
+    /// Assemble the payload incrementally: each row is
+    /// serialized exactly once and byte-accounted from
+    /// the newest end; oldest rows drop whole, inline
+    /// binary stops the walk, and before_cursor survives
+    /// only when its anchor row is kept.
+    private static func boundedTranscriptPayload(
+        identity: TranscriptIdentity,
+        rows: [ChatMessage],
+        totalCount: Int,
+        provider: String?,
+        model: String?,
+        hasMore: Bool,
+        beforeCursor: String?) -> Data? {
+        var head: [String: Any] = [
+            "_identity": identity.fingerprint]
+        if let provider { head["provider"] = provider }
+        if let model { head["model"] = model }
+        if let sessionId = identity.sessionId {
+            head["session_id"] = sessionId
         }
-        object.removeValue(forKey: "signature")
-        object.removeValue(forKey: "unchanged")
-        object.removeValue(forKey: "incremental")
-        return boundedTranscriptData(object)
+        guard let headData = try? JSONSerialization.data(
+                withJSONObject: head),
+              headData.count > 1 else { return nil }
+        // {"_identity":...,"messages":[
+        var prefix = Data(headData.dropLast())
+        prefix.append(Data(",\"messages\":[".utf8))
+        let suffixReserve = 48  // ],"has_more":true} + cursor
+        var fragments: [Data] = []
+        var bytes = prefix.count + suffixReserve
+        var kept = 0
+        for message in rows.reversed() {
+            if let text = message.text,
+               TranscriptCacheLogic.containsInlineBinary(text) {
+                break
+            }
+            var row: [String: Any] = ["id": message.id]
+            if let v = message.role { row["role"] = v }
+            if let v = message.text { row["text"] = v }
+            if let v = message.timestamp { row["timestamp"] = v }
+            if let v = message.kind { row["kind"] = v }
+            if let v = message.turnFinal { row["turn_final"] = v }
+            if let v = message.failed { row["failed"] = v }
+            guard let fragment = try? JSONSerialization.data(
+                    withJSONObject: row) else { break }
+            let added = fragment.count + (kept > 0 ? 1 : 0)
+            if bytes + added > transcriptByteLimit { break }
+            bytes += added
+            fragments.append(fragment)
+            kept += 1
+        }
+        guard kept > 0 else { return nil }
+        var payload = Data(prefix)
+        for (index, fragment) in fragments.reversed().enumerated() {
+            if index > 0 { payload.append(Data(",".utf8)) }
+            payload.append(fragment)
+        }
+        let seedHasMore = TailSwitchLogic.seedHasMore(
+            serverHasMore: hasMore, total: totalCount,
+            kept: kept)
+        var tail = "],\"has_more\":\(seedHasMore)"
+        // Cursor anchors at the first loaded row; valid
+        // only when nothing in front of it was dropped.
+        if let beforeCursor, kept == rows.count,
+           totalCount <= rows.count {
+            let cursorJSON = (try? JSONSerialization.data(
+                withJSONObject: [beforeCursor]))
+                .flatMap { String(data: $0, encoding: .utf8) }
+            if let cursorJSON, cursorJSON.count > 2 {
+                tail += ",\"before_cursor\":"
+                    + String(cursorJSON.dropFirst().dropLast())
+            }
+        }
+        tail += "}"
+        payload.append(Data(tail.utf8))
+        guard payload.count <= transcriptByteLimit,
+              TranscriptCacheLogic.envelopeFits(
+                  payloadBytes: payload.count) else { return nil }
+        return payload
     }
 
-    /// Serialize a transcript cache object within the
-    /// byte budget, dropping oldest whole rows first
-    /// (dropping rows also invalidates before_cursor).
-    /// Nil when even the newest row alone is over budget.
-    private static func boundedTranscriptData(
-        _ object: [String: Any]) -> Data? {
-        var object = object
-        while true {
-            guard let data = try? JSONSerialization.data(
-                withJSONObject: object) else { return nil }
-            if data.count <= transcriptByteLimit { return data }
-            guard var messages = object["messages"] as? [Any],
-                  messages.count > 1 else { return nil }
-            messages.removeFirst()
-            object["messages"] = messages
-            object["has_more"] = true
-            object.removeValue(forKey: "before_cursor")
+    private static func transcriptDirectory() -> URL? {
+        cacheDirectory()?.appendingPathComponent(
+            "transcripts", isDirectory: true)
+    }
+
+    private static func transcriptFileURL(
+        fullKey: String) -> URL? {
+        guard !fullKey.isEmpty,
+              let dir = transcriptDirectory() else { return nil }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_")
+        let name = fullKey.addingPercentEncoding(
+            withAllowedCharacters: allowed) ?? fullKey
+        return dir.appendingPathComponent(name + ".json")
+    }
+
+    /// Aggregate bound across every profile: at most 64
+    /// files / 8 MiB in the transcript dir, expired and
+    /// oversize deleted unread, then oldest-first LRU.
+    /// Runs on the writer queue after each write and is
+    /// attribute-only (no file contents are read).
+    private static func pruneTranscripts(keeping: String?) {
+        pruneLegacyTranscripts()
+        guard let dir = transcriptDirectory(),
+              let names = try? FileManager.default
+                .contentsOfDirectory(atPath: dir.path)
+        else { return }
+        let now = Date().timeIntervalSince1970
+        var entries: [TranscriptCacheLogic.Entry] = []
+        for name in names where name.hasSuffix(".json") {
+            let url = dir.appendingPathComponent(name)
+            let attrs = try? FileManager.default
+                .attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            let modified = (attrs?[.modificationDate] as? Date)?
+                .timeIntervalSince1970 ?? 0
+            entries.append(.init(name: name, bytes: size,
+                                 modifiedAt: modified))
+        }
+        for name in TranscriptCacheLogic.evictionPlan(
+            entries: entries, now: now, keeping: keeping) {
+            try? FileManager.default.removeItem(
+                at: dir.appendingPathComponent(name))
+        }
+    }
+
+    /// Pre-isolation transcript files sat in the cache
+    /// root with `transcript` in the encoded name. They
+    /// are deleted by name/attributes only — contents
+    /// are never loaded.
+    private static func pruneLegacyTranscripts() {
+        guard let dir = cacheDirectory(),
+              let names = try? FileManager.default
+                .contentsOfDirectory(atPath: dir.path)
+        else { return }
+        for name in names
+        where name.contains("transcript") && name.hasSuffix(".json") {
+            try? FileManager.default.removeItem(
+                at: dir.appendingPathComponent(name))
         }
     }
 
@@ -461,22 +653,89 @@ enum OfflineCache {
     // 60-120/s), each previously re-reading + re-decoding up to
     // 12 cache files on the main thread. Envelope hits are now
     // dictionary lookups; save/remove keep the memo coherent.
+    // Hard caps: 32 entries / 4 MiB of payload, LRU eviction.
+    // Transcript entries never enter the memo.
     private static var memo: [String: Envelope] = [:]
+    private static var memoOrder: [String] = []
+    private static var memoBytes = 0
     private static let memoLock = NSLock()
 
-    private static func readEnvelope(fullKey: String) -> Envelope? {
+    private static func memoStore(fullKey: String,
+                                  envelope: Envelope) {
+        memoLock.lock()
+        if let old = memo[fullKey] {
+            memoBytes -= old.payload.count
+            memoOrder.removeAll { $0 == fullKey }
+        }
+        memo[fullKey] = envelope
+        memoOrder.append(fullKey)
+        memoBytes += envelope.payload.count
+        while memo.count > memoMaxEntries
+                || memoBytes > memoMaxBytes {
+            guard let oldest = memoOrder.first,
+                  oldest != fullKey else { break }
+            memoOrder.removeFirst()
+            if let evicted = memo.removeValue(forKey: oldest) {
+                memoBytes -= evicted.payload.count
+            }
+        }
+        memoLock.unlock()
+    }
+
+    private static func memoRemove(fullKey: String) {
+        memoLock.lock()
+        if let old = memo.removeValue(forKey: fullKey) {
+            memoBytes -= old.payload.count
+        }
+        memoOrder.removeAll { $0 == fullKey }
+        memoLock.unlock()
+    }
+
+    private static func readEnvelope(
+        fullKey: String,
+        maxEnvelopeBytes: Int = genericEnvelopeByteLimit
+    ) -> Envelope? {
         memoLock.lock()
         let hit = memo[fullKey]
+        if hit != nil {
+            memoOrder.removeAll { $0 == fullKey }
+            memoOrder.append(fullKey)
+        }
         memoLock.unlock()
-        if let hit { return hit }
+        if let hit {
+            guard TranscriptCacheLogic.envelopeBytes(
+                    payloadBytes: hit.payload.count)
+                    <= maxEnvelopeBytes else {
+                removeFull(fullKey: fullKey)
+                return nil
+            }
+            return hit
+        }
         guard let url = fileURL(forKey: fullKey),
-              let data = try? Data(contentsOf: url),
+              let envelope = readEnvelope(
+                  url: url, maxEnvelopeBytes: maxEnvelopeBytes)
+        else { return nil }
+        memoStore(fullKey: fullKey, envelope: envelope)
+        return envelope
+    }
+
+    /// Size preflight before any read: an oversized file
+    /// is deleted from its attributes alone, never loaded
+    /// into memory.
+    private static func readEnvelope(
+        url: URL, maxEnvelopeBytes: Int) -> Envelope? {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        guard let size = (attrs?[.size] as? NSNumber)?.intValue
+        else { return nil }
+        guard size <= maxEnvelopeBytes else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url),
+              data.count <= maxEnvelopeBytes,
               let envelope = try? JSONDecoder().decode(
                 Envelope.self, from: data) else { return nil }
-        memoLock.lock()
-        if memo.count > 64 { memo.removeAll() }
-        memo[fullKey] = envelope
-        memoLock.unlock()
         return envelope
     }
 

@@ -90,9 +90,21 @@ user/assistant/tool 等；顶层还有 `signature`、`waiting`、
   windowed 尾页。
 - 远程 pane 不 hold（无本地 session 文件可探），客户端要自己
   节流：无 long_poll 标记时至少间隔 2s。
-- 本地缓存只存尾页（≤40 条、≤128KiB/窗格、7 天 TTL）；
-  丢行时 before_cursor 随锚点行一并失效，不得用截断后
-  的缓存游标翻页。
+- 本地缓存只存尾页（≤40 条、≤128KiB payload/窗格、
+  序列化 envelope ≤256KiB、7 天 TTL），transcript 与
+  其他缓存隔离存放；跨所有 profile 聚合 ≤64 个文件 /
+  ≤8MiB，过期/超限文件按属性删除不读内容，其余 LRU
+  淘汰。单写者串行 + generation 校验，校验/合并后才
+  写，只捕获最后 40 行，unchanged/被忽略响应不重写；
+  seed 按 profile/server/host/pane/native session 与
+  pane 复用指纹校验。丢行时 before_cursor 随锚点行
+  一并失效，不得用截断后的缓存游标翻页；inline
+  base64 二进制不入缓存。
+- 访客分享是独立旧路由 `GET /share/{slug}/api/
+  transcript?limit=40&sig=<rev>`（与 owner 游标 API
+  区分，不带 before_cursor/windowed）：入口无 sig，
+  轮询/刷新/发送后回显 sig，unchanged stub 保留已有
+  行并应用权限变化；撤销/来源变化清本地状态。
 
 ## 终端 WS 协议
 

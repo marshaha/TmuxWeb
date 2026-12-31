@@ -12,6 +12,8 @@
 //          clients/ios/TmuxWeb/RelayTimelineLogic.swift \
 //          clients/ios/TmuxWeb/TailSwitchLogic.swift \
 //          clients/ios/TmuxWeb/AgentsLogic.swift \
+//          clients/ios/TmuxWeb/ShareGuestLogic.swift \
+//          clients/ios/TmuxWeb/TranscriptCacheLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -1882,6 +1884,181 @@ do {
           && large.last == "#4999 → old#4999"
           && large == large.map { $0 },
           "agents: large history routes exact, unchanged equal")
+}
+
+
+
+// ---- #227 review: guest share + transcript cache ----
+// Captured URL sequence: entry (no sig) -> poll (sig) ->
+// post-send refresh (sig); every read capped at 40 on
+// the legacy guest route, never the owner cursor API.
+do {
+    func guestURL(_ signature: String?) -> String {
+        let query = ShareGuestLogic.transcriptQuery(
+            signature: signature)
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "&")
+        return ShareGuestLogic.transcriptPath(slug: "abc")
+            + "?" + query
+    }
+    let sequence = [guestURL(nil), guestURL("rev1"),
+                    guestURL("rev1")]
+    check(sequence == [
+        "/share/abc/api/transcript?limit=40",
+        "/share/abc/api/transcript?limit=40&sig=rev1",
+        "/share/abc/api/transcript?limit=40&sig=rev1"],
+        "guest: captured URLs cap 40 + sig sequence")
+    check(!sequence.joined().contains("before")
+          && !sequence.joined().contains("windowed"),
+          "guest: legacy route, no owner cursor params")
+    // Unchanged stub preserves rows; permissions still
+    // apply (decision), source change clears.
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: nil,
+            unchanged: true) == .preserveRows,
+          "guest: unchanged preserves rows")
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s1",
+            unchanged: false) == .replace,
+          "guest: same source replaces")
+    check(ShareGuestLogic.applyDecision(
+            currentSession: "s1", responseSession: "s2",
+            unchanged: false) == .clearSourceChanged,
+          "guest: source change clears")
+    check(ShareGuestLogic.isRevocation(status: 403)
+          && ShareGuestLogic.isRevocation(status: 409)
+          && !ShareGuestLogic.isRevocation(status: 500)
+          && !ShareGuestLogic.isRevocation(status: nil),
+          "guest: revocation statuses clear, 500 keeps")
+}
+
+// Late A error after B loaded: generation gate discards
+// success and failure alike; baseline reset invalidates
+// an in-flight older poll.
+do {
+    var gate = GenerationGate()
+    let genA = gate.begin()          // session A loadEarlier
+    let genB = gate.begin()          // session B lands
+    check(!gate.isCurrent(genA) && gate.isCurrent(genB),
+          "gate: late A completion is stale after B")
+    gate.invalidate()                // baseline reset
+    check(!gate.isCurrent(genB),
+          "gate: reset invalidates in-flight poll")
+}
+
+// Out-of-order saves / purge: generations minted at
+// adoption; only the newest executes, purge kills all
+// previously minted saves.
+do {
+    var gate = GenerationGate()
+    let save1 = gate.begin()
+    let save2 = gate.begin()
+    check(!gate.isCurrent(save1) && gate.isCurrent(save2),
+          "cache: out-of-order older save drops itself")
+    gate.invalidate()                // purge
+    check(!gate.isCurrent(save2),
+          "cache: purge drops queued save")
+    let save3 = gate.begin()
+    check(gate.isCurrent(save3),
+          "cache: post-purge save is current")
+}
+
+// Reused pane: pid/host mismatch rejects the seed;
+// missing fields on one side do not.
+do {
+    let cached = ["host": "h1", "panePid": "111",
+                  "command": "claude", "nativeSession": "s1"]
+    check(TranscriptCacheLogic.identityMatches(
+            cached: cached,
+            current: ["host": "h1", "panePid": "111",
+                      "command": "claude",
+                      "nativeSession": ""]),
+          "cache: same pane identity seeds")
+    check(!TranscriptCacheLogic.identityMatches(
+            cached: cached,
+            current: ["host": "h1", "panePid": "222",
+                      "command": "claude",
+                      "nativeSession": ""]),
+          "cache: reused pane pid rejects seed")
+    check(!TranscriptCacheLogic.identityMatches(
+            cached: cached,
+            current: ["host": "h2", "panePid": "111",
+                      "command": "claude",
+                      "nativeSession": ""]),
+          "cache: different host rejects seed")
+}
+
+// Oversized-file preflight + envelope accounting.
+do {
+    check(TranscriptCacheLogic.shouldDeleteUnread(
+            fileBytes: 256 * 1024 + 1, ageSeconds: 0),
+          "cache: oversized envelope deleted unread")
+    check(!TranscriptCacheLogic.shouldDeleteUnread(
+            fileBytes: 256 * 1024, ageSeconds: 60),
+          "cache: at-cap fresh envelope kept")
+    check(TranscriptCacheLogic.shouldDeleteUnread(
+            fileBytes: 100,
+            ageSeconds: 8 * 24 * 3600),
+          "cache: expired envelope deleted unread")
+    check(TranscriptCacheLogic.envelopeFits(
+            payloadBytes: 128 * 1024),
+          "cache: 128 KiB payload envelope fits 256 KiB")
+    check(!TranscriptCacheLogic.envelopeFits(
+            payloadBytes: 128 * 1024 + 1),
+          "cache: payload over 128 KiB refused")
+    check(TranscriptCacheLogic.containsInlineBinary(
+            "img data:image/png;base64,iVBOR")
+          && !TranscriptCacheLogic.containsInlineBinary(
+            "plain ;base64, mention"),
+          "cache: inline binary detected, prose kept")
+}
+
+// Aggregate eviction across profiles: 70 files from two
+// profiles -> oldest evicted regardless of profile until
+// 64 files / 8 MiB; the kept (just-written) file stays.
+do {
+    let now = 1_800_000_000.0
+    var entries: [TranscriptCacheLogic.Entry] = []
+    for i in 0..<70 {
+        entries.append(.init(
+            name: (i % 2 == 0 ? "profA-" : "profB-")
+                + "\(i).json",
+            bytes: 100 * 1024,
+            modifiedAt: now - Double(70 - i) * 60))
+    }
+    let plan = TranscriptCacheLogic.evictionPlan(
+        entries: entries, now: now, keeping: "profB-69.json")
+    check(plan.count == 6
+          && plan.contains("profA-0.json")
+          && plan.contains("profB-5.json")
+          && !plan.contains("profB-69.json"),
+          "cache: aggregate LRU evicts across profiles")
+    // Byte bound: 10 x 1 MiB -> evict oldest 2.
+    let big = (0..<10).map { i in
+        TranscriptCacheLogic.Entry(
+            name: "p\(i).json", bytes: 1024 * 1024,
+            modifiedAt: now - Double(10 - i) * 60)
+    }
+    let bigPlan = TranscriptCacheLogic.evictionPlan(
+        entries: big, now: now)
+    check(bigPlan == ["p0.json", "p1.json"],
+          "cache: aggregate 8 MiB bound evicts oldest")
+    // Expired/oversize go first even when newest.
+    let mixed = [
+        TranscriptCacheLogic.Entry(
+            name: "fresh.json", bytes: 1000,
+            modifiedAt: now),
+        TranscriptCacheLogic.Entry(
+            name: "huge.json", bytes: 300 * 1024,
+            modifiedAt: now),
+        TranscriptCacheLogic.Entry(
+            name: "old.json", bytes: 1000,
+            modifiedAt: now - 8 * 24 * 3600),
+    ]
+    let mixedPlan = TranscriptCacheLogic.evictionPlan(
+        entries: mixed, now: now)
+    check(Set(mixedPlan) == ["huge.json", "old.json"],
+          "cache: expired/oversize evicted first")
 }
 
 

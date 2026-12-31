@@ -802,4 +802,3 @@ struct RelayCallDetailView: View {
         }
     }
 }
-

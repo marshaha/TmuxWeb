@@ -35,10 +35,11 @@ extension APIClient {
         return try JSONDecoder().decode(HostsResponse.self, from: data).hosts
     }
 
-    /// Transcript long-poll that saves full responses for cold start.
-    /// Unchanged stubs and incremental appends are not saved: they
-    /// would overwrite the cached tail with a fragment.
-    func transcriptCaching(pane: Pane, signature: String?, since: String?,
+    /// Windowed transcript read. Persists NOTHING: the
+    /// single cache writer runs in ChatView after the
+    /// response is validated and merged, so a raw or
+    /// ignored response can never reach disk (#227).
+    func transcriptWindowed(pane: Pane, signature: String?, since: String?,
                            wait: Int = 20,
                            limit: Int = TailSwitchLogic.initialLimit,
                            before: String? = nil,
@@ -61,19 +62,6 @@ extension APIClient {
         let data = try await extSendData(try extRequest(
             "/api/panes/\(pane.encodedId)/transcript", query: q))
         let resp = try JSONDecoder().decode(TranscriptResponse.self, from: data)
-        // Never cache an empty page over a good tail: a 200
-        // with messages=[] + has_more=true (or a transient
-        // empty read) poisoned the seed, so the next entry
-        // painted 加载更早消息 over a blank chat and a
-        // following 500 left nothing to fall back to (ui37).
-        if before == nil, !Task.isCancelled,
-           let messages = resp.messages, !messages.isEmpty,
-           resp.incremental != true, resp.unchanged != true {
-            OfflineCache.saveTranscriptData(
-                paneId: pane.id, data: data,
-                scope: config.profileId + "|"
-                    + config.baseURL.absoluteString)
-        }
         return resp
     }
 
