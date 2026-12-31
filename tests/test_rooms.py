@@ -227,12 +227,40 @@ class RoomStoreTests(unittest.TestCase):
         batch = batches["%5"]
         text = rooms.envelope(batch["room"], batch["member"],
                               batch["members"], batch["messages"])
-        self.assertIn("[成员名册 v", text)
-        self.assertIn("#1 codex[%4](owner)", text)
+        self.assertIn("roster=v", text)
+        self.assertIn("room_members(", text)
         self.assertIn("sender_ref=%4", text)
-        self.assertIn("积压", text)
+        self.assertIn("room_read(", text)
+        self.assertIn("start=true", text)
+        self.assertNotIn("first", text)
+        self.assertNotIn("second", text)
+        self.assertTrue(all("body" not in m for m in batch["messages"]))
         self.assertIn("mentions=[sender_ref]", text)
         self.assertNotRegex(text, r"twroom_[0-9a-f]{64}")  # no secret in envelope
+
+    def test_pointer_audience_and_conflicting_idempotency(self):
+        rid = self.make_room(members=[PEER, THIRD])
+        secret = "private" + "x" * 19993
+        self.store.send(rid, OWNER, secret, mentions=["%5"], client_msg_id="m")
+        for change in ({"text": "changed"}, {"mentions": ["%6"]}, {"reply_to": 1}):
+            args = dict(text=secret, mentions=["%5"], client_msg_id="m")
+            args.update(change)
+            with self.assertRaises(rooms.RoomError) as err:
+                self.store.send(rid, OWNER, **args)
+            self.assertEqual(err.exception.status, 409)
+        with self.assertRaises(rooms.RoomError):
+            self.store.send(rid, OWNER, "hello", client_msg_id="x" * 129)
+        self.assertNotIn("duplicate", self.store.send(rid, OWNER, secret, mentions=["%6"]))
+        batch = next(b for b in self.store.pending_batches() if b["member"]["member_ref"] == "%5")
+        text = rooms.envelope(batch["room"], batch["member"], batch["members"], batch["messages"])
+        self.assertNotIn("private", text)
+        self.assertLess(len(text), 1024)
+        self.store.set_paused(rid, rooms.HUMAN, True)
+        with self.assertRaises(rooms.DeliveryDefer):
+            self.store.check_wake(rid, "%5", batch["messages"])
+        self.store.remove_member(rid, OWNER, "%5")
+        with self.assertRaises(rooms.DeliveryFailed):
+            self.store.check_wake(rid, "%5", batch["messages"])
 
     def test_dispatcher_busy_bounded_and_uncertain_resolve(self):
         room_id = self.make_room(roles={"%5": "coordinator"})
@@ -369,6 +397,8 @@ class RoomStoreTests(unittest.TestCase):
 class RoomAppTests(unittest.TestCase):
     def setUp(self):
         self.tmux = FakeTmux()
+        self.tmux.transcript = lambda pid, *a, **kw: {
+            "session_id": "native-" + pid, "messages": [], "waiting": False}
         self.tmux.panes[0].update(pane_pid="111")
         self.tmux.panes.append({
             "id": "%5", "target": "claude:0.0", "session": "claude",
@@ -457,7 +487,7 @@ class RoomAppTests(unittest.TestCase):
             "client_msg_id": "web-1"})
         message = sent.json()["message"]
         self.assertTrue(message["wake"])
-        envelope = self.wait_sent("%5", "please review")
+        envelope = self.wait_sent("%5", f"seq={message['seq']} ")
         self.assertIn("[TMUXWEB_ROOM room=" + room_id, envelope)
         self.assertIn("sender_ref=human:owner", envelope)
         self.assertFalse(any("quiet note" in text
@@ -522,7 +552,7 @@ class RoomAppTests(unittest.TestCase):
             "room": room_id, "text": "claude reporting", "mentions": ["%4"],
             "client_msg_id": "p1"})
         self.assertFalse(is_error, sent)
-        self.wait_sent("%4", "claude reporting")
+        self.wait_sent("%4", f"seq={sent['message']['seq']} ")
         # Duplicate client_msg_id returns the same seq.
         is_error, dup = self.grant_mcp(peer["token"], "room_send", {
             "room": room_id, "text": "claude reporting", "mentions": ["%4"],
@@ -719,14 +749,14 @@ class RoomAppTests(unittest.TestCase):
             "text": "human while paused", "mentions": ["%5"]})
         self.assertEqual(sent.status_code, 200, sent.text)
         # Human speaking resumes; the envelope lands.
-        self.wait_sent("%5", "human while paused")
+        self.wait_sent("%5", f"seq={sent.json()['message']['seq']} ")
         self.assertFalse(self.client.get(
             f"/api/rooms/{room_id}").json()["room"]["agent_paused"])
         # Manufacture an uncertain delivery and resolve it manually.
         store = self.app.state.rooms
         message = self.client.post(f"/api/rooms/{room_id}/messages", json={
             "text": "uncertain one", "mentions": ["%5"]}).json()["message"]
-        self.wait_sent("%5", "uncertain one")
+        self.wait_sent("%5", f"seq={message['seq']} ")
         with store._lock, store._db:
             store._db.execute(
                 "UPDATE room_deliveries SET state='uncertain'"
@@ -1104,6 +1134,11 @@ class Room413AppTests(unittest.TestCase):
                     member["token"], "create_session", args)
                 self.assertTrue(is_error, denied)
                 self.assertIn("create_harness", denied["error"])
+                bad, why = self.grant_mcp(coord["token"], "create_session",
+                                           dict(args, idempotency_key=""))
+                self.assertTrue(bad)
+                self.assertIn("idempotency_key", why["error"])
+                self.assertFalse(self.tmux.created)
                 # Joined coordinator with create_harness can, via pure
                 # twroom_ MCP (no shared token anywhere).
                 is_error, made = self.grant_mcp(
@@ -1203,6 +1238,56 @@ class Room413AppTests(unittest.TestCase):
                 return rows[-1]
             time.sleep(0.05)
         self.fail(f"no delivery {states} for {member_ref}: {rows}")
+
+    def test_pointer_and_explicit_start_receipt(self):
+        rid = self.make_room()
+        reader = self.issue(rid, "%5")
+        other = self.issue(rid, "%4")
+        r = self.client.post(f"/api/rooms/{rid}/messages", json={
+            "text": "never paste this", "mentions": ["%5"]})
+        seq = r.json()["message"]["seq"]
+        self.wait_delivery(rid, "%5", {"submitted"})
+        wake = self.wait_sent("%5", f"seq={seq} ")
+        self.assertNotIn("never paste this", wake)
+        self.assertIn(f"seqs=[{seq}]", wake)
+        args = {"room": rid, "seqs": [seq]}
+        error, data = self.grant_mcp(reader["token"], "room_read", args)
+        self.assertFalse(error, data)
+        self.assertNotIn("started_at", data["messages"][0]["deliveries"][0])
+        args["start"] = True
+        self.assertTrue(self.grant_mcp(other["token"], "room_read", args)[0])
+        for invalid in ([], [False], [seq, seq+1]):
+            self.assertTrue(self.grant_mcp(reader["token"], "room_read",
+                                           dict(args, seqs=invalid))[0])
+        stamps = []
+        for _ in range(2):
+            error, data = self.grant_mcp(reader["token"], "room_read", args)
+            self.assertFalse(error, data)
+            message = data["messages"][0]
+            self.assertEqual(message["body"], "never paste this")
+            stamps.append(message["deliveries"][0]["started_at"])
+        self.assertEqual(stamps[0], stamps[1])
+        self.assertGreater(stamps[0], 0)
+
+    def test_busy_native_signal_vetoes_idle_screen(self):
+        self.tmux.panes[1]["turn_status"] = tmux_web.agent_status.BUSY
+        rid = self.make_room(members=["%5"])
+        self.client.post(f"/api/rooms/{rid}/messages", json={
+            "text": "busy", "mentions": ["%5"]})
+        delivery = self.wait_delivery(rid, "%5", {"pending"})
+        self.assertIn("native turn is busy", delivery["error"])
+        self.assertFalse(self.tmux.sent)
+
+    def test_unbound_harness_without_native_session_never_pastes(self):
+        self.tmux.transcript = lambda *a, **kw: {"messages": []}
+        rid = self.make_room(members=["%5"])
+        self.client.post(f"/api/rooms/{rid}/messages", json={
+            "text": "keep this", "mentions": ["%5"]})
+        delivery = self.wait_delivery(rid, "%5", {"pending"})
+        self.assertIn("native conversation id", delivery["error"])
+        self.assertFalse(self.tmux.sent)
+        self.assertEqual(self.app.state.rooms.read(rid, rooms.HUMAN)["messages"][-1]["body"],
+                         "keep this")
 
     def test_delivery_never_injects_into_unknown_destination(self):
         room_id = self.make_room(members=["%5"])

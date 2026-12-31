@@ -133,13 +133,21 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
   明示，**永不粘进 shell、永不投 rebound pane**（pid/session/
   bot_chat/machine/provider 投递前重验）。
 
+## 0.227.0 投递协议
+
+- 现有 tmux 会话、Bot 和结构化客户端保持原模式。唤醒只通过现有输入通道发送房间编号、收件人、名册版本、序号、发送者和提及范围。正文、名称、凭据不会进入唤醒提示。单批最多 8 条。
+- 收到邀请先用 `join_room`，通过 `room_members` 获取当前名册。读取正文需要宿主签发并配置带 `read` 的 grant。未配置时请联系宿主，切勿把凭据发到聊天室。工具列表变化后重新连接 MCP。
+- 成员接单时调用 `room_read(room="room_…", seqs=[31,35], start=true)`。只接受本人已提交的精确序号，重试保留首次 `started_at`。这是成员主动回执，无法证明模型已生成内容。旧客户端可省略 start，普通读、提交和超时均不代表已开工。用相同序号查询 deliveries，避免轮询全部历史。
+- 按房间和 seq 去重。相同发送者复用 client_msg_id 时，正文、提及集合或 reply_to 改变会返回 409。grant 调用 create_session 必须提供稳定的 idempotency_key，缺失时返回 422。
+- 缺失原生会话编号、原生状态忙或待确认时保留原文、推迟投递。屏幕检查只能进一步阻止投递，不能替代会话身份。
+
 ## 投递（outbox）
 
 - `room_send` 事务内原子写消息 + 每收件人投递行，立即返回 seq。
   房间内单调 `seq` cursor；`client_msg_id` 按 sender 幂等。
 - 每收件人严格 FIFO：队首 dispatching/uncertain 时后面不跳队；
-  未到期的队首挡住后续。积压合并 digest 信封；名册在
-  `roster_version` 变化后的首次投递附带（roster on change），
+  未到期的队首挡住后续。积压合并为序号提示。按名册版本变化调用
+  `room_members` 刷新成员，
   join/leave/invite/remove/role/pause 有 system 消息。
 - 忙碌/未 ready defer 有界：指数退避（上限 60s），attempts 上限 60
   后 `failed`。`uncertain`（可能已粘贴，含重启时 dispatching 转入）

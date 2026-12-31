@@ -48,7 +48,7 @@ import time
 MAX_BODY = 20000
 MAX_MEMBERS = 32
 DEDUPE_WINDOW = 30.0
-DIGEST_LIMIT = 20
+DIGEST_LIMIT = 8
 MAX_DELIVERY_ATTEMPTS = 60
 HARNESS_READY_GRACE = 120.0
 
@@ -362,6 +362,7 @@ class RoomStore:
             # reserved/uncertain/created/failed state, reserved before the
             # session exists so a retry reconciles instead of duplicating.
             for table, additions in (
+                    ("room_deliveries", {"started_at": "REAL"}),
                     ("session_idempotency",
                      {"scope": "TEXT NOT NULL DEFAULT ''",
                       "state": "TEXT NOT NULL DEFAULT 'created'",
@@ -490,7 +491,8 @@ class RoomStore:
 
     @staticmethod
     def _delivery_dict(row) -> dict:
-        return {"member_ref": row["member_ref"], "state": row["state"],
+        return {**({"started_at": row["started_at"]} if row["started_at"] else {}),
+                "member_ref": row["member_ref"], "state": row["state"],
                 "attempts": row["attempts"], "error": row["error"],
                 "next_at": row["next_at"], "updated_at": row["updated_at"]}
 
@@ -1033,12 +1035,16 @@ class RoomStore:
             raise RoomError(422, "text must not be empty")
         if len(body) > MAX_BODY:
             raise RoomError(422, f"text is longer than {MAX_BODY} characters")
-        client_msg_id = str(client_msg_id or "").strip()[:128]
+        client_msg_id = str(client_msg_id or "").strip()
+        if len(client_msg_id) > 128:
+            raise RoomError(422, "client_msg_id exceeds 128 characters")
         if reply_to is not None and (type(reply_to) is not int or reply_to < 1):
             raise RoomError(422, "reply_to must be a positive message seq")
         raw_mentions = []
         for value in mentions or ():
             ref = str(value or "").strip()
+            if ref == "all":
+                ref = "@all"
             if ref and ref not in raw_mentions:
                 raw_mentions.append(ref)
         now = time.time()
@@ -1075,6 +1081,10 @@ class RoomStore:
                     " AND client_msg_id=?",
                     (room_id, actor["member_ref"], client_msg_id)).fetchone()
                 if prior:
+                    if (prior["body"] != body or prior["reply_to"] != reply_to or
+                            set(json.loads(prior["mentions"])) != set(raw_mentions)):
+                        raise RoomError(409, "idempotency_conflict: client_msg_id already used "
+                                             "with different text, mentions or reply_to")
                     return {"message": self._message_dict(prior), "duplicate": True}
             members = {m["member_ref"]: m for m in self._members(room_id)}
             mention_all = any(ref in ("@all", "all") for ref in raw_mentions)
@@ -1116,7 +1126,8 @@ class RoomStore:
                     "SELECT * FROM room_messages WHERE room_id=? AND sender_ref=?"
                     " AND body_hash=? AND created_at>? ORDER BY seq DESC LIMIT 1",
                     (room_id, actor["member_ref"], digest, now - DEDUPE_WINDOW)).fetchone()
-                if twin:
+                if (not client_msg_id and twin and twin["reply_to"] == reply_to and
+                        set(json.loads(twin["mentions"])) == set(mention_refs)):
                     return {"message": self._message_dict(twin), "duplicate": True}
                 if parent is not None:
                     hop = parent["hop"] + 1
@@ -1164,7 +1175,7 @@ class RoomStore:
 
     def read(self, room_id: str, actor: dict, *, after_seq: int = 0,
              limit: int = 100, before_seq: int | None = None,
-             latest: bool = False, seqs=None) -> dict:
+             latest: bool = False, seqs=None, start=False) -> dict:
         """Message pages for clients and agents.
 
         Default is the incremental tail (``seq > after_seq``).
@@ -1179,7 +1190,28 @@ class RoomStore:
         limit = max(1, min(int(limit or 100), 500))
         with self._lock, self._db:
             room = self._room_row(room_id)
-            self._require_member(room, actor)
+            self._require_member(room, actor, joined=True)
+            if type(start) is not bool:
+                raise RoomError(422, "start must be boolean")
+            if seqs is not None and (not isinstance(seqs, list) or not 1 <= len(seqs) <= 500
+                                     or any(type(n) is not int or not 0 < n < 2**63 for n in seqs)):
+                raise RoomError(422, "seqs must contain 1 to 500 positive sequence numbers")
+            if start:
+                if not seqs or len(seqs) > DIGEST_LIMIT or self._is_human(actor):
+                    raise RoomError(422, "start requires a member and the exact wake seqs")
+                # Explicit member acknowledgement. Plain reads and terminal
+                # submission never provide evidence of a started turn.
+                marks = ",".join("?" for _ in seqs)
+                params = (room_id, actor["member_ref"], *seqs)
+                match = f"room_id=? AND member_ref=? AND seq IN ({marks}) AND state='submitted'"
+                found = self._db.execute(
+                    f"SELECT COUNT(*) FROM room_deliveries WHERE {match}", params).fetchone()[0]
+                if found != len(set(seqs)):
+                    raise RoomError(409, "start requires your own submitted deliveries")
+                now = time.time()
+                self._db.execute(
+                    f"UPDATE room_deliveries SET started_at=?, updated_at=? WHERE {match} "
+                    "AND started_at IS NULL", (now, now, *params))
             if seqs:
                 wanted = sorted({int(seq) for seq in seqs
                                  if int(seq) > 0})[:500]
@@ -1360,9 +1392,10 @@ class RoomStore:
                 raise RoomError(403, "room grant's member is no longer in the room")
             if member["kind"] != "pane":
                 raise RoomError(403, DEFERRED_DETAIL)
-            self._db.execute(
-                "UPDATE room_grants SET last_used_at=? WHERE id=?",
-                (now, row["id"]))
+            if not row["last_used_at"] or row["last_used_at"] <= now - 60:
+                self._db.execute(
+                    "UPDATE room_grants SET last_used_at=? WHERE id=?",
+                    (now, row["id"]))
             actor = self._member_dict(member)
             return {"grant_id": row["id"], "room_id": row["room_id"],
                     "member_ref": row["member_ref"],
@@ -1592,14 +1625,28 @@ class RoomStore:
                 messages = []
                 for item in head:
                     row = self._db.execute(
-                        "SELECT * FROM room_messages WHERE room_id=? AND seq=?",
-                        (room_id, item["seq"])).fetchone()
-                    messages.append(self._message_dict(row, deliveries=False))
+                        "SELECT seq, sender_ref, kind, mentions, created_at FROM room_messages "
+                        "WHERE room_id=? AND seq=?", (room_id, item["seq"])).fetchone()
+                    messages.append(dict(row, mentions=json.loads(row["mentions"])))
                 batches.append({
                     "room": self._room_dict(room), "member": member,
                     "members": self._members(room_id), "messages": messages,
                     "delivery_ids": [item["delivery_id"] for item in head]})
             return batches
+
+    def check_wake(self, room_id, ref, messages):
+        """Final guard against membership or pause changes while awaiting IO."""
+        with self._lock:
+            room = self._db.execute("SELECT * FROM rooms WHERE id=? AND archived=0",
+                                    (room_id,)).fetchone()
+            member = self._member_row(room_id, ref)
+            if not room or not member or member["state"] not in ("invited", "joined"):
+                raise DeliveryFailed("room archived or member removed")
+            if any(m["kind"] != "system" for m in messages) and (
+                    member["state"] != "joined" or member["role"] == "observer"):
+                raise DeliveryFailed("member no longer eligible for wake")
+            if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
+                raise DeliveryDefer(5.0, "agent delivery paused")
 
     def claim(self, delivery_ids) -> bool:
         now = time.time()
@@ -1639,11 +1686,9 @@ class RoomStore:
                 (state, error[:300], now + delay, now, *batch["delivery_ids"]))
             if state == "submitted":
                 self._db.execute(
-                    "UPDATE room_members SET roster_seen=?,"
-                    " last_read_seq=MAX(last_read_seq,?)"
+                    "UPDATE room_members SET roster_seen=?"
                     " WHERE room_id=? AND member_ref=?",
                     (batch["room"]["roster_version"],
-                     max(m["seq"] for m in batch["messages"]),
                      batch["room"]["id"], batch["member"]["member_ref"]))
 
     def deliveries(self, room_id: str) -> list[dict]:
@@ -1691,41 +1736,27 @@ class RoomStore:
             return {"delivery": {"seq": seq, **self._delivery_dict(fresh)}}
 
 
-def _clean(value: str) -> str:
-    return str(value or "").replace('"', "'").replace("\n", " ")[:120]
-
-
 def envelope(room: dict, member: dict, members: list[dict],
              messages: list[dict]) -> str:
-    """The typed wake-up a member receives. Explicit reply only: the footer
-    tells the member to answer through room_send (mentioning the sender to
-    wake them) or not at all.  No secret ever rides in an envelope."""
-    by_ref = {m["member_ref"]: m for m in members}
-    lines = []
-    if member.get("roster_seen", 0) < room["roster_version"]:
-        roster = ", ".join(
-            f"{m['display_name']}[{m['member_ref']}]"
-            + (f"({m['role']})" if m["role"] != "member" else "")
-            + ("(invited)" if m["state"] == "invited" else "")
-            for m in members if m["state"] in ("joined", "invited"))
-        lines.append(f"[成员名册 v{room['roster_version']}: {roster}]")
-    for message in messages:
-        mentions = ",".join(
-            by_ref.get(ref, {}).get("display_name", ref)
-            for ref in message["mentions"]) or "-"
-        reply = message["reply_to"] if message["reply_to"] is not None else "-"
-        lines.append(
-            f"[TMUXWEB_ROOM room={room['id']} name=\"{_clean(room['name'])}\""
-            f" seq={message['seq']} from={message['sender_name']}"
-            f" sender_ref={message['sender_ref']}"
-            f" mentions={mentions} reply_to={reply}]")
-        lines.append(message["body"])
-    if len(messages) > 1:
-        lines.insert(1 if lines and lines[0].startswith("[成员名册") else 0,
-                     f"[积压 {len(messages)} 条聊天室消息合并投递，按 seq 顺序]")
-    lines.append(f"[回复请用 room_send(room={room['id']}, mentions=[sender_ref]) "
-                 "唤醒对方；无 mentions 只是静默 note，不唤醒任何人；无补充不要回复]")
-    return "\n".join(lines)
+    """Bounded wake pointers only. Never interpolate bodies, titles or display names."""
+    def ref(value):
+        return value if re.fullmatch(r"[A-Za-z0-9_.%:~-]{1,80}", value) else "see-roster"
+
+    rid = room["id"]
+    me = ref(member["member_ref"])
+    seqs = ",".join(str(m["seq"]) for m in messages)
+    parts = [f"[TMUXWEB_ROOM room={rid} you={me} roster=v{room['roster_version']}]"]
+    for msg in messages:
+        audience = ("@all" if "@all" in msg["mentions"] else
+                    me if me in msg["mentions"] else "system")
+        parts.append(f"[seq={msg['seq']} sender_ref={ref(msg['sender_ref'])} mentions={audience}]")
+    if member["state"] == "invited":
+        parts.append(f"Invited. To accept use join_room(room={rid}) first.")
+    parts.append(f"room_members(room={rid}) for roster. "
+                 f"room_read(room={rid},seqs=[{seqs}],start=true) to accept and fetch once. "
+                 "Deduplicate by room+seq. Reply only via room_send, mentions=[sender_ref] wakes, "
+                 "no mentions = silent note, @all owner/coordinator only. Skip unnecessary replies.")
+    return " ".join(parts)
 
 
 class RoomDispatcher:

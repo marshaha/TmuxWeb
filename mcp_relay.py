@@ -180,7 +180,7 @@ ROOM_TOOLS = {
                   "wakes only those members, @all (owner/coordinator only) wakes every joined "
                   "non-observer, and no mentions is a silent note that wakes nobody. Replies are "
                   "only ever room_send; reuse client_msg_id on retry."),
-    "room_read": "Read room messages after a seq, with per-message delivery states (pull fallback).",
+    "room_read": "Read the room log or exact wake seqs. Use start=true with your wake seqs only when accepting work. started_at is an explicit member receipt.",
 }
 
 
@@ -224,7 +224,9 @@ def room_schemas(caller=None, required=False):
             "latest": {"type": "boolean",
                        "description": "bounded newest page instead of after_seq"},
             "before_seq": {"type": "integer", "minimum": 1},
-            "seqs": {"type": "array", "items": {"type": "integer"},
+            "start": {"type": "boolean", "default": False,
+                      "description": "Acknowledge starting your own submitted wake (1–8 seqs)."},
+            "seqs": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1},
                      "maxItems": 500,
                      "description": "re-read specific seqs (delivery refresh)"},
         },
@@ -1222,6 +1224,9 @@ def grant_tool_schemas() -> list[dict]:
         "room_invite it. Room harness limits apply; agent_args/"
         "full_access/trust_workspace/bot_name are refused. Reuse "
         "idempotency_key on retry."))
+    schema = create["inputSchema"]
+    schema["required"] = list(dict.fromkeys([*schema["required"], "idempotency_key"]))
+    schema["properties"]["idempotency_key"]["pattern"] = r"^[A-Za-z0-9_.:-]{1,128}$"
     return room_schemas() + [create]
 
 

@@ -13976,7 +13976,8 @@ def create_app(
                 if named["member_ref"] != grant["member_ref"]:
                     raise HTTPException(
                         403, "caller does not match the room grant's member")
-        bound = grant.get("binding") or {}
+        # A grant may predate the first verified native conversation.
+        bound = {**actor.get("binding", {}), **(grant.get("binding") or {})}
         try:
             live = await room_descriptor(
                 grant["member_ref"],
@@ -14094,10 +14095,7 @@ def create_app(
         if not key and not scoped:
             return await create_session_impl(
                 payload, window_anchor, bot_instance=bot_instance)
-        if not key:
-            # Scoped creation always reserves quota durably, even when
-            # the caller forgot a key; the minted key rides back so a
-            # retry can reuse it.
+        if not key and grant is None:
             key = "srv-" + secrets.token_hex(12)
             payload = payload.model_copy(update={"idempotency_key": key})
         room_id = grant["room_id"] if grant else human_room_id
@@ -14217,6 +14215,8 @@ def create_app(
                          "bot_name are refused on grant-scoped "
                          "create_session (no arbitrary args, "
                          "privilege escalation or automatic trust)")
+        if grant and not payload.idempotency_key.strip():
+            raise HTTPException(422, "Room create_session requires a stable idempotency_key")
         host_id = payload.host
         node = fed_node(host_id)
         if host_id != "localhost" and node is None:
@@ -14463,7 +14463,7 @@ def create_app(
                 limit=args.get("limit") or 100,
                 before_seq=args.get("before_seq"),
                 latest=args.get("latest") is True,
-                seqs=args.get("seqs")))
+                seqs=args.get("seqs"), start=args.get("start", False)))
         elif name == "room_invite":
             target = await room_descriptor(str(args.get("target") or ""),
                                            with_conversation=True)
@@ -14555,6 +14555,45 @@ def create_app(
             raise room_mod.DeliveryFailed(
                 f"pane provider changed since joining "
                 f"({bound_provider} -> {provider})")
+        # Conversation identity + transcript waiting state.  A bound
+        # conversation must be verifiable and unchanged; an unbound
+        # one is recorded on first verified dispatch (TOFU) so later
+        # same-pane session switches are caught.
+        bound_conversation = str(binding.get("conversation_id") or "")
+        try:
+            transcript = await read_pane_transcript(
+                ref, pane, 1, True, target=(transport, actual))
+        except Exception as exc:
+            raise room_mod.DeliveryDefer(
+                5.0, "cannot verify bound conversation identity "
+                f"({type(exc).__name__})") from exc
+        if not transcript or not str(transcript.get("session_id") or "").strip():
+            raise room_mod.DeliveryDefer(5.0, "waiting for native conversation id")
+        if pane.get("turn_status") == agent_status.BUSY:
+            raise room_mod.DeliveryDefer(5.0, "native turn is busy")
+        if transcript.get("waiting"):
+            raise room_mod.DeliveryDefer(
+                5.0, "harness is waiting on a human decision")
+        live_provider = str(transcript.get("provider") or "")
+        if live_provider and bound_provider \
+                and live_provider != bound_provider:
+            raise room_mod.DeliveryFailed(
+                f"pane provider changed since joining "
+                f"({bound_provider} -> {live_provider})")
+        live_conversation = str(transcript.get("session_id") or "")
+        if bound_conversation:
+            if live_conversation != bound_conversation:
+                raise room_mod.DeliveryFailed(
+                    "harness conversation changed since joining "
+                    "(same pane, different session)")
+        elif live_conversation:
+            recorded = await room_op(
+                room_store.bind_conversation, room["id"], ref,
+                live_conversation)
+            if not recorded:
+                raise room_mod.DeliveryFailed(
+                    "harness conversation changed since joining "
+                    "(same pane, different session)")
         # Readiness: an unavailable or ambiguous screen defers.  The
         # old best-effort "" screen classified unknown and still sent.
         try:
@@ -14585,49 +14624,8 @@ def create_app(
         if prompt:
             raise room_mod.DeliveryDefer(
                 5.0, "pane has a pending permission/form prompt")
-        # Conversation identity + transcript waiting state.  A bound
-        # conversation must be verifiable and unchanged; an unbound
-        # one is recorded on first verified dispatch (TOFU) so later
-        # same-pane session switches are caught.
-        bound_conversation = str(binding.get("conversation_id") or "")
-        try:
-            transcript = await read_pane_transcript(
-                ref, pane, 1, True, target=(transport, actual))
-        except Exception as exc:  # noqa: BLE001 - identity unverifiable
-            if bound_conversation:
-                detail = getattr(exc, "detail", None) or type(exc).__name__
-                raise room_mod.DeliveryDefer(
-                    5.0, "cannot verify bound conversation identity "
-                         f"({detail}); not injecting blind") from exc
-            transcript = None
-        if transcript is not None:
-            if transcript.get("waiting"):
-                raise room_mod.DeliveryDefer(
-                    5.0, "harness is waiting on a human decision")
-            live_provider = str(transcript.get("provider") or "")
-            if live_provider and bound_provider \
-                    and live_provider != bound_provider:
-                raise room_mod.DeliveryFailed(
-                    f"pane provider changed since joining "
-                    f"({bound_provider} -> {live_provider})")
-            live_conversation = str(transcript.get("session_id") or "")
-            if bound_conversation:
-                if not live_conversation:
-                    raise room_mod.DeliveryDefer(
-                        5.0, "bound conversation identity unverifiable "
-                             "(transcript has no session id)")
-                if live_conversation != bound_conversation:
-                    raise room_mod.DeliveryFailed(
-                        "harness conversation changed since joining "
-                        "(same pane, different session)")
-            elif live_conversation:
-                recorded = await room_op(
-                    room_store.bind_conversation, room["id"], ref,
-                    live_conversation)
-                if not recorded:
-                    raise room_mod.DeliveryFailed(
-                        "harness conversation changed since joining "
-                        "(same pane, different session)")
+        # State may have changed during network and transcript reads.
+        await room_op(room_store.check_wake, room["id"], ref, messages)
         try:
             sent = await asyncio.to_thread(transport.send, actual, text, True,
                                            pane=pane)

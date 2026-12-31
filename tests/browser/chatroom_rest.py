@@ -25,6 +25,7 @@ from tests.test_tmux_web import FakeRemoteStore, FakeSSHRunner, FakeTmux
 
 def main():
     tmux = FakeTmux()
+    tmux.transcript = lambda pid, *a, **kw: {"session_id": "native-" + pid, "messages": []}
     tmux.panes[0].update(pane_pid="111")
     tmux.panes.append({
         "id": "%5", "target": "claude:0.0", "session": "claude",
@@ -79,7 +80,8 @@ def main():
             time.sleep(0.1)
         assert any(d["seq"] == mention_seq
                    and d["state"] == "submitted" for d in rows), rows
-        assert any("请看一下" in text for _pane, text, _s in tmux.sent)
+        assert all("请看一下" not in text for _pane, text, _s in tmux.sent)
+        assert any(f"seq={mention_seq} " in text for _pane, text, _s in tmux.sent)
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
@@ -159,16 +161,17 @@ def main():
                 # waiting on the fake transport, not just the optimistic row.
                 expect(page.locator('.room-message[data-key^="seq:"]').last
                        ).to_contain_text(mention)
+                last = store.read(room_id, room_mod.HUMAN, latest=True, limit=1)["messages"][0]
+                assert mention in last["body"], last
+                pointer = f"seq={last['seq']} "
                 deadline = time.time() + 15
                 while time.time() < deadline:
-                    if any(pane == "%40" and mention in text
-                           for pane, text, _s in tmux.sent):
+                    if any(pane == "%40" and pointer in text for pane, text, _s in tmux.sent):
                         break
                     time.sleep(0.1)
-                assert any(pane == "%40" and mention in text
-                           for pane, text, _s in tmux.sent), tmux.sent
-                assert not any(pane == "%4" and mention in text
-                               for pane, text, _s in tmux.sent), tmux.sent
+                assert any(pane == "%40" and pointer in text for pane, text, _s in tmux.sent)
+                assert not any(pane == "%4" and pointer in text for pane, text, _s in tmux.sent)
+                assert all(mention not in text for pane, text, _s in tmux.sent)
 
                 if width == 1440:
                     # Owner controls on the real API: role, explicit
