@@ -43,7 +43,12 @@ def main():
                 def route(r):
                     path = urlsplit(r.request.url).path
                     if path == "/api/agents/calls":
-                        return r.fulfill(json={"calls": calls})
+                        if "relations=true" in r.request.url:
+                            return r.fulfill(json={"calls": calls})
+                        return r.fulfill(json={"calls":[
+                            dict(row,id=f"{i:012x}",relation=None,parent="%8" if i!=1 else "%5",
+                                 child="%5" if i!=1 else "%8",created=1700000040-i,source="message")
+                            for i,row in enumerate(calls)]})
                     if path.startswith("/api/agents/calls/"):
                         return r.fulfill(json={"question": "完整问题", "reply": "完整回答"})
                     if path == "/api/needs-you/completions/7/read":
@@ -91,6 +96,26 @@ def main():
                 click("#inbox-close")
                 click("#agents-button")
                 expect(page.locator("#agents-list .ag-call")).to_have_count(40)
+                expect(page.locator("#ag-tab-history")).to_have_attribute("aria-selected","true")
+                expect(page.locator("#agents-button")).to_have_attribute("aria-expanded","true")
+                readable(page, "#agents-list")
+                expect(page.locator("#agents-list time")).to_have_count(40)
+                routes=page.locator("#agents-list .ag-who").all_text_contents()
+                assert routes[0]==routes[2] and routes[1].split(" → ")==routes[0].split(" → ")[::-1],routes[:3]
+                expect(page.locator("#agents-list .ag-peer").nth(1)).to_have_attribute(
+                    "href","/?pane=%255&relay=000000000001&side=sent")
+                assert page.locator("#agents-panel").evaluate("""el=>{
+                    const p=el.getBoundingClientRect(),c=document.querySelector(".conversation").getBoundingClientRect();
+                    return p.left>=0 && p.right<=innerWidth+1 && (innerWidth<1180 || c.right<=p.left+1) &&
+                      [...el.querySelectorAll("button")].every(b=>b.scrollWidth<=b.clientWidth+1);
+                }"""),width
+                click("#agents-list .ag-head")
+                expect(page.locator("#agents-list .ag-body")).to_contain_text("完整回答")
+                click("#agents-button")
+                expect(page.locator("#agents-panel")).to_be_hidden()
+                click("#agents-button")
+                click("#ag-tab-calls")
+                expect(page.locator("#agents-list .ag-call")).to_have_count(40)
                 readable(page, "#agents-list")
                 expect(page.get_by_role("link",name="打开子会话").first).to_have_attribute("href","/?pane=%255")
                 expect(page.locator("#agents-list .ag-result").first).to_contain_text("测试结果")
@@ -127,7 +152,9 @@ def main():
                 expect(page.locator("#agents-count")).to_have_text("")
                 click("#agents-close")
                 click("#agents-button")
-                expect(page.locator("#ag-tab-calls")).to_have_attribute("aria-selected", "true")
+                expect(page.locator("#ag-tab-history")).to_have_attribute("aria-selected", "true")
+                click("#ag-tab-calls")
+                expect(page.locator("#agents-empty")).to_contain_text("没有 relay 问答记录")
                 calls.append({"id":"parent","peer":"%5","relation":"parent","status":"ok",
                               "question":"父会话的任务","reply_preview":"任务结果"})
                 page.evaluate("window.TmuxAgents.refresh()")

@@ -754,6 +754,53 @@ class RemoteHostTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner.restart_info("%9")
 
+    def test_large_remote_codex_pages_count_chat_messages_and_follow_real_offsets(self):
+        # Exercise the actual discovery + append scripts. No connection to a live tmux.
+        runner = self.make_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sid = '11111111-1111-1111-1111-111111111111'
+            path = home / '.codex' / 'sessions' / (sid + '.jsonl')
+            path.parent.mkdir(parents=True)
+            for name, script in {
+                "tmux": 'case "$5" in *pane_current_path*) echo "/example<::>demo<::>codex";; *pane_pid*) echo 789;; *) echo demo;; esac',
+                "ps": "echo codex resume " + sid,
+                "pgrep": "exit 1",
+            }.items():
+                f = home / name
+                f.write_text('#!/bin/sh\n' + script + '\n')
+                f.chmod(0o700)
+            def msg(i):
+                return json.dumps({"type": "response_item", "timestamp": i, "payload": {
+                    "type": "message", "role": "user" if i % 2 else "assistant", "id": f"id{i}",
+                    "content": [{"type": "input_text", "text": f"turn {i}"},
+                                {"type": "input_image", "image_url": "omitted-image"}]}}) + "\n"
+            noise = json.dumps({"type": "response_item", "payload": {
+                "type": "reasoning", "data": "x" * 150000}}) + "\n"
+            path.write_text("".join(msg(i) for i in range(520)) + noise * 32 + msg(520))
+            env = dict(os.environ, HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"], TMUX_BIN=str(home / "tmux"))
+            reads = []
+            def run(command, **kwargs):
+                res = subprocess.run(["sh", "-c", command], env=env, capture_output=True, check=True, timeout=10)
+                reads.append(remote_hosts.parse_transcript_response(res.stdout))
+                return res
+            runner.run = run
+            page = runner.transcript("%9", 300)
+            self.assertTrue(page["has_more"])
+            self.assertEqual([m["id"] for m in page["messages"]], [f"id{i}" for i in range(221, 521)])
+            self.assertNotIn("omitted-image", reads[0][1])
+            self.assertLess(len(reads[0][1]), 150000)
+            full = runner.transcript("%9", 500)
+            self.assertEqual(full["messages"][0]["id"], "id21")
+            self.assertTrue(full["has_more"])
+            with path.open("a") as f:
+                f.write(msg(521))
+            TRANSCRIPT_CACHE.clear()
+            updated = runner.transcript("%9", 500)
+            self.assertEqual([m["id"] for m in updated["messages"]], [f"id{i}" for i in range(22, 522)])
+            self.assertEqual(reads[-1][1], msg(521))
+            self.assertEqual(reads[-1][0]["TMUXWEB_MODE"], "append")
+
     def test_incremental_transcript_only_transfers_new_bytes(self):
         runner = self.make_runner()
         calls = []

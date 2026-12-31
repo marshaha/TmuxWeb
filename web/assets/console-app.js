@@ -703,7 +703,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const list=sheet.querySelector('.layout-action-list');
       const items=[
         ['chat-search-button','对话内搜索'],['share-button','分享'],['handoff-open','交接到其他会话'],['fav-toggle','收藏到主页'],
-        ['grid-add','加到多窗口'],['agents-button','子 Agent'],['fullscreen','全屏'],
+        ['grid-add','加到多窗口'],['agents-button','协作记录'],['fullscreen','全屏'],
         ['tabs-toggle','切换分页栏'],['route-switch','下载线路'],['pane-close','关闭此窗格']
       ];
       const canUse=()=>root.dataset.consoleLayout==='compact';
@@ -4257,6 +4257,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     document.body.classList.remove('resizing-preview');
   });
   function showFileViewer(expanded){
+    if(expanded)window.TmuxAgents?.close();
     $('md-viewer').hidden=!expanded;
     $('md-restore').hidden=expanded;
     document.body.classList.toggle('viewer-open',expanded);

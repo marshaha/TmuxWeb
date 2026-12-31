@@ -46,6 +46,8 @@
       + `<div class="ag-label">结果</div><pre class="ag-text">${esc(result)}</pre>`;
   }
 
+  const clock = new Intl.DateTimeFormat('zh-CN', {month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
   function row(call) {
     const item = document.createElement('div');
     item.className = 'ag-call ' + call.status;
@@ -53,17 +55,27 @@
     const head = document.createElement('button');
     head.type = 'button';
     head.className = 'ag-head';
-    const peer = call.peer || call.child;
+    const history = tab === 'history';
+    const incoming = call.relation === 'parent' || (history && call.child === getPane());
+    const peer = call.peer || (incoming ? call.parent : call.child);
     const target = findPane(peer);
+    const who = target?.label || peer || '外部调用';
+    const me = findPane(getPane())?.label || '当前会话';
+    const route = history ? (incoming ? who+' → '+me : me+' → '+who)
+      : (incoming ? '父会话 · ' : '子会话 · ') + who;
+    const stamp = new Date(Number(call.created) * 1000);
+    const time = history && call.created && Number.isFinite(stamp.getTime())
+      ? '<time datetime="'+stamp.toISOString()+'">'+clock.format(stamp)+'</time>' : '';
     head.setAttribute('aria-expanded', String(expanded.has(call.id)));
     head.innerHTML = `<span class="ag-dot ${call.status}" aria-hidden="true"></span>`
-      + `<span class="ag-who">${esc((call.relation === 'parent' ? '父会话 · ' : '子会话 · ') + (target?.label || peer || '(未知)'))}</span>`
-      + `<span class="ag-meta">${esc(statusText(call))}${call.duration ? ' · ' + seconds(call.duration) : ''}</span>`
+      + `<span class="ag-who">${esc(route)}</span>`
+      + `<span class="ag-meta">${esc(statusText(call))}${!history && call.duration ? ' · ' + seconds(call.duration) : ''}</span>`
+      + time
       + `<span class="ag-q">${esc((call.question || '').split('\n')[0].slice(0, 120))}</span>`;
     head.addEventListener('click', () => toggle(call.id));
     item.appendChild(head);
     const summary = call.reply_preview || call.error;
-    if (summary) {
+    if (summary && !expanded.has(call.id)) {
       const result = document.createElement('div');
       result.className = 'ag-result';
       result.textContent = '结果 · ' + summary;
@@ -72,8 +84,14 @@
     if (target) {
       const link = document.createElement('a');
       link.className = 'ag-peer';
-      link.href = '/?pane=' + encodeURIComponent(target.id);
-      link.textContent = call.relation === 'parent' ? '打开父会话' : '打开子会话';
+      let href = '/?pane=' + encodeURIComponent(target.id);
+      link.textContent = history ? '打开对方 Chat' : incoming ? '打开父会话' : '打开子会话';
+      if (history && /^[0-9a-f]{12}$/.test(call.id) && (call.source === 'message' || call.relay_ask)) {
+        link.dataset.relayChat = '';
+        href += '&relay=' + call.id + '&side=' + (incoming ? 'sent' : 'received');
+      }
+      link.href = href;
+      link.addEventListener('click', () => { if (innerWidth < 1180) setOpen(false); });
       item.appendChild(link);
     }
     if (expanded.has(call.id)) {
@@ -109,8 +127,8 @@
     } catch (_error) { /* 展开失败就保持预览 */ }
   }
 
-  // ---- 操作日志（第二个标签）
-  let tab = 'calls';
+  // ---- 操作日志
+  let tab = 'history';
   let events = [];
   const KIND_LABEL = {
     send: '发消息', key: '按键', exec: '跑命令', 'session.kill': '删会话',
@@ -160,7 +178,7 @@
   }
 
   function setTab(next) {
-    tab = next === 'events' ? 'events' : 'calls';
+    tab = ['events','calls'].includes(next) ? next : 'history';
     if (view) view.abort();
     view = null;
     cache = [];
@@ -171,13 +189,14 @@
     const calls = $('agents-list'), evs = $('events-list');
     calls.replaceChildren();
     evs.replaceChildren();
-    calls.hidden = tab !== 'calls';
+    calls.hidden = tab === 'events';
+    calls.classList.toggle('ag-history', tab === 'history');
     evs.hidden = tab !== 'events';
     $('agents-empty').hidden = $('events-empty').hidden = true;
     $('agents-count').textContent = '';
     const title = $('agents-title');
-    if (title) title.textContent = tab === 'calls' ? '子 agent' : '操作日志';
-    for (const [id, value] of [['ag-tab-calls', 'calls'], ['ag-tab-events', 'events']]) {
+    if (title) title.textContent = tab === 'events' ? '操作日志' : '协作记录';
+    for (const [id, value] of [['ag-tab-history', 'history'], ['ag-tab-calls', 'calls'], ['ag-tab-events', 'events']]) {
       const button = $(id);
       if (!button) continue;
       button.classList.toggle('on', value === tab);
@@ -204,11 +223,11 @@
     if (!view || view.pane !== getPane()) { setTab(tab); return; }
     if (loading) return;
     const active = view;
-    const calls = tab === 'calls';
+    const calls = tab !== 'events';
     const pane = encodeURIComponent(active.pane);
     const empty = $(calls ? 'agents-empty' : 'events-empty');
     const count = $('agents-count');
-    const url = calls ? `/api/agents/calls?pane=${pane}&limit=40&relations=true` : `/api/events?pane=${pane}&limit=60`;
+    const url = tab === 'history' ? `/api/agents/calls?pane=${pane}&limit=60` : calls ? `/api/agents/calls?pane=${pane}&limit=40&relations=true` : `/api/events?pane=${pane}&limit=60`;
     loading = true;
     if (!loaded) {
       empty.textContent = '正在读取…';
@@ -221,6 +240,10 @@
       if (view !== active || getPane() !== active.pane) return;
       const items = calls ? data.calls : data.events;
       if (!Array.isArray(items)) throw new Error('invalid list');
+      if (tab === 'history') {
+        // Running durations change on every poll and are not displayed in history.
+        for (const item of items) delete item.duration;
+      }
       if (!loaded || JSON.stringify(items) !== JSON.stringify(calls ? cache : events)) {
         if (calls) {
           cache = items;
@@ -232,8 +255,8 @@
       }
       loaded = true;
       const running = calls && items.filter(call => call.status === 'running').length;
-      count.textContent = items.length ? items.length + ' 条' + (running ? ' · ' + running + ' 在跑' : '') : '';
-      empty.textContent = calls ? '当前窗格还没有 relay 问答记录' : '当前窗格还没有操作记录';
+      count.textContent = items.length ? (tab === 'history' ? '最近 ' : '') + items.length + ' 条' + (running ? ' · ' + running + ' 在跑' : '') : '';
+      empty.textContent = tab === 'history' ? '暂无协作记录' : calls ? '当前窗格还没有 relay 问答记录' : '当前窗格还没有操作记录';
       empty.hidden = items.length > 0;
     } catch (_error) {
       if (view === active) {
@@ -246,13 +269,18 @@
   }
 
   function setOpen(next) {
+    if (next && document.body.classList.contains('viewer-open')) $('md-fold')?.click();
     open = next;
+    document.body.classList.toggle('agents-open', open);
     const panel = $('agents-panel');
     if (panel) panel.hidden = !open;
     const button = $('agents-button');
-    if (button) button.setAttribute('aria-pressed', open ? 'true' : 'false');
+    if (button) {
+      button.setAttribute('aria-pressed', String(open));
+      button.setAttribute('aria-expanded', String(open));
+    }
     if (open) {
-      setTab('calls');
+      setTab('history');
       clearInterval(timer);
       timer = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
     } else {
@@ -268,6 +296,11 @@
     if (button && !button.dataset.bound) {
       button.dataset.bound = '1';
       button.addEventListener('click', () => setOpen(!open));
+    }
+    const history = $('ag-tab-history');
+    if (history && !history.dataset.bound) {
+      history.dataset.bound = '1';
+      history.addEventListener('click', () => setTab('history'));
     }
     const tabCalls = $('ag-tab-calls');
     if (tabCalls && !tabCalls.dataset.bound) {

@@ -224,11 +224,15 @@ def limit_cap(limit, ceiling=None):
     return max(1, min(int(limit), max(1, ceiling)))
 
 
-def reverse_lines(path, chunk_size=64 * 1024, max_line=8 * 1024 * 1024):
+def reverse_lines(path, chunk_size=64 * 1024, max_line=8 * 1024 * 1024, *, end=None):
     """Yield non-empty lines from the end of a file without reading all of it."""
     with Path(path).open("rb") as handle:
         handle.seek(0, os.SEEK_END)
         position = handle.tell()
+        if end is not None:
+            if not 0 <= end <= position:
+                raise ValueError("transcript changed during read")
+            position = end
         remainder = b""
         while position > 0:
             size = min(chunk_size, position)

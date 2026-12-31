@@ -284,9 +284,77 @@ _TMUX_BIN_RETRY_AFTER = 60.0
 
 def tmux_cache_key(host: dict) -> str:
     return "%s|%s|%s" % (host.get("id", ""), host.get("hostname", ""), host.get("port", ""))
-# Remote panes are read the same way ``scp`` would: a POSIX shell snippet finds
-# the provider's transcript file (or exports rows with sqlite3 for Hermes) and
-# the bytes are pulled here and parsed by transcript_reader. No remote python.
+
+
+# Optional large-file projection. Hosts without Python retain the shell tail path.
+def _codex_window(path, end, limit, window):
+    """Run on the SSH host. Count visible messages, not tool-output bytes.
+
+    Retain operational events within the ordinary tail only. Older events must
+    never resurrect a question or alter the model or tool state of this turn.
+    """
+    rows = []
+    seen = set()
+    recent_bytes = history_bytes = 0
+    for line in reverse_lines(path, end=end, chunk_size=256 * 1024):
+        recent = recent_bytes < window
+        if recent:
+            recent_bytes += len(line.encode()) + 1
+        # Reject large tool results before JSON decoding outside the live tail.
+        if not recent and ('"message"' not in line[:512] or '"response_item"' not in line[:512]):
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind, payload = event.get("type"), event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        item = payload.get("type")
+        if kind == "response_item" and item == "message":
+            if payload.get("role") not in ("user", "assistant"):
+                continue
+            text = content_text(payload.get("content"), ("input_text", "output_text", "text"))
+            if not text or text.startswith(CODEX_SKIP_PREFIXES):
+                continue
+            key = payload.get("id")
+            if not key or not isinstance(key, (str, int)):
+                key = (event.get("timestamp"), payload["role"], text)
+            if key in seen:
+                continue
+            seen.add(key)
+            # Drop base64 images and other blocks the Chat parser doesn't read.
+            payload["content"] = text
+            encoded = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode()
+            if not recent:
+                history_bytes += len(encoded) + 1
+                if history_bytes > 2 * 1024 * 1024:
+                    break
+            rows.append(encoded)
+            if len(seen) >= max(500, limit) + 1 and not recent:
+                break
+        elif recent:
+            if kind == "event_msg" and item not in ("task_started", "task_complete", "turn_aborted", "item_completed"):
+                continue
+            if kind == "event_msg" and item == "item_completed" and "AgentMessage" not in line:
+                continue
+            if kind == "response_item" and item == "reasoning":
+                continue
+            if kind in ("response_item", "turn_context", "event_msg"):
+                rows.append(line.encode())
+    return b"".join(row + b"\n" for row in reversed(rows))
+
+
+_CODEX_WINDOW = ("import json, os, sys\nfrom pathlib import Path\n"
+                 + "CODEX_SKIP_PREFIXES = " + repr(transcript_reader.CODEX_SKIP_PREFIXES) + "\n"
+                 + inspect.getsource(transcript_reader.reverse_lines)
+                 + inspect.getsource(transcript_reader.content_text)
+                 + inspect.getsource(_codex_window)
+                 + "sys.stdout.buffer.write(_codex_window(sys.argv[1], *map(int, sys.argv[2:])))")
+
+
 REMOTE_TRANSCRIPT_SCRIPT = agent_status.STATUS_SHELL + r"""
 # TMUXWEB_STATUS_ONLY=1 stops right after the session file is known and prints its verdict:
 # the sweep uses that to ask "is this agent running" without pulling a transcript.
@@ -618,8 +686,17 @@ if [ "$provider" = codex ]; then
   [ "${TMUXWEB_STATUS_ONLY:-0}" = 1 ] && status_emit "$file"
   [ -n "$id" ] || id=$(basename "$file" .jsonl | sed 's/^rollout-[0-9T:.-]*-//')
   printf 'TMUXWEB_BOUND%s%s\n' "$sep" "${bound_session:-0}"
-  header "$id" jsonl "$file"
-  tail -c "$payload_bytes" -- "$file" 2>/dev/null | emit
+  size=$(stat -c '%s' -- "$file" 2>/dev/null || stat -f '%z' -- "$file" 2>/dev/null)
+  if [ "${size:-0}" -gt "$payload_bytes" ] && command -v python3 >/dev/null 2>&1; then
+    printf 'TMUXWEB_WINDOW%s%s\n' "$sep" codex
+    header "$id" jsonl "$file"
+    # Pin the reverse scan to the same byte offset that the next append uses.
+    (python3 -I -c __CODEX_WINDOW__ "$file" "${stamps##* }" "$limit" "$payload_bytes" 2>/dev/null ||
+      tail -c "$payload_bytes" -- "$file" 2>/dev/null) | emit
+  else
+    header "$id" jsonl "$file"
+    tail -c "$payload_bytes" -- "$file" 2>/dev/null | emit
+  fi
   exit 0
 fi
 
@@ -883,6 +960,7 @@ error "no Hermes transcript source on this host (no session jsonl, no sqlite3, n
 """.replace("#{pane_title}", HARNESS_TITLE_FORMAT).replace(
     "__HERMES_STEPS__", transcript_reader.HERMES_STEPS_SQL.replace("__FINAL__", "$final_expr")
     .replace("__PREVIEW__", "NULL").replace("?1", "'$sid'").replace("?2", "$limit")).replace(
+    "__CODEX_WINDOW__", shlex.quote(_CODEX_WINDOW)).replace(
     "__CODEX_WRITER__", shlex.quote("import os, re, sys\nfrom pathlib import Path\n" +
         inspect.getsource(transcript_reader.codex_live_thread) +
         "\nsid = codex_live_thread(Path.home(), sys.argv[1])\nprint('pending' if sid == '' else sid or '')")).replace(
@@ -2540,6 +2618,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                 "primary": header.get("TMUXWEB_PRIMARY", ""),
                 "offset": self._stamp_size(header.get("TMUXWEB_STAMP", "")),
                 "buffer": payload,
+                "codex_window": header.get("TMUXWEB_WINDOW") == "codex",
                 "at": now,
                 "pane": pane_id,
                 "title": header.get("TMUXWEB_TITLE", ""),
@@ -2637,7 +2716,15 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             merged = state.get("remainder", "") + payload
             cut = merged.rfind("\n") + 1
             complete, remainder = merged[:cut], merged[cut:]
-            buffer = (state.get("buffer", "") + complete)[-TRANSCRIPT_BUFFER_BYTES:]
+            buffer = state.get("buffer", "") + complete
+            if state.get("codex_window"):
+                # Rebuild before eviction would silently drop earlier messages.
+                if len(buffer) > TRANSCRIPT_BUFFER_BYTES + 2 * 1024 * 1024:
+                    return {}, b"", state
+            else:
+                buffer = buffer[-TRANSCRIPT_BUFFER_BYTES:]
+        elif state.get("provider") == "codex" and header.get("TMUXWEB_TRUNCATED") == "1":
+            return {}, b"", state
         elif header.get("TMUXWEB_TRUNCATED") == "1":
             # the window started mid-file, so drop the leading partial line
             cut = payload.find("\n") + 1
