@@ -1,7 +1,7 @@
 // Loaded only from the owner's external bot settings. No mailbox consumption here.
 const labels = {
   queued:'排队中', running:'执行中', succeeded:'已成功', failed:'失败', cancelled:'已取消',
-  pending:'待领取', claimed:'已领取', replied:'已回复', delivered:'已取走',
+  archived:'已归档', pending:'待领取', claimed:'已领取', replied:'已回复', delivered:'已取走',
   submitted:'已提交', dispatching:'投递中', waiting:'等待答复', uncertain:'投递未确认',
   ready:'已回复', revoked:'授权已撤销', target_changed:'目标已变更', invalid_reply:'答复无效',
 };
@@ -45,7 +45,7 @@ function details(item) {
     [item.dispatched,'开始投递'],[item.started,'执行方接单'],[item.heartbeat_at,'最近心跳'],
     [item.kind==='job' && ['succeeded','failed','cancelled'].includes(item.status) && item.updated,labels[item.status]],
     [item.notice?.created,'回执进入信箱'], [mail.notified,'邮件已受理'],[mail.delivered,'信箱已取件'],
-    [mail.claimed,'机器人领取'],[mail.answered,'机器人回复']];
+    [mail.archived,'通知归档'],[mail.claimed,'机器人领取'],[mail.answered,'机器人回复']];
   for (const [at,title] of events.filter(([at])=>at).sort((a,b)=>a[0]-b[0])) {
     timeline.append(el('li',stamp(at)+' · '+title));
   }
@@ -86,7 +86,7 @@ export function mount(root, name, api) {
         <option value="succeeded">已成功</option><option value="failed">失败</option>
         <option value="cancelled">已取消</option><option value="pending">待领取</option>
         <option value="claimed">已领取</option><option value="replied">已回复</option>
-        <option value="message">往来消息</option>
+        <option value="message">往来消息</option><option value="archived">已归档通知</option>
       </select>
       <button type="button" class="ts-btn" data-refresh>刷新</button>
     </search>

@@ -1899,6 +1899,11 @@ class ExternalBotNotify(BaseModel, extra="forbid"):
     pause: bool = False
 
 
+class ExternalNoticeArchive(BaseModel, extra="forbid"):
+    chat_id: str = Field(max_length=128)
+    ids: list[str] = Field(min_length=1, max_length=200)
+
+
 class ExternalBotClaim(BaseModel):
     claim_key: str = Field(default_factory=str, pattern=r"^[a-f0-9]{32}$")
     lease: int = Field(default=bot_mailbox.LEASE, ge=bot_mailbox.LEASE_RANGE[0], le=bot_mailbox.LEASE_RANGE[1])
@@ -13786,6 +13791,21 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
 
+    @app.post("/api/ext-bots/{name}/archive-notices")
+    async def archive_external_notices(request: Request, name: str, payload: ExternalNoticeArchive):
+        require_auth(request)
+        if not owner_session(request):
+            raise HTTPException(403, "仅限宿主归档")
+        if ((payload.chat_id and not re.fullmatch(bot_mailbox.CHAT_PATTERN, payload.chat_id))
+                or any(not re.fullmatch(r"[a-f0-9]{16}", ident) for ident in payload.ids)):
+            raise HTTPException(422, "请提供完整会话和通知编号")
+        try:
+            return await asyncio.to_thread(mailbox.archive_notices, name, payload.chat_id, payload.ids)
+        except bot_mailbox.Stale:
+            raise HTTPException(409, "通知已变化或不属于该信箱，请刷新后重试") from None
+        except ValueError:
+            raise HTTPException(422, "通知编号不能重复") from None
+
     @app.post("/api/ext-bots/{name}/activity")
     async def external_bot_activity(request: Request, name: str, payload: bot_activity.Query):
         require_auth(request)
@@ -14929,6 +14949,8 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         except bot_mailbox.Taken as exc:
+            if exc.status == "archived":
+                return JSONResponse({"detail": "通知已归档", "status": "archived"}, status_code=409)
             return JSONResponse({"detail": "这条请求已经被领取" if exc.status == "claimed" else "这条请求已经答复过",
                                  "status": exc.status}, status_code=409, headers={"Cache-Control": "no-store"})
         return JSONResponse(found, headers={"Cache-Control": "no-store"})
@@ -14959,7 +14981,7 @@ def create_app(
             "id": {"type": "string"}, "from": {"type": "string"}, "text": {"type": "string"},
             "chat_id": {"type": "string"}, "request_id": {"type": "string"},
             "needs_reply": {"type": "boolean"}, "created": {"type": "number"},
-            "status": {"type": "string", "enum": ["pending", "claimed", "replied"]},
+            "status": {"type": "string", "enum": ["pending", "claimed", "replied", "archived"]},
             "event": {"type":"string"}, "task_status": {"type":"string"},
             "reply": {"type":"string"}, "error": {"type":"string"}, "exit_code": {"type":"integer"},
             "file_id": {"type":"string"}, "sha256": {"type":"string"}, "size": {"type":"integer"},

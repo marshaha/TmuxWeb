@@ -12,7 +12,7 @@ from tmuxweb import bot_mailbox, relay_jobs
 class Query(BaseModel):
     search: str = Field("", max_length=200)
     state: Literal["", "queued", "running", "stale", "succeeded", "failed", "cancelled",
-                   "pending", "claimed", "replied", "message"] = ""
+                   "pending", "claimed", "replied", "message", "archived"] = ""
     item: str = Field("", max_length=100)
     before: float = Field(0, ge=0, allow_inf_nan=False)
     tie: str = Field("", max_length=100)
@@ -22,7 +22,7 @@ def _mail(row):
     state = bot_mailbox.status_of(row)
     if state == "pending" and not row["needs_reply"] and row["delivered"]:
         state = "delivered"
-    return dict(status=state, created=row["created"], delivered=row["delivered"],
+    return dict(status=state, id=row["id"], archived=row["archived"], created=row["created"], delivered=row["delivered"],
                 claimed=row["claimed"], answered=row["answered"], notified=row["notified"],
                 claim_until=row["claim_until"] if row["needs_reply"] and not row["answered"] else 0,
                 handoff=row["handoff"])
@@ -60,7 +60,7 @@ def _records(mailbox, store, name, query):
         since = max(bot[0], time.time() - bot_mailbox.KEEP)
         args = dict(bot=name, since=since, born=bot[0], q=query.search.strip().lower(), item=detail)
         mail = mailbox.db.execute("""SELECT id,caller,sender,request_id,chat_id,needs_reply,created,notice_grant,
-            delivered,answered,claimed,claim_until,handoff,notified,
+            delivered,answered,claimed,claim_until,handoff,notified,archived,
             CASE WHEN :item='mail:'||id THEN text ELSE substr(text,1,512) END AS text,
             CASE WHEN :item='mail:'||id THEN reply ELSE '' END AS reply,
             CASE WHEN :q='' THEN 1 ELSE instr(lower(text),:q) OR instr(lower(reply),:q) END AS hit
@@ -142,6 +142,8 @@ def activity(mailbox, store, name, query):
                 item[k] or "" for k in ("request_id", "target", "chat_id")).lower():
             continue
         states = {item["status"], item.get("notice", {}).get("status", "")}
+        if item["status"] == "archived" and query.state != "archived":
+            continue
         if item["status"] == "ready":
             states.add("replied")
         if item.get("stale"):

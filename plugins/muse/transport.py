@@ -192,7 +192,7 @@ class Links:
         now = time.time()
         return self.db.execute("""UPDATE ext_requests SET link_sid=?,claimed=?,claim_until=?,
             claim_token=?,notify_due=0 WHERE id=? AND bot=? AND claimed=0 AND delivered=0
-            AND answered=0 AND handoff=''""",
+            AND answered=0 AND archived=0 AND handoff=''""",
             (sid,now,now+bot_mailbox.KEEP,secrets.token_hex(16),ident,bot)).rowcount
 
     def fallback(self, bot, ident=None):
@@ -204,7 +204,7 @@ class Links:
         with self.lock, self.db:
             rows = self.db.execute("""SELECT r.id,r.chat_id FROM ext_requests r JOIN muse_links l
                 ON l.bot=r.bot WHERE l.id=? AND l.digest!='' AND r.bot=? AND r.created>=l.bound
-                AND r.created>=? AND r.answered=0 AND r.delivered=0 AND r.claimed=0 AND r.handoff=''
+                AND r.created>=? AND r.answered=0 AND r.archived=0 AND r.delivered=0 AND r.claimed=0 AND r.handoff=''
                 ORDER BY r.rowid""",(mid,bot,time.time()-bot_mailbox.KEEP)).fetchall()
             for row in rows:
                 self.reserve(mid,bot,row["id"],row["chat_id"])

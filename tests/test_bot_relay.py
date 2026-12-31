@@ -479,6 +479,50 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(self.call("claim_request",**dict(claim,chat_id="side:A")).status_code,404)
         self.assertEqual(len(self.mcp("receive",watch)["requests"]),1)
 
+    def test_owner_archive_is_scoped_atomic_idempotent_and_preserves_results(self):
+        box = self.owner.app.state.muse_bridge[0]
+        url = "/api/ext-bots/demo/archive-notices"
+        first = box.add("demo","old",needs_reply=False)
+        second = box.add("demo","old 2",needs_reply=False)
+        later = box.add("demo","new",needs_reply=False)
+        ask = box.add("demo","reply please")
+        taken = box.add("demo","claimed",needs_reply=False)
+        box.claim("demo",taken)
+        batch = dict(ids=[first,second],chat_id="")
+        self.assertIn(self.client.post(url,headers=self.auth,json=batch).status_code,(401,403))
+        for bad in (dict(batch,chat_id="other"),dict(batch,ids=[first,ask]),dict(batch,ids=[second,taken])):
+            self.assertEqual(self.owner.post(url,json=bad).status_code,409)
+        self.assertEqual(self.owner.post(url,json=dict(batch,ids=[first,first])).status_code,422)
+        self.assertEqual(self.owner.post(url,json=batch).json(),dict(archived=2,already_archived=0))
+        self.assertEqual(self.owner.post(url,json=batch).json(),dict(archived=0,already_archived=2))
+        self.assertEqual({r["id"] for r in self.mcp("receive",{})["requests"]},{later,ask})
+        self.assertEqual({r["id"] for r in box.take("demo")},{later,ask})
+        self.assertEqual(box.read("demo",first)["status"],"archived")
+        self.assertEqual(self.call("claim_request",id=first).status_code,409)
+        self.assertEqual(len(self.activity(state="archived")["items"]),2)
+        for r in self.activity(state="archived")["items"]:
+            self.assertFalse(r["claimed"] or r["delivered"] or r["answered"])
+        self.assertEqual(box.listing()[0]["waiting"],1)
+        self.assertFalse({r["id"] for r in box.timeline("demo")} & {first,second})
+
+    def test_archive_file_notice_without_losing_file_or_replaying_it(self):
+        self.grant("send_agent")
+        self.mcp("send_agent",dict(self.task,return_result=False))
+        scope = dict(chat_id="side:A",request_id="build-1234")
+        params=dict(target="ext:demo",caller=self.handle,chat_id="side:A",
+                    in_reply_to="build-1234",name="report.txt",notify=True)
+        url="/api/relay/bot-files"
+        file = self.owner.put(url,params=params,content=b"result").json()
+        item, = self.mcp("receive",scope)["requests"]
+        self.owner.post("/api/ext-bots/demo/archive-notices",
+                        json=dict(chat_id="side:A",ids=[item["id"]])).raise_for_status()
+        self.assertTrue(self.owner.put(url,params=params,content=b"result").json()["duplicate"])
+        self.assertEqual(self.mcp("receive",scope)["requests"],[])
+        status=self.mcp("task_status",scope)
+        self.assertEqual(status["notifications"][0]["state"],"archived")
+        self.assertEqual(status["file_id"],file["file_id"])
+        self.assertEqual(self.mcp("get_file",scope)["files"][0]["size"],6)
+
     def test_ws_long_poll_and_claim(self):
         with self.owner.websocket_connect(self.api+"/ws",headers=self.auth) as ws:
             self.assertFalse(ws.receive_json()["pending"])

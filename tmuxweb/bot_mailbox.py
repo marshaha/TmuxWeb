@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS ext_settings (key TEXT PRIMARY KEY, value TEXT NOT NU
 """
 ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email": "TEXT NOT NULL DEFAULT ''",
                       "paused_email": "TEXT NOT NULL DEFAULT ''"},
-         "ext_requests": {"link_sid": "TEXT NOT NULL DEFAULT ''", "chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
+         "ext_requests": {"archived": "REAL NOT NULL DEFAULT 0", "link_sid": "TEXT NOT NULL DEFAULT ''", "chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
                           "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
                           "claim_hash": "TEXT NOT NULL DEFAULT ''", "claim_token": "TEXT NOT NULL DEFAULT ''", "notice_grant": "TEXT NOT NULL DEFAULT ''",
                           "handoff": "TEXT NOT NULL DEFAULT ''", "notification_id": "TEXT NOT NULL DEFAULT ''",
@@ -185,6 +185,8 @@ def send_mail(config, to, subject, body, *, request="", notification_id="", time
 
 
 def status_of(row):
+    if row["archived"]:
+        return "archived"
     if row["answered"]:
         return "replied"
     # A notice is finished once claimed; a request that wants an answer is held only for its lease.
@@ -221,7 +223,7 @@ def item(row):
     return result
 
 
-FREE = "link_sid='' AND (claimed=0 OR (needs_reply=1 AND claim_until<=?))"
+FREE = "archived=0 AND link_sid='' AND (claimed=0 OR (needs_reply=1 AND claim_until<=?))"
 
 
 def token_revision(digest):
@@ -331,7 +333,7 @@ class Mailbox:
         with self.lock:
             rows = self.db.execute("""
                 SELECT b.name, b.display_name, b.token_hash, b.webhook_url, b.created, b.seen, b.notify_email, b.paused_email,
-                       (SELECT COUNT(*) FROM ext_requests r WHERE r.bot=b.name AND r.answered=0
+                       (SELECT COUNT(*) FROM ext_requests r WHERE r.bot=b.name AND r.answered=0 AND r.archived=0
                             AND (r.needs_reply=1 OR (r.delivered=0 AND r.claimed=0))) AS waiting,
                        COALESCE((SELECT r.notify_error FROM ext_requests r WHERE r.bot=b.name
                             ORDER BY r.rowid DESC LIMIT 1), '') AS notify_error,
@@ -371,6 +373,26 @@ class Mailbox:
                 self.link_offer(ident, bot, chat_id)
         return ident
 
+    def archive_notices(self, bot, chat_id, ids):
+        """Only the exact pending one-way notices reviewed by the owner.
+
+        Preserve delivery timestamps and deterministic IDs for retries. A
+        concurrent claim, link reservation or scope mismatch aborts the batch.
+        """
+        if not 1 <= len(ids) <= 200 or len(set(ids)) != len(ids):
+            raise ValueError("Expected 1–200 unique notice IDs")
+        slots = ",".join("?" for _ in ids)
+        where = f"""bot=? AND chat_id=? AND id IN ({slots}) AND needs_reply=0
+                    AND answered=0 AND claimed=0 AND delivered=0 AND link_sid=''"""
+        args = (bot, chat_id, *ids)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT count(*) FROM ext_requests WHERE "+where, args).fetchone()[0] != len(ids):
+                raise Stale("Notice unavailable")
+            changed = self.db.execute("UPDATE ext_requests SET archived=?,notify_due=0 WHERE "
+                                      +where+" AND archived=0", (time.time(), *args)).rowcount
+            return {"archived": changed, "already_archived": len(ids)-changed}
+
     def take(self, bot, chat_id=""):
         """The first interface, kept for bots that use it: unanswered requests, and notices not given yet.
 
@@ -379,7 +401,7 @@ class Mailbox:
         now = time.time()
         with self.lock:
             rows = self.db.execute("""SELECT * FROM ext_requests
-                WHERE bot=? AND chat_id=? AND answered=0 AND link_sid='' AND (needs_reply=1 OR (delivered=0 AND claimed=0))
+                WHERE bot=? AND chat_id=? AND answered=0 AND archived=0 AND link_sid='' AND (needs_reply=1 OR (delivered=0 AND claimed=0))
                 ORDER BY rowid LIMIT 20""", (bot, chat_id)).fetchall()
             self.db.executemany("UPDATE ext_requests SET delivered=? WHERE id=? AND delivered=0",
                                 [(now, row["id"]) for row in rows])
@@ -424,14 +446,14 @@ class Mailbox:
     def delivery(self, bot, chat_id, request_id):
         # Never project claim tokens, other chats or large notice bodies into status.
         with self.lock:
-            rows = self.db.execute("""SELECT id,created,claimed,delivered,answered,
+            rows = self.db.execute("""SELECT id,created,claimed,delivered,answered,archived,
                 needs_reply,claim_until,link_sid!='' AS reserved FROM ext_requests
                 WHERE bot=? AND chat_id=? AND request_id=? AND notice_grant!=''
                 ORDER BY rowid DESC LIMIT 16""", (bot, chat_id, request_id)).fetchall()
         return [dict(id=r["id"], created=r["created"],
                      state="in_transit" if r["reserved"] else "delivered" if r["delivered"] else status_of(r),
                      claimed_at=None if r["reserved"] else r["claimed"] or None,
-                     delivered_at=r["delivered"] or None) for r in rows]
+                     delivered_at=r["delivered"] or None, archived_at=r["archived"] or None) for r in rows]
 
     def claim(self, bot, ident, lease=LEASE, chat_id="", claim_key=""):
         """Take a pending request for processing. Exactly one caller gets it; the rest get Taken.
@@ -491,6 +513,8 @@ class Mailbox:
                                   (ident, bot, chat_id)).fetchone()
             if row is None:
                 raise KeyError(ident)
+            if row["archived"]:
+                raise Stale(ident)
             if row["chat_id"] and not row["needs_reply"]:
                 raise ValueError("Scoped notifications only require a claim")
             if row["answered"]:
@@ -545,7 +569,7 @@ class Mailbox:
         with self.lock:
             row = self.db.execute("""SELECT r.id, r.bot, r.created, r.notification_id, b.notify_email
                 FROM ext_requests r JOIN ext_bots b ON b.name=r.bot
-                WHERE r.bot=? AND r.notification_id<>'' AND (?='' OR r.id=?) ORDER BY r.rowid DESC LIMIT 1""",
+                WHERE r.bot=? AND r.archived=0 AND r.notification_id<>'' AND (?='' OR r.id=?) ORDER BY r.rowid DESC LIMIT 1""",
                                   (bot, ident, ident)).fetchone()
         return dict(row) if row else None
 
@@ -553,8 +577,8 @@ class Mailbox:
         """For the owner: when each recent request was stored, announced, claimed and answered. No task text."""
         with self.lock:
             rows = self.db.execute("""SELECT id, needs_reply, created, notification_id, notified, notify_tries,
-                    notify_error, notify_due, claimed, claim_until, answered, handoff FROM ext_requests
-                WHERE bot=? ORDER BY rowid DESC LIMIT ?""", (bot, max(1, min(int(limit), 100)))).fetchall()
+                    notify_error, notify_due, claimed, claim_until, answered, archived, handoff FROM ext_requests
+                WHERE bot=? AND archived=0 ORDER BY rowid DESC LIMIT ?""", (bot, max(1, min(int(limit), 100)))).fetchall()
         return [{"id": row["id"], "needs_reply": bool(row["needs_reply"]), "status": status_of(row),
                  "created": stamp(row["created"]), "notification_id": row["notification_id"],
                  "mail_accepted": stamp(row["notified"]), "mail_attempts_failed": row["notify_tries"],
