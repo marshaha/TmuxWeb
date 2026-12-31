@@ -6381,10 +6381,14 @@ struct PaneDetailView: View {
                                showAgents = false
                                // Let the sheet finish dismissing
                                // before swapping the pane under it.
+                               // 打开对方 Chat always lands in
+                               // Chat, even when the peer's saved
+                               // mode is Terminal (#413).
                                DispatchQueue.main.async {
-                                   if let pane = detailPanes.first(
+                                   if let pane = (detailPanes
+                                       + [currentPane]).first(
                                        where: { $0.id == paneId }) {
-                                       switchTo(pane)
+                                       switchTo(pane, forceChat: true)
                                    }
                                }
                            })
@@ -6538,13 +6542,24 @@ struct PaneDetailView: View {
         .opacity(enabled ? 1 : 0.35)
     }
 
-    private func switchTo(_ pane: Pane) {
-        guard pane.id != currentPane.id else { return }
+    private func switchTo(_ pane: Pane, forceChat: Bool = false) {
+        if pane.id == currentPane.id {
+            // Already here: 打开对方 Chat still switches
+            // the face, without rewriting the saved mode.
+            if forceChat, tab != .chat {
+                suppressModePersist = true
+                tab = .chat
+                DispatchQueue.main.async {
+                    suppressModePersist = false
+                }
+            }
+            return
+        }
         currentPane = pane
         onPaneChange?(pane)
         titleAlias = nil
         suppressModePersist = true
-        tab = Self.defaultTab(for: pane)
+        tab = forceChat ? .chat : Self.defaultTab(for: pane)
         DispatchQueue.main.async { suppressModePersist = false }
         Task {
             if let recents = try? await client.recentList(limit: 50),
@@ -6564,7 +6579,8 @@ struct PaneDetailView: View {
                    currentPane.id == pane.id,
                    fresh.hasChat != pane.hasChat {
                     currentPane = fresh
-                    if UserDefaults.standard.string(
+                    if !forceChat,
+                       UserDefaults.standard.string(
                         forKey: "pane-mode-\(pane.id)") == nil {
                         tab = Self.defaultTab(for: fresh)
                     }

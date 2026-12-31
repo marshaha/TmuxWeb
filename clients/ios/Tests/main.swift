@@ -10,6 +10,7 @@
 //          clients/ios/TmuxWeb/WorkspaceTabsLogic.swift \
 //          clients/ios/TmuxWeb/RoomLogic.swift \
 //          clients/ios/TmuxWeb/RelayTimelineLogic.swift \
+//          clients/ios/TmuxWeb/AgentsLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -1610,6 +1611,214 @@ check(!gate.accepts(generation: delayedGeneration,
 check(gate.enter("acctB|pane1|session2")
       && gate.enter("acctB|pane2|session2"),
       "relay: account/pane change invalidates")
+// 15. Collaboration panel (#224 review): safe numbers,
+//     identity/generation gate with delayed responses,
+//     host-prefix labels, global route, empty labels,
+//     mixed timestamps, large histories.
+check(AgentsPanelLogic.numberText(1e30) == "1e+30",
+      "agents: 1e30 formats without trapping")
+check(AgentsPanelLogic.numberText(-1e30) == "-1e+30",
+      "agents: -1e30 formats without trapping")
+check(AgentsPanelLogic.numberText(42) == "42"
+      && AgentsPanelLogic.numberText(-7) == "-7"
+      && AgentsPanelLogic.numberText(1.5) == "1.5",
+      "agents: ordinary numbers exact")
+check(AgentsPanelLogic.numberText(9_223_372_036_854_775_808.0)
+        == "9223372036854775808",
+      "agents: 2^63 uses UInt64, not a trapping Int")
+check(AgentsPanelLogic.durationText(1e30) == "1e+30s",
+      "agents: huge duration formats without trapping")
+check(AgentsPanelLogic.durationText(9.94) == "9.9s"
+      && AgentsPanelLogic.durationText(61.6) == "62s"
+      && AgentsPanelLogic.durationText(0) == nil
+      && AgentsPanelLogic.durationText(-3) == nil
+      && AgentsPanelLogic.durationText(.infinity) == nil
+      && AgentsPanelLogic.durationText(.nan) == nil
+      && AgentsPanelLogic.durationText(nil) == nil,
+      "agents: duration bounds")
+func rawJSON(_ json: String) -> String {
+    try! JSONDecoder().decode(RawJSONText.self,
+                              from: Data(json.utf8)).text
+}
+check(rawJSON(#"{"n":1e30}"#) == "n: 1e+30",
+      "agents: receipt {n:1e30} decodes safely")
+check(rawJSON(#"{"n":9223372036854775807}"#)
+        == "n: 9223372036854775807",
+      "agents: receipt Int64 max keeps every digit")
+check(rawJSON(#"{"n":-9223372036854775808}"#)
+        == "n: -9223372036854775808",
+      "agents: receipt Int64 min keeps every digit")
+check(rawJSON(#"{"n":18446744073709551615}"#)
+        == "n: 18446744073709551615",
+      "agents: receipt UInt64 max keeps every digit")
+check(rawJSON(#"{"n":1.5,"ok":true,"items":[1,2]}"#)
+        == "items: [1, 2]\nn: 1.5\nok: true",
+      "agents: receipt mixed payload renders")
+check(rawJSON(#"{"n":1e400}"#).hasPrefix("n: "),
+      "agents: overflow exponent never traps")
+
+// Delayed responses: A begins, B supersedes, A's late
+// success/error writes are dropped; A again is fresh and
+// the first A's ticket stays dead. Duplicate begin for
+// the in-flight identity is refused (no overlap).
+func agentsIdentity(_ pane: String?, _ segment: String,
+                    profile: String = "p1")
+    -> AgentsPanelLogic.Identity {
+    AgentsPanelLogic.Identity(profile: profile, pane: pane,
+                              segment: segment)
+}
+do {
+    var gate = AgentsPanelLogic.Gate()
+    let idA = agentsIdentity("#32", "往来记录")
+    let idB = agentsIdentity("old#32", "往来记录")
+    let ticketA = gate.begin(idA)!
+    check(gate.begin(idA) == nil,
+          "agents gate: duplicate begin refused, no overlap")
+    check(gate.mayWrite(ticketA, cancelled: false,
+                        sceneActive: true, current: idA),
+          "agents gate: current ticket may write")
+    check(!gate.mayWrite(ticketA, cancelled: true,
+                         sceneActive: true, current: idA),
+          "agents gate: cancelled write dropped (AND)")
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: false, current: idA),
+          "agents gate: backgrounded write dropped (AND)")
+    let ticketB = gate.begin(idB)!
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: true, current: idB),
+          "agents gate: delayed A dropped after B begins")
+    check(!gate.mayWrite(ticketA, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: delayed A dropped even back on A identity")
+    gate.finish(ticketA)
+    check(gate.mayWrite(ticketB, cancelled: false,
+                        sceneActive: true, current: idB),
+          "agents gate: stale finish does not clear newer ticket")
+    let ticketA2 = gate.begin(idA)!
+    check(ticketA2.generation > ticketB.generation
+          && gate.mayWrite(ticketA2, cancelled: false,
+                           sceneActive: true, current: idA)
+          && !gate.mayWrite(ticketB, cancelled: false,
+                            sceneActive: true, current: idA),
+          "agents gate: A->B->A fetches fresh, B late dropped")
+    gate.invalidateStale(current: idA)
+    check(gate.mayWrite(ticketA2, cancelled: false,
+                        sceneActive: true, current: idA),
+          "agents gate: invalidateStale keeps current ticket")
+    gate.invalidateStale(current: idB)
+    check(!gate.mayWrite(ticketA2, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: invalidateStale kills stale ticket")
+    let ticketSeg = gate.begin(
+        agentsIdentity("#32", "操作"))!
+    check(!gate.mayWrite(ticketSeg, cancelled: false,
+                         sceneActive: true, current: idA),
+          "agents gate: segment identity must match")
+    let ticketProfile = gate.begin(
+        agentsIdentity("#32", "操作", profile: "p2"))!
+    check(!gate.mayWrite(ticketSeg, cancelled: false,
+                         sceneActive: true,
+                         current: agentsIdentity("#32", "操作")),
+          "agents gate: profile switch supersedes")
+    _ = ticketProfile
+}
+check(AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: "running", listStatus: "ok"),
+      "agents: running detail refetches on completion")
+check(!AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: "ok", listStatus: "ok")
+      && !AgentsPanelLogic.detailNeedsRefetch(
+        cachedStatus: nil, listStatus: "ok"),
+      "agents: settled detail not refetched")
+check(AgentsPanelLogic.eventResultText(error: "",
+                                       result: "done")
+        == "done",
+      "agents: empty error never hides a valid result")
+check(AgentsPanelLogic.eventResultText(error: "boom",
+                                       result: "done")
+        == "boom"
+      && AgentsPanelLogic.eventResultText(error: nil,
+                                          result: nil) == "",
+      "agents: event result precedence")
+
+// Host prefix preserved; empty labels fall back.
+check(AgentsPanelLogic.paneLabel(number: 32, prefix: "old",
+                                 title: "t", id: "%9")
+        == "old#32",
+      "agents: host prefix preserved old#32")
+check(AgentsPanelLogic.paneLabel(number: 32, prefix: "",
+                                 title: "t", id: "%9") == "#32"
+      && AgentsPanelLogic.paneLabel(number: 32, prefix: nil,
+                                    title: "t", id: "%9")
+            == "#32",
+      "agents: local pane stays #32")
+check(AgentsPanelLogic.paneLabel(number: nil, prefix: "old",
+                                 title: "  ", id: "%9") == "%9",
+      "agents: empty title falls back to id, never blank")
+check(AgentsPanelLogic.normalizedRef("old#32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("#32") == "#32"
+      && AgentsPanelLogic.normalizedRef("32") == "#32"
+      && AgentsPanelLogic.normalizedRef("@32") == "#32"
+      && AgentsPanelLogic.normalizedRef("old:32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("old/32") == "old#32"
+      && AgentsPanelLogic.normalizedRef("localhost~%9") == "%9"
+      && AgentsPanelLogic.normalizedRef("%9") == "%9",
+      "agents: ref normalization keeps old#32 distinct")
+check(AgentsPanelLogic.firstLabel([nil, "", "  ", "x"]) == "x"
+      && AgentsPanelLogic.firstLabel([nil, ""]) == nil,
+      "agents: empty peer labels treated as absent")
+
+// Global history: actual parent -> child, never 当前会话.
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: false, paneId: nil,
+        meLabel: nil, peerLabel: "old#32",
+        parentLabel: "#7", childLabel: "old#32")
+        == "#7 → old#32",
+      "agents: global history shows parent -> child")
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: true, paneId: nil,
+        meLabel: "当前会话", peerLabel: nil,
+        parentLabel: "", childLabel: nil)
+        == "外部调用 → 外部调用",
+      "agents: global empty labels never fabricate a session")
+check(AgentsPanelLogic.routeText(
+        historyMode: true, incoming: true, paneId: "%1",
+        meLabel: "#32", peerLabel: "old#32",
+        parentLabel: "old#32", childLabel: "#32")
+        == "old#32 → #32",
+      "agents: scoped incoming route keeps prefix")
+check(AgentsPanelLogic.routeText(
+        historyMode: false, incoming: false, paneId: "%1",
+        meLabel: "#32", peerLabel: "",
+        parentLabel: "#32", childLabel: nil)
+        == "子会话 · 外部调用",
+      "agents: partners empty peer falls back")
+
+// Mixed timestamps: only sane wall-clock values render.
+let mixedStamps: [Double?] = [nil, -1, 0, 1_700_000_000,
+                              1e30, .nan, .infinity,
+                              4_102_444_800, 4_102_444_801]
+check(mixedStamps.map(AgentsPanelLogic.saneTimestamp)
+        == [nil, nil, 0, 1_700_000_000, nil, nil, nil,
+            4_102_444_800, nil],
+      "agents: mixed timestamps filtered to sane range")
+
+// Large history: label/route derivation stays exact and
+// the unchanged comparison the poll relies on holds.
+do {
+    let large = (0..<5000).map { index in
+        AgentsPanelLogic.routeText(
+            historyMode: true, incoming: index % 2 == 0,
+            paneId: nil, meLabel: nil, peerLabel: nil,
+            parentLabel: "#\(index)",
+            childLabel: "old#\(index)")
+    }
+    check(large.count == 5000
+          && large.first == "#0 → old#0"
+          && large.last == "#4999 → old#4999"
+          && large == large.map { $0 },
+          "agents: large history routes exact, unchanged equal")
+}
 
 
 if failures > 0 {
