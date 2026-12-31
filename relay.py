@@ -104,6 +104,31 @@ def classify(text: str) -> str:
     return "unknown"
 
 
+def codex_empty_composer(frame: str, pane_id: str, pid: str) -> bool:
+    """Verify the focused Codex placeholder above a wrapping status footer.
+
+    A long working directory can push the prompt out of classify's last
+    four lines. Do not widen that heuristic to include old turns or drafts.
+    """
+    lines = frame.rstrip("\n").split("\n")
+    if len(lines) < 6 or lines[0] != lines[-1]:
+        return False
+    meta = lines[0].split()
+    if (len(meta) != 10 or meta[:2] != [pane_id, str(pid)]
+            or meta[4] != "2" or meta[6:9] != ["1", "0", "codex"]
+            or not all(re.fullmatch(r"[0-9]{1,12}", m) for m in meta[1:6] + meta[9:])):
+        return False
+    width, height, y = int(meta[2]), int(meta[3]), int(meta[5])
+    if not (24 <= width <= 2000 and height == len(lines)-2
+            and 0 < y < height-1 and height-y <= 10):
+        return False
+    rows = [strip_ansi(line).rstrip() for line in lines[1:-1]]
+    return (rows[y] == "› Ask Codex to do anything"
+            and rows[y-1] == rows[y+1] == "─" * width
+            and rows[-1].endswith("? for shortcuts")
+            and classify("\n".join(rows)) != "busy")
+
+
 def marker(token: str) -> str:
     return f"{REPLY_PREFIX}{token}:"
 

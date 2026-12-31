@@ -1314,6 +1314,33 @@ class Room413AppTests(unittest.TestCase):
         self.assertEqual(stamps[0], stamps[1])
         self.assertGreater(stamps[0], 0)
 
+    def test_codex_room_wake_above_wrapped_bot_path(self):
+        meta = "%4 111 80 6 2 1 1 0 codex 999"
+        bar = "─"*80
+        screen = "\n".join((bar, "› Ask Codex to do anything", bar,
+                            "  GPT-6 high · ~/bots/long-path/", "  chats/long-path",
+                            "  ← for agents · ? for shortcuts"))
+        frame = "\n".join([meta, screen, meta, ""])
+        self.assertEqual(tmux_web.relay.classify(screen), "unknown")
+        def ready(raw):
+            return tmux_web.relay.codex_empty_composer(raw, "%4", "111")
+        self.assertTrue(ready(frame))
+        for bad in (frame.replace(" 2 1 ", " 3 1 "), frame.replace("111", "222"),
+                    frame.replace("111", "222", 1), frame.replace("1 0 codex", "1 1 codex"),
+                    frame.replace("1 0 codex", "0 0 codex"), frame.replace("codex", "bash"),
+                    frame.replace("Ask Codex to do anything", "my draft"),
+                    frame.replace("GPT-6", "esc to interrupt"), frame.replace(bar, "answer"),
+                    frame.replace("? for shortcuts", "permission requested")):
+            self.assertFalse(ready(bad))
+        self.tmux.output = screen
+        self.tmux.cursor_frame = lambda pane_id: frame
+        rid = self.make_room(members=["%4"])
+        msg = self.client.post(f"/api/rooms/{rid}/messages", json={
+            "text": "hello", "mentions": ["%4"]}).json()["message"]
+        self.wait_delivery(rid, "%4", {"submitted"})
+        # The roster notice may be batched with the wake or sent separately.
+        self.assertEqual(sum(f"[seq={msg['seq']} " in text for _, text, _ in self.tmux.sent), 1)
+
     def test_busy_native_signal_vetoes_idle_screen(self):
         self.tmux.panes[1]["turn_status"] = tmux_web.agent_status.BUSY
         rid = self.make_room(members=["%5"])

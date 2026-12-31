@@ -14819,6 +14819,16 @@ def create_app(
         state = relay.classify(screen)
         if state == "busy":
             raise room_mod.DeliveryDefer(5.0, "pane is busy")
+        if state == "unknown" and provider == "codex" and live_pid and "› Ask Codex to do anything" in screen:
+            # Only pay for a physical cursor frame on the ambiguous path.
+            capture_frame = getattr(transport, "cursor_frame", None)
+            if capture_frame:
+                try:
+                    frame = await asyncio.to_thread(capture_frame, actual)
+                except Exception as exc:
+                    raise room_mod.DeliveryDefer(5.0, "Codex cursor unavailable") from exc
+                if relay.codex_empty_composer(frame, actual, live_pid):
+                    state = "idle"
         if state != "idle":
             raise room_mod.DeliveryDefer(
                 5.0, f"pane readiness ambiguous (classify={state}); "
