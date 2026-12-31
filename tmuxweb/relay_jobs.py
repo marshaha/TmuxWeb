@@ -148,7 +148,7 @@ class Store:
                 (rid, owner, digest, call, target, child, json.dumps(binding), key, now, now, now))
             return self.lookup(rid, owner)
 
-    def schedule(self, rid=None):
+    def schedule(self, rid=None, *, limit=6):
         # Lease inspection separately from the irreversible paste. Non-heads never consume slots.
         now = time.time()
         with self.lock, self.db:
@@ -157,7 +157,7 @@ class Store:
                 WHERE j.status IN ('queued','running') AND due<=? AND (? IS NULL OR request_id=?)
                 AND NOT EXISTS(SELECT 1 FROM relay_jobs x WHERE x.child=j.child AND x.rowid<j.rowid
                     AND x.status IN ('queued','running') AND x.delivery!='revoked')
-                AND j.delivery!='revoked' ORDER BY j.due LIMIT 6""", (now, rid, rid)).fetchall()
+                AND j.delivery!='revoked' ORDER BY j.due LIMIT ?""", (now, rid, rid, limit)).fetchall()
             self.db.executemany("UPDATE relay_jobs SET due=? WHERE request_id=?",
                                 [(now+90, r[0]) for r in rows])
             return [self.lookup(*r) for r in rows]
@@ -316,6 +316,8 @@ class Jobs:
         self.resolve, self.provider, self.transcript = resolve, provider, transcript
         self.locks, self.log, self.blocked = locks, log, blocked
         self.external = None
+        self.wake = asyncio.Event()
+        self.notice_wake = asyncio.Event()
 
     async def submit(self, rid, target, question, source, parent, session, fingerprint, wait,
                      *, force=False, grant=None, resolved=None):
@@ -339,6 +341,7 @@ class Jobs:
                 except (OSError, RuntimeError, ValueError, HTTPException):
                     pass  # A newly started pane may have no transcript yet.
             row = self.store.create(rid, owner, fingerprint, target, child, binding, parent, session, question, source)
+            self.wake.set()
         if wait and row["delivery"] == "pending":
             for scheduled in self.store.schedule(rid):
                 await self.process(scheduled)
@@ -355,17 +358,57 @@ class Jobs:
                 return public(row)
             await asyncio.sleep(min(0.5, left))
 
-    async def worker(self):
+    async def notify_worker(self):
+        # Separate the durable outbox from pane I/O. A slow SSH probe must
+        # never delay another target's completion or restart recovery.
         while True:
+            self.notice_wake.clear()
             try:
-                rows = await asyncio.to_thread(self.store.schedule)
-                await asyncio.gather(*(self.process(row) for row in rows))
-                for row in self.store.notices():
-                    self.external.notify(row)
-                    self.store.notified(row)
+                for row in await asyncio.to_thread(self.store.notices):
+                    try:
+                        self.external.notify(row)
+                        self.store.notified(row)
+                    except Exception as exc:
+                        LOG.warning("Relay notice %s deferred (%s)", row["call"], type(exc).__name__)
             except Exception:
-                LOG.exception("Relay scheduler failed")
-            await asyncio.sleep(1)
+                LOG.exception("Relay outbox scan failed")
+            try:
+                async with asyncio.timeout(2):
+                    await self.notice_wake.wait()
+            except asyncio.TimeoutError:
+                pass
+
+    async def worker(self):
+        sender = asyncio.create_task(self.notify_worker())
+        active = set()
+
+        def completed(task):
+            active.discard(task)
+            if not task.cancelled() and (error := task.exception()):
+                LOG.warning("Relay worker failed (%s)", type(error).__name__)
+
+        try:
+            while True:
+                self.wake.clear()
+                if len(active) < 6:
+                    try:
+                        rows = await asyncio.to_thread(self.store.schedule, limit=6-len(active))
+                        for row in rows:
+                            task = asyncio.create_task(self.process(row))
+                            active.add(task)
+                            task.add_done_callback(completed)
+                    except Exception:
+                        LOG.exception("Relay scheduler failed")
+                try:
+                    async with asyncio.timeout(1):
+                        await self.wake.wait()
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            pending = [sender, *active]
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def process(self, row):
         try:
@@ -501,6 +544,9 @@ class Jobs:
         # Dedup: an identical terminal replay returns the stored
         # result without logging/notifying a second transition.
         if result["status"] in FINAL and before not in FINAL:
+            self.wake.set()
+            if row["owner"]:
+                self.notice_wake.set()
             self.log.appendleft(dict(at=time.time(), target=row["target"], source=row["source"],
                 status="ok" if row["status"] == "succeeded" else "error", question=rid,
                 elapsed=round(row["updated"] - row["created"], 2)))

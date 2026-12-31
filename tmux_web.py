@@ -1900,6 +1900,7 @@ class ExternalBotNotify(BaseModel, extra="forbid"):
 
 
 class ExternalBotClaim(BaseModel):
+    claim_key: str = Field(default_factory=str, pattern=r"^[a-f0-9]{32}$")
     lease: int = Field(default=bot_mailbox.LEASE, ge=bot_mailbox.LEASE_RANGE[0], le=bot_mailbox.LEASE_RANGE[1])
 
 
@@ -7621,7 +7622,8 @@ def create_app(
                     if not isinstance(params, dict):
                         raise McpToolError("422: invalid bot tool request")
                     try:
-                        result = await external_tool(grant, params.get("name"), params.get("arguments", {}))
+                        result = await external_tool(grant, params.get("name"), params.get("arguments", {}),
+                                                     scope=request.scope, rpc_id=request_id)
                     except HTTPException as exc:
                         raise mcp_http_error(exc) from exc
                 elif child_relay:
@@ -10602,7 +10604,7 @@ def create_app(
                 await check_scoped_receipts()
             except Exception:
                 LOGGER.exception("Unable to reconcile scoped relay receipts")
-            await asyncio.sleep(5)
+            await asyncio.sleep(2)
 
     app.state.check_scoped_receipts = check_scoped_receipts
 
@@ -14903,7 +14905,7 @@ def create_app(
             args["chat_id"] = chat_id
         if request_id is not None:
             args["request_id"] = request_id
-        result = await external_tool(row, "receive", args)
+        result = await external_tool(row, "receive", args, scope=request.scope)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/bot/{name}/api/requests/{ident}")
@@ -14922,7 +14924,8 @@ def create_app(
         bot_caller(request, name)
         try:
             found = await asyncio.to_thread(mailbox.claim, name, ident,
-                                            payload.lease if payload else bot_mailbox.LEASE, inbox_chat(request))
+                                            payload.lease if payload else bot_mailbox.LEASE, inbox_chat(request),
+                                            payload.claim_key if payload else "")
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         except bot_mailbox.Taken as exc:
@@ -14979,7 +14982,7 @@ def create_app(
                                     "Bot send_agent starts work with chat_id and request_id. Only the executor "
                                     "uses in_reply_to for a separate report. Send the bot token as a Bearer "
                                     "token and a User-Agent of your own. A request is pending, then claimed, then replied. "
-                                    "A notice mail carries only a request id: read the task here."},
+                                    "Email prompts carry only an ID. Receive full notifications via relay/receive. After interruption, retry the same poll and reuse the same claim_key."},
             "servers": [{"url": request_origin(request) + "/bot/" + name + "/api"}],
             "components": {"securitySchemes": {"botToken": {"type": "http", "scheme": "bearer"}}},
             "security": [{"botToken": []}],
@@ -15011,11 +15014,11 @@ def create_app(
                     "operationId": "claimRequest",
                     "summary": "Take a pending request for processing. Exactly one call succeeds.",
                     "description": "A claim on a request that needs a reply is a lease (default 1800 s, 60-86400): "
-                                   "unanswered when it lapses, the request is pending again. A reply is accepted "
-                                   "after the lease too. A claimed notice (needs_reply=false) is finished.",
+                                   "unanswered when it lapses, the request is pending again. Reclaim before replying "
+                                   "after expiry. Reuse the same random claim_key to recover a lost claim response.",
                     "parameters": ident,
                     "requestBody": {"required": False, "content": {"application/json": {"schema": {
-                        "type": "object", "properties": {"lease": {
+                        "type": "object", "properties": {"claim_key": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "lease": {
                             "type": "integer", "minimum": 60, "maximum": 86400, "default": 1800}}}}}},
                     "responses": {"200": body(dict(item, properties=dict(item["properties"], claim_token={
                         "type": "string", "description": "Send this with the reply. A later claim gets another."})),
@@ -15943,6 +15946,7 @@ def create_app(
     # from the host check, transfer CORS, and the plugin guard still
     # carry X-Request-Id. Only unhandled 500s bypass it (Starlette's
     # ServerErrorMiddleware); that handler stamps the id itself.
+    app.add_middleware(bot_relay.PollDrain)
     app.add_middleware(RequestIdMiddleware)
 
     return app

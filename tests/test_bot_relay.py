@@ -1,4 +1,5 @@
 """Black-box checks of the restricted bot credentials with an inert pane."""
+import asyncio
 import base64
 import sqlite3
 import tempfile
@@ -437,12 +438,46 @@ class BotRelayTests(unittest.TestCase):
         published.raise_for_status()
         item, = self.mcp("receive",scope)["requests"]
         self.assertEqual(item["event"], "file_ready")
+        notification, = self.mcp("task_status",scope)["notifications"]
+        self.assertEqual((notification["id"],notification["state"]), (item["id"],"pending"))
         self.assertEqual(item["request_id"],scope["request_id"])
         claimed = self.mcp("claim_request",dict(chat_id=scope["chat_id"],id=item["id"]))
         for data in (item,claimed,self.mcp("task_status",scope)):
             for key in ("file_id","size","sha256"):
                 self.assertEqual(data[key],published.json()[key])
+        notice, = self.mcp("task_status",scope)["notifications"]
+        self.assertEqual(notice["state"],"claimed")
+        self.assertTrue(notice["claimed_at"])
+        self.assertNotIn(claimed["claim_token"], json.dumps(notice))
         self.assertFalse(self.mcp("receive",scope)["requests"])
+
+    def test_dispatcher_watches_explicit_chats_and_replays_lost_claim(self):
+        self.grant("send_agent")
+        watch = dict(chat_ids=["side:A","side:B"])
+        for i,chat in enumerate(["side:A","side:C","side:B"]):
+            rid = f"build-{3000+i}"
+            self.mcp("send_agent",dict(self.task,request_id=rid,chat_id=chat,return_result=False))
+            self.owner.post("/api/relay/message",json=dict(target="ext:demo",caller=self.handle,
+                chat_id=chat,in_reply_to=rid,text="report "+chat)).raise_for_status()
+        page = self.mcp("receive",dict(watch,limit=1))
+        item, = page["requests"]
+        self.assertEqual(item["chat_id"],"side:B")
+        rest = self.call("receive",**watch,after=page["next"]).json()
+        self.assertEqual([r["chat_id"] for r in rest["requests"]], ["side:A"])
+        self.assertEqual(self.mcp("receive",{})["requests"],[])
+        for bad in (dict(chat_ids=[]),dict(chat_ids=[""]),dict(chat_ids=["a","a"]),
+                    dict(watch,chat_id="side:C"),dict(watch,request_id="build-3000")):
+            self.assertEqual(self.call("receive",**bad).status_code,422)
+        claim = dict(chat_id="side:B",id=item["id"],claim_key="1"*32)
+        original = self.mcp("claim_request",claim)
+        again = self.client.post(self.api+"/requests/"+item["id"]+"/claim",
+            headers=self.auth,params={"chat_id":"side:B"},json=dict(claim_key=claim["claim_key"])).json()
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(original["claim_token"],again["claim_token"])
+        self.assertNotIn(claim["claim_key"],json.dumps(again))
+        self.assertEqual(self.call("claim_request",**dict(claim,claim_key="2"*32)).status_code,409)
+        self.assertEqual(self.call("claim_request",**dict(claim,chat_id="side:A")).status_code,404)
+        self.assertEqual(len(self.mcp("receive",watch)["requests"]),1)
 
     def test_ws_long_poll_and_claim(self):
         with self.owner.websocket_connect(self.api+"/ws",headers=self.auth) as ws:
@@ -675,3 +710,34 @@ class BotRelayTests(unittest.TestCase):
         self.assertIsNone(end)
         self.assertEqual([r["id"] for r in first+second], ["2", "0"])
         self.assertEqual([r["id"] for r in mailbox.take("demo", "B")], ["1"])
+
+class PollShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupt_only_authenticated_consumption_free_wait_before_headers(self):
+        sent = []
+        async def send(message):
+            sent.append(message)
+
+        async def run(path, reason="Task cancelled, timeout graceful shutdown exceeded", **options):
+            async def app(scope, receive, send):
+                if options.get("validated"):
+                    scope["tmuxweb.poll"] = options.get("rpc_id")
+                if options.get("started"):
+                    await send({"type":"http.response.start","status":200})
+                raise asyncio.CancelledError(reason)
+            sent.clear()
+            await bot_relay.PollDrain(app)({"type":"http","path":path},None,send)
+            return json.loads(sent[-1]["body"])
+
+        path = "/bot/demo/api/relay/receive"
+        retry = await run(path, validated=True)
+        self.assertTrue(retry["interrupted"])
+        self.assertEqual(retry["requests"],[])
+        result = await run("/mcp",validated=True,rpc_id=12)
+        self.assertEqual(result["id"],12)
+        self.assertEqual(json.loads(result["result"]["content"][0]["text"]),retry)
+        with self.assertRaises(asyncio.CancelledError):
+            await run("/bot/demo/api/relay/claim_request")
+        with self.assertRaises(asyncio.CancelledError):
+            await run(path, reason="client", validated=True)
+        with self.assertRaises(asyncio.CancelledError):
+            await run(path, validated=True, started=True)

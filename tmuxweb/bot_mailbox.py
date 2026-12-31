@@ -53,7 +53,7 @@ ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email"
                       "paused_email": "TEXT NOT NULL DEFAULT ''"},
          "ext_requests": {"link_sid": "TEXT NOT NULL DEFAULT ''", "chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
                           "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
-                          "claim_token": "TEXT NOT NULL DEFAULT ''", "notice_grant": "TEXT NOT NULL DEFAULT ''",
+                          "claim_hash": "TEXT NOT NULL DEFAULT ''", "claim_token": "TEXT NOT NULL DEFAULT ''", "notice_grant": "TEXT NOT NULL DEFAULT ''",
                           "handoff": "TEXT NOT NULL DEFAULT ''", "notification_id": "TEXT NOT NULL DEFAULT ''",
                           "notify_due": "REAL NOT NULL DEFAULT 0", "notify_tries": "INTEGER NOT NULL DEFAULT 0",
                           "notified": "REAL NOT NULL DEFAULT 0", "notify_error": "TEXT NOT NULL DEFAULT ''"}}
@@ -240,6 +240,7 @@ class Mailbox:
                 for column, kind in columns.items():
                     if column not in have:
                         connection.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, kind))
+            connection.execute("CREATE INDEX IF NOT EXISTS ext_delivery ON ext_requests(bot,chat_id,request_id) WHERE notice_grant!=''")
             connection.execute("CREATE INDEX IF NOT EXISTS ext_inbox_task ON ext_requests(bot,chat_id,request_id) WHERE answered=0")
             connection.execute("CREATE INDEX IF NOT EXISTS ext_inbox ON ext_requests(bot,chat_id) WHERE answered=0")
             connection.commit()
@@ -391,7 +392,9 @@ class Mailbox:
         token = str(after)
         reverse = bool(chat_id) and (token == "0" or token.startswith("older:"))
         cursor = int(token.removeprefix("older:"))
-        args = [bot, chat_id, time.time()]
+        chats = chat_id if isinstance(chat_id, list) else [chat_id]
+        slots = ",".join("?" for _ in chats)
+        args = [bot, *chats, time.time()]
         filters = ""
         if request_id:
             filters += " AND request_id=?"
@@ -402,7 +405,7 @@ class Mailbox:
         order = "DESC" if reverse else "ASC"
         with self.lock:
             rows = self.db.execute(f"""SELECT rowid AS position, * FROM ext_requests
-                WHERE bot=? AND chat_id=? AND answered=0 AND {FREE}{filters}
+                WHERE bot=? AND chat_id IN ({slots}) AND answered=0 AND {FREE}{filters}
                 ORDER BY rowid {order} LIMIT ?""", (*args, limit + 1)).fetchall()
         following = None
         if len(rows) > limit:
@@ -418,7 +421,19 @@ class Mailbox:
             raise KeyError(ident)
         return item(row)
 
-    def claim(self, bot, ident, lease=LEASE, chat_id=""):
+    def delivery(self, bot, chat_id, request_id):
+        # Never project claim tokens, other chats or large notice bodies into status.
+        with self.lock:
+            rows = self.db.execute("""SELECT id,created,claimed,delivered,answered,
+                needs_reply,claim_until,link_sid!='' AS reserved FROM ext_requests
+                WHERE bot=? AND chat_id=? AND request_id=? AND notice_grant!=''
+                ORDER BY rowid DESC LIMIT 16""", (bot, chat_id, request_id)).fetchall()
+        return [dict(id=r["id"], created=r["created"],
+                     state="in_transit" if r["reserved"] else "delivered" if r["delivered"] else status_of(r),
+                     claimed_at=None if r["reserved"] else r["claimed"] or None,
+                     delivered_at=r["delivered"] or None) for r in rows]
+
+    def claim(self, bot, ident, lease=LEASE, chat_id="", claim_key=""):
         """Take a pending request for processing. Exactly one caller gets it; the rest get Taken.
 
         The hold lasts `lease` seconds: a claimant that dies without answering does not keep the request for ever.
@@ -426,16 +441,22 @@ class Mailbox:
         now = time.time()
         lease = max(LEASE_RANGE[0], min(int(lease), LEASE_RANGE[1]))
         token = secrets.token_hex(16)
+        key = hashlib.sha256(claim_key.encode()).hexdigest() if claim_key else ""
         with self.lock:
-            won = self.db.execute("UPDATE ext_requests SET claimed=?, claim_until=?, claim_token=? "
+            won = self.db.execute("UPDATE ext_requests SET claimed=?, claim_until=?, claim_token=?, claim_hash=? "
                                   "WHERE id=? AND bot=? AND chat_id=? AND answered=0 AND " + FREE,
-                                  (now, now + lease, token, ident, bot, chat_id, now)).rowcount
+                                  (now, now + lease, token, key, ident, bot, chat_id, now)).rowcount
             self.db.commit()
             row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=? AND chat_id=?",
                                   (ident, bot, chat_id)).fetchone()
         if row is None:
             raise KeyError(ident)
         if not won:
+            # A retry after a lost response must not mint a second lease or
+            # return a replacement claimant's token.
+            if (key and not row["link_sid"] and status_of(row) == "claimed"
+                    and hmac.compare_digest(key, row["claim_hash"])):
+                return dict(item(row), claim_token=row["claim_token"], duplicate=True)
             raise Taken(status_of(row))
         # The token belongs to this claim alone: a later claim of the same request gets another.
         return dict(item(row), claim_token=token)
@@ -446,7 +467,7 @@ class Mailbox:
             row = self.db.execute("SELECT answered FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
             if row is None:
                 raise KeyError(ident)
-            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='' WHERE id=? AND answered=0 AND claimed>0 AND link_sid=''",
+            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='', claim_hash='' WHERE id=? AND answered=0 AND claimed>0 AND link_sid=''",
                                    (ident,)).rowcount
             self.db.commit()
         return bool(done)

@@ -1,13 +1,14 @@
 """Restricted external relay. Bot tokens never acquire a general MCP caller identity."""
 import asyncio
 import hashlib
+import logging
 from tmuxweb import bot_files, relay_jobs
 import json
 import os
 import re
 import secrets
 import time
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -15,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import relay
 from tmuxweb import bot_mailbox, mcp_file_grants, relay_receipts, hibernation
+
+LOG = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ext_routes(
@@ -90,6 +93,9 @@ class Ask(Create):
 
 class Receive(Inbox):
     model_config = ConfigDict(json_schema_extra={"dependentRequired": {"request_id": ["chat_id"]}})
+    chat_ids: list[Annotated[str, Field(pattern=bot_mailbox.CHAT_PATTERN)]] = Field(
+        default_factory=list, min_length=1, max_length=32,
+        description="One dispatcher may watch these exact sidechat IDs together. Omit chat_id and request_id.")
     wait: int = Field(default=0, ge=0, le=50)
     limit: int = Field(default=20, ge=1, le=50)
     after: str = Field(default="0", pattern=r"^(?:older:)?[0-9]{1,18}$",
@@ -99,6 +105,8 @@ class Receive(Inbox):
 
 
 class Claim(Inbox):
+    claim_key: str = Field(default_factory=str, pattern=r"^[a-f0-9]{32}$",
+                           description="Persist a random 128-bit hex key per claim. Reuse after network failure.")
     id: str = Field(pattern=r"^[0-9a-f]{16}$")
     lease: int = Field(default=1800, ge=60, le=86400)
 
@@ -131,25 +139,27 @@ BOT_INSTRUCTIONS = (
     "Bind each request to its originating chat_id and stable request_id. "
     "receive(chat_id) returns newest sidechat reports first. Follow next as after until null, "
     "or use receive(chat_id, request_id). Restart at 0 for fresh mail. Persist before claim_request. "
+    "A dispatcher can long-poll receive(chat_ids=[...], wait=45) for up to 32 explicit chats. "
+    "Persist a random claim_key before claiming. Reuse it if the response is lost. Retry interrupted polls. "
     "Forward reply/error and files to that chat only. Use task_status and get_file with the same IDs "
     "even after a claim. Verify file size and SHA-256. Only main polls without chat_id."
 )
 
 TOOLS = {
     "list_agents": (Params, "List only the agent handles and tools authorized for this bot."),
-    "receive": (Receive, "Sidechats newest first, main FIFO. Follow next as after until null. Filter by request_id with chat_id. "
+    "receive": (Receive, "Watch chat_id or multiple explicit chat_ids, newest first. Main FIFO. Follow next as after until null. Filter by request_id with chat_id. "
                          "Long poll without consuming. Omit chat_id for the bot-wide inbox only. "
                          "Only the designated main chat dispatcher should poll it. No automatic routing to "
                          "the installation or active window. If the main chat is unconfigured, leave mail pending. Side chats must "
                          "use their exact chat_id and verify request_id. Claim by id before processing."),
-    "claim_request": (Claim, "Lease with the same chat_id as receive, omitting it for bot-wide mail. Skip conflicts. Keep claim_token for reply."),
+    "claim_request": (Claim, "Lease with the same chat_id as receive, omitting it for bot-wide mail. Reuse claim_key on network retry. Skip conflicts. Keep claim_token for reply."),
     "reply": (Reply, "Use the claim's chat_id or omit it again for bot-wide mail. Reuse the same text for retries."),
     "send_agent": (Send, "Bot to agent only. Supply chat_id and a unique request_id. Set return_result for an "
                          "async result. Only the executor's host MCP accepts in_reply_to. For an incoming "
                          "request needing an answer, claim it and use reply."),
     "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
     "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),
-    "task_status": (Status, "Read queue_position, blocking_reason, full reply or error, exit_code, artifact, sha256 and published files[].file_id with the original chat_id and request_id. Omit chat_id only for pre-upgrade tasks."),
+    "task_status": (Status, "Read notifications (last 16 delivery states), queue_position, blocking_reason, full reply or error, exit_code, artifact, sha256 and published files[].file_id with the original chat_id and request_id. Omit chat_id only for pre-upgrade tasks."),
     "get_file": (bot_files.Read, "Use original chat_id and request_id to list published files. "
                  "Use download_path on this same server with your Bearer header. Verify size and SHA-256. "
                  "MCP-only fallback: pass file_id and byte offset (start at 0), decode base64 content, "
@@ -284,7 +294,7 @@ class Store:
             marker = secrets.token_hex(12)
             self.db.execute("""INSERT INTO ext_tasks(bot,request_id,chat_id,grant_id,digest,child,target_session,
                 marker,state,created,due,message) VALUES(?,?,?,?,?,?,?,?,'dispatching',?,?,?)""",
-                (bot["name"], rid, chat_id, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(3 if wants_reply else bot_mailbox.KEEP), message))
+                (bot["name"], rid, chat_id, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(1 if wants_reply else bot_mailbox.KEEP), message))
             return marker
 
     def dispatched(self, marker, state):
@@ -308,7 +318,7 @@ class Store:
                     self.db.execute("DELETE FROM ext_tasks WHERE marker=?", (r["marker"],))
                 else:
                     self.db.execute("UPDATE ext_tasks SET due=? WHERE marker=?",
-                                    (now+min(90, 5+(now-r["created"])/10), r["marker"]))
+                                    (now+min(30, 2+(now-r["created"])/20), r["marker"]))
             return [dict(r) for r in rows if now-r["created"] < bot_mailbox.KEEP]
 
     def notice(self, ident, bot, rid, chat_id, state, grant_id, *, result=None, task=None):
@@ -342,6 +352,39 @@ class Store:
                         row["grant_id"], result={"reply": result} if state == "ready" else None,
                         task=row["marker"])
         return True
+
+
+class PollDrain:
+    """Handle Uvicorn shutdown at the ASGI boundary, outside BaseHTTPMiddleware.
+
+    Only a validated, non-consuming receive can opt in. Never acknowledge a
+    mutation, cancelled client request or partial response as successful.
+    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith(("/bot/", "/mcp")):
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def forward(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, forward)
+        except asyncio.CancelledError as exc:
+            if (started or "tmuxweb.poll" not in scope
+                    or "timeout graceful shutdown exceeded" not in str(exc)):
+                raise
+            result = {"requests": [], "next": None, "interrupted": True, "retry_after_ms": 1000}
+            if scope["tmuxweb.poll"] is not None:
+                result = {"jsonrpc": "2.0", "id": scope["tmuxweb.poll"], "result": {
+                    "content": [{"type": "text", "text": json.dumps(result)}], "isError": False}}
+            await JSONResponse(result, headers={"Cache-Control": "no-store"})(scope, receive, send)
 
 
 def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, federated, identify, capture,
@@ -416,16 +459,33 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
     def credential(request, name):
         return caller(request, name)
 
+    # Aggregate on the app loop. No chat IDs, request bodies, tokens or file names.
+    counters = {}
+    last_log = time.monotonic()
+
     async def receive(bot, args):
-        if not args.chat_id and (args.request_id or args.after.startswith("older:")):
+        nonlocal last_log
+        if args.chat_ids and (args.chat_id or args.request_id or len(set(args.chat_ids)) != len(args.chat_ids)):
+            raise HTTPException(422, "Supply unique chat_ids alone, or chat_id with optional request_id")
+        if not (args.chat_id or args.chat_ids) and (args.request_id or args.after.startswith("older:")):
             raise HTTPException(422, "Supply chat_id for scoped mail")
         deadline = time.monotonic() + args.wait
         while True:
             event = news.setdefault(bot["name"], asyncio.Event())
-            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], args.after, args.limit, args.chat_id, args.request_id)
+            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], args.after, args.limit, args.chat_ids or args.chat_id, args.request_id)
             store.validate(bot)  # Revalidate after a long wait, including deletion and re-registration.
             left = deadline-time.monotonic()
             if items or left <= 0:
+                mode = "multi" if args.chat_ids else "single" if args.chat_id else "public"
+                counts = counters.setdefault((bot["name"], mode), [0, 0, 0])
+                counts[0] += 1
+                counts[1] += len(items)
+                counts[2] += int(following is not None)
+                if time.monotonic() - last_log >= 300:
+                    for (name, kind), values in counters.items():
+                        LOG.info("mailbox bot=%s scope=%s polls=%d items=%d paged=%d", name, kind, *values)
+                    counters.clear()
+                    last_log = time.monotonic()
                 return {"requests": items, "next": following}
             try:
                 await asyncio.wait_for(event.wait(), left)
@@ -591,9 +651,11 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             files = await asyncio.to_thread(read_file, bot, bot_files.Read(
                 chat_id=args.chat_id, request_id=args.request_id), job)
             bot_files.attach(result, files["files"])
+            result["notifications"] = mailbox.delivery(bot["name"], args.chat_id, args.request_id)
+            store.validate(bot)
         return result
 
-    async def dispatch(bot, tool, values):
+    async def dispatch(bot, tool, values, *, scope=None, rpc_id=None):
         if isinstance(tool, str) and tool in DEFERRED_ROOM_TOOLS:
             raise HTTPException(403, DEFERRED_ROOM_DETAIL)
         if not isinstance(tool, str) or tool not in TOOLS:
@@ -614,6 +676,8 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         if tool == "get_file":
             return await asyncio.to_thread(read_file, bot, args)
         if tool == "receive":
+            if args.wait and scope is not None:
+                scope["tmuxweb.poll"] = rpc_id
             return await receive(bot, args)
         create_only = tool == "task_create"
         if create_only:
@@ -654,7 +718,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                 raise
         try:
             if tool == "claim_request":
-                return mailbox.claim(name, args.id, args.lease, args.chat_id)
+                return mailbox.claim(name, args.id, args.lease, args.chat_id, args.claim_key)
             if not args.text.strip():
                 raise HTTPException(422, "Empty reply")
             duplicate, how = await reply(name, args.id, args.text.strip(), args.claim_token, args.chat_id)
@@ -677,7 +741,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             values = json.loads(body)
         except (ValueError, RecursionError):
             raise HTTPException(422, "Invalid JSON") from None
-        result = await dispatch(bot, tool, values)
+        result = await dispatch(bot, tool, values, scope=request.scope)
         return JSONResponse(result, headers={"Cache-Control":"no-store"})
 
     @app.websocket("/bot/{name}/api/ws")

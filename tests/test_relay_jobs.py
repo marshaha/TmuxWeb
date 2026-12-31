@@ -76,6 +76,7 @@ class JobTests(unittest.TestCase):
         store.claim(row)
         jobs = relay_jobs.Jobs.__new__(relay_jobs.Jobs)
         jobs.store = store
+        jobs.wake = asyncio.Event()
         from collections import deque
         jobs.log = deque()
         result = relay_jobs.Result(receipt=row["receipt"], status="succeeded",
@@ -87,6 +88,43 @@ class JobTests(unittest.TestCase):
         # owner='' rows are not external notices; claim still dedups by call.
         self.assertEqual(store.notified(row), 1)
         self.assertEqual(store.notified(row), 0)
+
+    def test_notice_and_other_target_progress_during_blocking_probe(self):
+        from collections import deque
+        from unittest.mock import Mock
+        client = agent_calls.AgentCallStore(str(self.path))
+        self.addCleanup(client.close)
+        jobs = relay_jobs.Jobs(client, None, None, None, {}, deque(), None)
+        store = jobs.store
+        self.make(store,"slow")
+        remote = store.create("result-01","bot","d","#2","%2",
+            dict(chat_id="chat-a"),"","","task","external")
+        store.claim(remote)
+        store.defer(remote,delivery="submitted",delay=90)
+        async def run():
+            started, second, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            async def process(row):
+                if row["request_id"] == "slow":
+                    started.set()
+                    await asyncio.Event().wait()
+                else:
+                    second.set()
+            jobs.process = process
+            jobs.external = Mock()
+            jobs.external.notify.side_effect = lambda r: sent.set()
+            scheduler = asyncio.create_task(jobs.worker())
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                store.create("next-01","bot","d","#3","%3",dict(chat_id="chat-b"),"","","task","external")
+                jobs.finish("result-01",relay_jobs.Result(receipt=remote["receipt"],
+                    status="succeeded",exit_code=0,reply="done"))
+                await asyncio.wait_for(asyncio.gather(sent.wait(), second.wait()), 2)
+                self.assertEqual(store.lookup("result-01","bot")["notified"],1)
+                jobs.external.notify.assert_called_once()
+            finally:
+                scheduler.cancel()
+                await asyncio.gather(scheduler,return_exceptions=True)
+        asyncio.run(run())
 
     def test_http_mcp_roundtrip_and_sender_return(self):
         tm = FakeTmux()

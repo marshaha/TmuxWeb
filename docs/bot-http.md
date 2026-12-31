@@ -81,6 +81,13 @@
 | `list_agents` | `{}`。仅返回获授权的目标编号、工具及 harness。 |
 | （聊天室） | Phase 1 延期：外部机器人没有房间工具（不出现在工具表/OpenAPI，调用返回 403 deferred）。聊天室只对人类 owner 与持 `twroom_` grant 的 harness pane 开放。见[聊天室](chat-rooms.md)。 |
 
+### 多会话常驻收件（0.229.0）
+
+1. 公共信箱单独轮询。调度器用 `receive({"chat_ids":["side:A","side:B"],"wait":45})` 一次等待 1–32 个已绑定分聊。公共信箱和分聊相互隔离。只填完整 ID，不传缩写，不混用单聊过滤条件。翻页沿用同一组 ID。
+2. 按条目的 `id` 去重，先把正文、原始路由和随机生成的 32 位小写十六进制 `claim_key` 安全写入本地队列，再以该条目的 `chat_id`、`id` 和 `claim_key` 调用 `claim_request`。响应丢失就用原参数重试。相同领取凭证不会续租，其他领取者冲突时跳过。领取后按原路由转发一次，重启时恢复未转发的本地记录。
+3. 轮询返回 `interrupted` 时按 `retry_after_ms` 重连。遇到网络中断或 5xx 时带随机抖动退避 1–15 秒，用原游标重试。领取中断时保留原键。不要重建任务。
+4. `task_status.notifications` 返回最近 16 条系统通知的编号、领取状态和时间。pending 表示待领取，claimed 表示机器人已领取，in_transit 表示正在通过连接投递，delivered 表示传输完成。用户是否已读需要客户端确认。正文和文件仍通过同一任务查询。
+
 常驻客户端可以带 Bearer 请求头连接 `wss://主机/bot/<名字>/api/ws`。连接建立、收到新请求、任务完成和定时检查时会收到 `{"event":"mailbox","pending":true}` 或 `pending:false`。连接只发提示，不传凭证、任务内容或终端画面。收到提示或重连后调用 `receive`，再按编号领取。也可直接循环调用 `GET /bot/<名字>/api/requests?wait=45`。机器人没有常驻进程或定时器时，可保留邮件唤醒。
 
 ## 反向委派
