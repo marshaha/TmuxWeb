@@ -39,6 +39,21 @@ def main():
                 assert url.query == "revision=rev"
                 state.clear()
             return r.fulfill(json=state)
+        if url.path == api+"/automatic":
+            assert req.method == "POST"
+            body = req.post_data_json
+            action = body["action"]
+            if action == "start":
+                assert body == dict(action=action,kind="private",config="test-config-token")
+                state["setup"] = dict(id="public",kind="private",phase="creating")
+            elif action == "lookup":
+                assert body == dict(action=action,id="public",link="https://example.slack.com/archives/C1234567/p1730000000123456")
+                state["setup"].update(phase="confirm",channel="C1234567",peer="UDOT123")
+            else:
+                assert body == dict(action="confirm",id="public",channel="C1234567",peer="UDOT123")
+                state.clear()
+                state.update(enabled=True,revision="rev2",team="T1234567",channel="C1234567",peer="UDOT123",callback_at=456)
+            return r.fulfill(json={"ok":True})
         if url.path == api+"/test":
             assert req.method == "POST" and not req.post_data
             assert parse_qs(url.query) == {"revision":["rev"],"probe":["1"]}
@@ -88,7 +103,7 @@ def main():
             def expand(key):
                 el = panel.locator(f'details[data-{key}]')
                 if not el.evaluate("e=>e.open"):
-                    el.locator("summary").click()
+                    el.locator(":scope > summary").click()
 
             def check_mode(kind):
                 expand("create")
@@ -98,8 +113,8 @@ def main():
                 group = "channels" if kind=="public" else "groups"
                 url = panel.locator("[data-create-link]").get_attribute("href")
                 assert url.startswith("https://api.slack.com/apps?new_app=1&manifest_json=")
-                command = ".venv/bin/python -m tmuxweb.slack_bridge dot --origin https://tmuxweb.test"
-                assert copy("cli") == command + (" --public" if kind=="public" else "") + " --apply"
+                assert "复制服务器创建命令" not in panel.inner_text()
+                expand("manual")
                 initial = json.loads(parse_qs(urlsplit(url).query)["manifest_json"][0])
                 assert initial == json.loads(copy("initial"))
                 assert initial["oauth_config"] == {"scopes":{"bot":["chat:write",group+":history"]}}
@@ -133,7 +148,7 @@ def main():
                 panel.locator("#ts-slack-"+k).fill(v)
             save.click()
             expect(panel.locator("[data-auth]")).to_have_text("已验证")
-            expect(panel.locator("[data-cli]")).to_be_hidden()
+            expect(panel.locator("[data-automatic]")).to_be_hidden()
             expect(panel.locator("[data-callback]")).to_have_text("待验证")
             state["callback_at"] = 456
             panel.locator("[data-events] [data-action=refresh]").click()
@@ -150,6 +165,32 @@ def main():
             page.once("dialog",lambda d:d.accept())
             panel.locator("[data-action=remove]").click()
             expect(panel).to_contain_text("尚未连接")
+            config = panel.locator("#ts-slack-config")
+            config.fill("test-config-token")
+            panel.locator("[data-action=start]").click()
+            expect(panel.locator("[role=status]")).to_contain_text("正在创建")
+            expect(config).to_have_value("")
+            expect(save).to_be_hidden()
+            state["setup"].update(phase="install",app="A1234567")
+            install = panel.locator("[data-install]")
+            expect(install).to_be_visible()
+            assert install.get_attribute("href") == api+"/install"
+            assert "test-config-token" not in panel.inner_html()
+            fit()
+            state["setup"].update(phase="channel",team="T1234567",callback=True)
+            # Return from the Slack tab on a fresh page, with only a server-side job.
+            page.goto("about:blank")
+            panel = open_dot("https")
+            expect(panel.locator("[data-action=start]")).to_be_hidden()
+            link = panel.locator("#ts-slack-link")
+            link.fill("https://example.slack.com/archives/C1234567/p1730000000123456")
+            panel.locator("[data-action=lookup]").click()
+            expect(panel.locator("[data-target]")).to_contain_text("C1234567 / UDOT123")
+            assert not state.get("enabled")
+            fit()
+            panel.locator("[data-action=confirm]").click()
+            expect(panel.locator("[role=status]")).to_contain_text("已配置")
+            expect(panel.locator("[data-automatic]")).to_be_hidden()
             assert not errors,errors
             page.close()
             print(width,"px pass",flush=True)

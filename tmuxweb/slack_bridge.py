@@ -18,6 +18,10 @@ class SetupError(Exception):
     pass
 
 
+class MissingMessage(SetupError):
+    pass
+
+
 def manifest(name, base, kind, *, events):
     path = base + "/api/ext-bots/" + name + "/slack"
     result = {
@@ -38,7 +42,7 @@ def target(link):
     match = re.fullmatch(r"/archives/([CG][A-Z0-9]{5,20})/p([0-9]{10})([0-9]{6})/?", url.path)
     if (url.scheme != "https" or not re.fullmatch(r"[a-z0-9-]+\.slack\.com", url.netloc)
             or not match or "thread_ts=" in url.query):
-        raise SetupError("请使用目标成员在频道中发送的顶层消息链接，或使用 --channel 和 --peer。")
+        raise SetupError("请使用目标成员在频道中发送的顶层消息链接。")
     return match[1], match[2] + "." + match[3]
 
 
@@ -68,6 +72,46 @@ def local(server, path, method="POST", **payload):
     return response.json()
 
 
+def create_app(provider, name, base, kind, config_token):
+    created = slack(provider, "apps.manifest.create", token=config_token,
+                    manifest=json.dumps(manifest(name, base, kind, events=False)))
+    app = created.get("app_id")
+    if not isinstance(app, str) or not re.fullmatch(r"A[A-Z0-9]{5,20}", app):
+        raise SetupError("Slack 未返回有效的 App ID，请先查看应用列表。")
+    return app, created["credentials"]
+
+
+def update_app(provider, name, base, kind, config_token, app):
+    updated = slack(provider, "apps.manifest.update", token=config_token, app_id=app,
+                    manifest=json.dumps(manifest(name, base, kind, events=True)))
+    if updated.get("app_id") != app:
+        raise SetupError("Slack 应用更新结果不匹配，已停止。")
+    return app
+
+
+def exchange(provider, app, kind, redirect, client_id, client_secret, code):
+    oauth = slack(provider, "oauth.v2.access", auth=(client_id, client_secret),
+                  code=code, redirect_uri=redirect)
+    token, team = oauth["access_token"], oauth["team"]["id"]
+    if (oauth.get("app_id") != app or oauth.get("token_type") != "bot"
+            or set(oauth.get("scope", "").split(",")) != set(slack_setup.scopes(kind))
+            or not re.fullmatch(r"T[A-Z0-9]{5,20}", team)
+            or not re.fullmatch(r"xoxb-[\w.-]{10,500}", token, re.ASCII)):
+        raise SetupError("安装的应用、凭证或权限与预期不符，未启用。")
+    return token, team, oauth.get("bot_user_id")
+
+
+def lookup(provider, token, link):
+    channel, ts = target(link)
+    data = slack(provider, "conversations.history", token=token, channel=channel,
+                 oldest=ts, latest=ts, inclusive="true", limit=1)
+    rows = data.get("messages", [])
+    if len(rows) != 1 or rows[0].get("ts") != ts or rows[0].get("thread_ts", ts) != ts:
+        raise MissingMessage("未找到该条消息，未连接其他成员。")
+    peer = rows[0].get("user")
+    return channel, peer
+
+
 def setup(server, provider, name, base, kind, config_token, *, channel=None, peer=None,
           prompt=input, output=print, sleep=time.sleep):
     path = "/api/ext-bots/" + name + "/slack"
@@ -76,19 +120,11 @@ def setup(server, provider, name, base, kind, config_token, *, channel=None, pee
     done = False
     try:
         output("将新建独立的 Slack 应用。若创建时网络中断，请先查 Slack 应用列表，避免重复。")
-        created = slack(provider, "apps.manifest.create", token=config_token,
-                        manifest=json.dumps(manifest(name, base, kind, events=False)))
-        app = created.get("app_id")
-        if not isinstance(app, str) or not re.fullmatch(r"A[A-Z0-9]{5,20}", app):
-            raise SetupError("Slack 未返回有效的 App ID，请先查看应用列表。")
+        app, creds = create_app(provider, name, base, kind, config_token)
         output("已创建 " + app + "。若后续中断，保留该应用，可在 Web 向导继续手动接入。")
-        creds = created["credentials"]
         local(server, bootstrap, action="arm", ticket=ticket, client_id=creds["client_id"],
               secret=creds["signing_secret"])
-        updated = slack(provider, "apps.manifest.update", token=config_token, app_id=app,
-                        manifest=json.dumps(manifest(name, base, kind, events=True)))
-        if updated.get("app_id") != app:
-            raise SetupError("Slack 应用更新结果不匹配，已停止。")
+        update_app(provider, name, base, kind, config_token, app)
         output("用宿主账号打开以下地址并批准 Slack 安装（15 分钟内完成）\n" + base + path + "/install")
         for _ in range(slack_setup.TTL // 2):
             receipt = local(server, bootstrap, action="poll", ticket=ticket)
@@ -97,14 +133,8 @@ def setup(server, provider, name, base, kind, config_token, *, channel=None, pee
             sleep(2)
         else:
             raise SetupError("安装超时，请在 Web 向导中继续。")
-        oauth = slack(provider, "oauth.v2.access", auth=(creds["client_id"], creds["client_secret"]),
-                      code=receipt["code"], redirect_uri=base + path + "/oauth")
-        token, team = oauth["access_token"], oauth["team"]["id"]
-        if (oauth.get("app_id") != app or oauth.get("token_type") != "bot"
-                or set(oauth.get("scope", "").split(",")) != set(slack_setup.scopes(kind))
-                or not re.fullmatch(r"T[A-Z0-9]{5,20}", team)
-                or not re.fullmatch(r"xoxb-[\w.-]{10,500}", token, re.ASCII)):
-            raise SetupError("安装的应用、凭证或权限与预期不符，未启用。")
+        token, team, own = exchange(provider, app, kind, base+path+"/oauth", creds["client_id"],
+                                    creds["client_secret"], receipt["code"])
         output(f"工作区 {team}。请先将 tw-{name} 和目标成员邀请进专用频道。")
         if not channel:
             for attempt in range(3):
@@ -112,20 +142,16 @@ def setup(server, provider, name, base, kind, config_token, *, channel=None, pee
                 if not link:
                     raise SetupError("已取消。")
                 try:
-                    channel, ts = target(link)
-                    data = slack(provider, "conversations.history", token=token, channel=channel,
-                                 oldest=ts, latest=ts, inclusive="true", limit=1)
+                    channel, peer = lookup(provider, token, link)
+                except MissingMessage:
+                    raise
                 except SetupError as exc:
                     if attempt == 2:
                         raise
                     output(str(exc))
                     continue
-                rows = data.get("messages", [])
-                if len(rows) != 1 or rows[0].get("ts") != ts or rows[0].get("thread_ts", ts) != ts:
-                    raise SetupError("未找到该条消息，未连接其他成员。")
-                peer = rows[0].get("user")
                 break
-        if (not peer or not re.fullmatch(r"[UW][A-Z0-9]{5,20}", peer) or peer == oauth.get("bot_user_id")
+        if (not peer or not re.fullmatch(r"[UW][A-Z0-9]{5,20}", peer) or peer == own
                 or not re.fullmatch(r"[CG][A-Z0-9]{5,20}", channel)):
             raise SetupError("目标成员或频道无效。")
         output(f"ext:{name} → {team} / {channel} / {peer}。启用后频道成员可阅读新的主聊消息。")

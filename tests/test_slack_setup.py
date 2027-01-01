@@ -165,3 +165,79 @@ class SlackSetupTests(unittest.TestCase):
             self.go()
         self.assertNotIn("conversations.history",self.calls)
         self.assertFalse(self.owner.get(PATH).json()["enabled"])
+
+    def browser(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(self.owner)
+        stack.enter_context(patch.object(slack_setup, "provider", lambda op, *args: op(self.api, *args)))
+        self.start = dict(action="start", kind="private", config=CONFIG)
+
+    def post(self, **fields):
+        return self.owner.post(PATH+"/automatic", headers={"origin":BASE}, json=fields)
+
+    def wait(self, phase):
+        for _ in range(100):
+            res = self.owner.get(PATH)
+            for secret in (CLIENT, CONFIG, SIGN, TOKEN, CODE, "ticket", "client_secret"):
+                self.assertNotIn(secret, res.text)
+            job = res.json()["setup"]
+            if job["phase"] == phase:
+                return job
+            time.sleep(.02)
+        self.fail(str(job))
+
+    def test_background_browser_setup(self):
+        self.browser()
+        self.assertEqual(self.post(**self.start).status_code, 202)
+        self.assertEqual(self.post(**self.start).status_code, 409)
+        job = self.wait("install")
+        self.assertTrue(job["callback"])
+        self.assertEqual(self.owner.post(PATH+"/bootstrap",json=dict(
+            action="poll",ticket=job["id"])).status_code,409)
+        self.authorize(0)
+        self.wait("channel")
+        self.assertEqual(self.post(action="lookup",id=job["id"],link=LINK).status_code,200)
+        destination = self.wait("confirm")
+        self.assertFalse(self.owner.get(PATH).json()["enabled"])
+        confirm = dict(action="confirm",id=job["id"],peer="UDOT123",channel="C1234567")
+        self.assertEqual(destination["peer"],confirm["peer"])
+        self.assertEqual(self.post(**dict(confirm,peer="UOTHER1")).status_code,409)
+        self.assertEqual(self.post(**confirm).status_code,200)
+        self.assertEqual(self.post(**confirm).status_code,409)
+        self.assertEqual(self.post(**self.start).status_code,409)
+        view = self.owner.get(PATH).json()
+        self.assertNotIn("setup",view)
+        self.assertTrue(view["enabled"])
+        self.assertEqual(view["peer"],"UDOT123")
+        self.assertEqual(self.calls,["apps.manifest.create","apps.manifest.update",
+                                     "oauth.v2.access","conversations.history"])
+        self.assertFalse(self.tmux.sent)
+
+    def test_web_origin_owner_cancel_and_stale_link(self):
+        self.browser()
+        self.assertEqual(self.guest.post(PATH+"/automatic",headers={"origin":BASE},json=self.start).status_code,403)
+        self.assertEqual(self.owner.post(PATH+"/automatic",headers={"origin":"https://other.test"},
+                                         json=self.start).status_code,403)
+        self.assertEqual(self.post(**dict(self.start,config=TOKEN)).status_code,422)
+        self.assertFalse(self.calls)
+        self.post(**self.start)
+        job = self.wait("install")
+        self.authorize(0)
+        self.wait("channel")
+        self.ts = "1730000000.123457"
+        self.post(action="lookup",id=job["id"],link=LINK)
+        self.assertTrue(self.wait("channel")["error"])
+        self.assertEqual(self.post(action="cancel",id="old").status_code,409)
+        self.assertEqual(self.post(action="cancel",id=job["id"]).status_code,200)
+        self.assertEqual(self.challenge().status_code,403)
+        self.assertNotIn("setup",self.owner.get(PATH).json())
+
+    def test_background_provider_error_never_reflected_or_retried(self):
+        self.browser()
+        with patch.object(cli,"create_app",side_effect=RuntimeError(CONFIG)) as create:
+            self.post(**self.start)
+            job = self.wait("failed")
+            self.assertTrue(job["error"])
+            self.assertEqual(self.post(**self.start).status_code,409)
+            create.assert_called_once()

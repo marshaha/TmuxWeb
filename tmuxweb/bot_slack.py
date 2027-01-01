@@ -8,7 +8,7 @@ import secrets
 import time
 
 from cryptography.fernet import InvalidToken
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 
 from tmuxweb import bot_mailbox, slack_setup
 
@@ -259,12 +259,35 @@ class Slack:
                 raise HTTPException(404, "机器人不存在")
             return bot
 
-        self.pending.install(app, path, self, owner, body, decode)
+        async def bind(bot, revision, token, secret, channel, peer, channel_type, job):
+            name = bot["name"]
+            try:
+                auth = await call("auth.test", token, {})
+            except SlackError as exc:
+                raise HTTPException(422, f"Slack 验证失败 · {exc}") from None
+            if (job and job.phase and (auth.get("team_id") != job.team or auth.get("user_id") != job.own)):
+                raise HTTPException(409, "Slack 工作区或应用不匹配")
+            if not auth.get("team_id") or not auth.get("user_id") or auth["user_id"] == peer:
+                raise HTTPException(422, "请选择同一工作区内的另一个成员或 Bot")
+            encrypted = self.cipher.encrypt(json.dumps(dict(token=token, secret=secret)).encode()).decode()
+            if self.pending.current(name, self.box.get(name)) is not job:
+                raise HTTPException(409, "配置已变化，请重新打开")
+            self.configure(bot, revision, (encrypted, auth["team_id"], channel, peer, auth["user_id"]),
+                           channel_type, job.callback_at if job else 0)
+            if job:
+                self.pending.drop(name, job)
+            signal(name)
+
+        self.pending.install(app, path, self, owner, body, decode, spawn, bind)
 
         @app.get(path)
-        def settings(name: str, request: Request):
+        async def settings(name: str, request: Request, response: Response):
+            response.headers["Cache-Control"] = "no-store"
             bot = owner(request, name)
-            return dict(self.view(name), webhook_conflict=bool(bot["webhook_url"]))
+            result = dict(self.view(name), webhook_conflict=bool(bot["webhook_url"]))
+            if setup := self.pending.public(name, bot):
+                result["setup"] = setup
+            return result
 
         @app.put(path)
         async def connect(name: str, request: Request):
@@ -289,20 +312,9 @@ class Slack:
             job = self.pending.require(name, bot, ticket) if ticket is not None else None
             if job and (not job.consumed or data["revision"] or job.kind != channel_type or job.secret != secret):
                 raise HTTPException(409, "Installation does not match")
-            try:
-                auth = await call("auth.test", token, {})
-            except SlackError as exc:
-                raise HTTPException(422, f"Slack 验证失败 · {exc}") from None
-            if not auth.get("team_id") or not auth.get("user_id") or auth["user_id"] == peer:
-                raise HTTPException(422, "请选择同一工作区内的另一个成员或 Bot")
-            encrypted = self.cipher.encrypt(json.dumps(dict(token=token, secret=secret)).encode()).decode()
-            if job:
-                self.pending.require(name, bot, ticket)
-            self.configure(bot, data["revision"], (encrypted, auth["team_id"], channel, peer, auth["user_id"]),
-                           channel_type, job.callback_at if job else 0)
-            if job:
-                self.pending.drop(name, job)
-            signal(name)
+            if not job and self.pending.current(name, bot):
+                raise HTTPException(409, "请先完成或取消当前设置")
+            await bind(bot, data["revision"], token, secret, channel, peer, channel_type, job)
             return self.view(name)
 
         @app.delete(path)
