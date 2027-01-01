@@ -152,6 +152,10 @@ CREATE TABLE IF NOT EXISTS room_members(
  last_read_seq INTEGER NOT NULL DEFAULT 0, roster_seen INTEGER NOT NULL DEFAULT 0,
  muted INTEGER NOT NULL DEFAULT 0, observer INTEGER NOT NULL DEFAULT 0,
  joined_at REAL, PRIMARY KEY(room_id, member_ref));
+CREATE TABLE IF NOT EXISTS room_bot_chats(
+ room_id TEXT NOT NULL, host TEXT NOT NULL, bot_id TEXT NOT NULL,
+ chat_id TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, request_key TEXT NOT NULL,
+ PRIMARY KEY(room_id,host,bot_id));
 CREATE TABLE IF NOT EXISTS room_avatars(
  scope TEXT NOT NULL, subject TEXT NOT NULL, avatar TEXT NOT NULL,
  PRIMARY KEY(scope,subject));
@@ -801,6 +805,19 @@ class RoomStore:
                         room, _descriptor(actor) if actor else None),
                     "members": self._members(room_id)}
 
+    def bot_chat(self, room_id, host, bot_id, *, reserve=None):
+        """One durable chat per room and node-local Bot, independent of pane IDs."""
+        with self._lock, self._db:
+            self._room_row(room_id)
+            if reserve:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO room_bot_chats VALUES(?,?,?,?,?,?)",
+                    (room_id, host, bot_id, secrets.token_hex(12), *reserve))
+            row = self._db.execute(
+                "SELECT * FROM room_bot_chats WHERE room_id=? AND host=? AND bot_id=?",
+                (room_id, host, bot_id)).fetchone()
+            return dict(row) if row else None
+
     def bot_icons(self, host, bots):
         with self._lock:
             icons = dict(self._db.execute(
@@ -902,8 +919,16 @@ class RoomStore:
                 (room_id,)) if "read" in json.loads(row["ops"])}
             icons = dict(self._db.execute(
                 "SELECT subject,avatar FROM room_avatars WHERE scope=?", (room_id,)))
+            seats = {(r[0], r[1]):r[2] for r in self._db.execute(
+                "SELECT host,bot_id,chat_id FROM room_bot_chats WHERE room_id=?", (room_id,))}
             for member in result["members"]:
                 ref = member["member_ref"]
+                token = member["binding"].get("bot_chat", "")
+                if re.fullmatch(r"[0-9a-f]{24}/[0-9a-f]{24}", token):
+                    host = self._machine_of(member)
+                    bot_id, chat_id = token.split("/")
+                    member.update(bot_id=bot_id, bot_host=host,
+                                  dedicated_chat=seats.get((host, bot_id)) == chat_id)
                 if ref in icons:
                     member["avatar"] = icons[ref]
                 elif bot := member["binding"].get("bot_chat"):
@@ -1178,6 +1203,7 @@ class RoomStore:
                         not str(binding.get("bot_chat", "")).startswith(ident + "/")):
                     continue
                 self.remove_member(row["room_id"], HUMAN, row["member_ref"])
+            self._db.execute("DELETE FROM room_bot_chats WHERE host=? AND bot_id=?", (host,ident))
             self._db.execute("DELETE FROM room_avatars WHERE scope=? AND subject=?",
                              ("bot:" + host, ident))
 
@@ -1791,6 +1817,15 @@ class RoomStore:
                     " updated_at=? WHERE scope=? AND key=?",
                     (fingerprint, name, grant_id, room_id, now, scope, key))
             if harness:
+                # A definite failure releases its quota. Keep the chat ID,
+                # but move reconciliation to the next charged reservation.
+                if harness.get("bot_id"):
+                    self._db.execute(
+                        "UPDATE room_bot_chats SET scope=?,request_key=? "
+                        "WHERE room_id=? AND host=? AND bot_id=? AND NOT EXISTS "
+                        "(SELECT 1 FROM session_idempotency i WHERE i.scope=room_bot_chats.scope "
+                        "AND i.key=room_bot_chats.request_key AND i.state<>'failed')",
+                        (scope, key, room_id, harness["host"], harness["bot_id"]))
                 existing = self._db.execute(
                     "SELECT id FROM room_harness_creations"
                     " WHERE scope=? AND idempotency_key=?"

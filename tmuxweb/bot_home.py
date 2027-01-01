@@ -89,11 +89,16 @@ def listing():
     return sorted(bots, key=lambda item: item["name"].casefold())
 
 
+def profile_id(name):
+    canonical = unicodedata.normalize("NFC", name.strip()).casefold()
+    return hashlib.sha256(canonical.encode()).hexdigest()[:24]
+
+
 def create(name, agent, inherit_skills=True, inherit_mcp=True):
     name = unicodedata.normalize("NFC", name.strip())
     if not 1 <= len(name) <= 64 or not name.isprintable() or agent not in PROFILES:
         raise ValueError("请填写 Bot 名称并选择已安装的 harness")
-    ident = hashlib.sha256(name.casefold().encode()).hexdigest()[:24]
+    ident = profile_id(name)
     path = directory(ident)
     def existing_bot():
         existing = get(ident)

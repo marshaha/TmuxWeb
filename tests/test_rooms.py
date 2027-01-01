@@ -9,6 +9,7 @@ observer read-only, and ext/muse/dsh deferred refusal.
 import asyncio
 import json
 import os
+from pathlib import Path
 import tempfile
 import time
 import unittest
@@ -1371,12 +1372,164 @@ class Room413AppTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"no delivery {states} for {member_ref}: {rows}")
 
+    def legacy_bot_room(self, members=("%4", "%5")):
+        # Imported membership from before room-specific chats. Exercise the
+        # existing dispatch paths without asking the new API to bind a DM.
+        descriptors = [
+            pane(p["id"], "#" + p["id"][1:], p["command"], machine="localhost",
+                 pane_pid=p["pane_pid"], bot_chat=p.get("bot_chat", ""),
+                 host="localhost", path=p["path"])
+            for p in self.tmux.panes if p["id"] in members]
+        for d in descriptors:
+            d["binding"]["session"] = next(
+                p["session"] for p in self.tmux.panes if p["id"] == d["member_ref"])
+        return self.app.state.rooms.create_room(
+            rooms.HUMAN, "legacy", "", descriptors, member_state="joined")["room"]["id"]
+
+    def bot_fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"HOME": tmp.name, "TMUXWEB_BOTS_DIR": tmp.name + "/bots"})
+        env.start()
+        self.addCleanup(env.stop)
+        bot = tmux_web.bot_home.create("Analyst", "kimi")
+        private = tmux_web.bot_home.reserve_chat(bot)
+        src = self.tmux.panes[2]
+        src.update(bot_chat=bot["id"] + "/" + private.name, path=str(private))
+        probe = mock.patch.object(tmux_web.agent_catalog, "probe_local",
+                                  return_value=[{"name":"kimi","label":"Kimi","path":"/bin/kimi"}])
+        probe.start()
+        self.addCleanup(probe.stop)
+
+        def start(name, path, command, create_dir, keep_open, *, in_session, bot, chat_title):
+            pid = f"%{7 + len(self.tmux.created)}"
+            self.tmux.created.append((pid, path))
+            self.tmux.panes.append(dict(
+                src, id=pid, pane_id=pid, session=in_session or name, target=pid,
+                pane_pid=str(700 + len(self.tmux.created)), path=path,
+                bot_chat=bot["id"] + "/" + Path(path).name))
+            return dict(session=in_session or name, pane_id=pid, path=path)
+        self.tmux.create_session = start
+        return bot
+
+    def test_room_bot_isolation_and_replay(self):
+        bot = self.bot_fixture()
+        self.tmux.transcript = mock.Mock(wraps=self.tmux.transcript)
+        first = self.make_room(members=["%6", "%6"])
+        second = self.make_room(members=[])
+        path = "/api/rooms/" + second
+        added = self.client.post(path + "/members", json={"target":"%7", "expected_bot_id":bot["id"]})
+        self.assertEqual(added.status_code, 200, added.text)
+        self.assertEqual(added.json()["member"]["member_ref"], "%8")
+        for rid, ref in ((first, "%7"), (second, "%8")):
+            route = "/api/rooms/" + rid
+            members = self.client.get(route).json()["members"]
+            dedicated = [m for m in members if m.get("dedicated_chat")]
+            self.assertEqual([m["member_ref"] for m in dedicated], [ref], members)
+            self.assertEqual(dedicated[0]["bot_id"], bot["id"])
+            repeated = self.client.post(route + "/create-harness", json={
+                "bot_id":bot["id"], "idempotency_key":"another-key"})
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertTrue(repeated.json()["duplicate"])
+            self.assertEqual(repeated.json()["pane"]["id"], ref)
+            self.assertEqual(self.app.state.rooms.harness_creations(
+                rid, member_ref=rooms.HUMAN["member_ref"]), 1)
+        self.assertEqual(len(self.tmux.created), 2)
+        self.assertEqual(len({p["bot_chat"] for p in self.tmux.panes[2:]}), 3)
+        self.assertEqual(len({p["session"] for p in self.tmux.panes[2:]}), 1)
+        self.assertFalse(any(c.args[0] == "%6" for c in self.tmux.transcript.call_args_list))
+        self.tmux.panes[-1]["bot_chat"] = self.tmux.panes[2]["bot_chat"]
+        self.assertEqual(self.client.post(path + "/members", json={"target":"%6"}).status_code, 409)
+        self.assertEqual(self.client.post(path + "/members", json={
+            "target":"%4", "expected_bot_id":bot["id"]}).status_code, 409)
+        self.assertFalse(self.tmux.sent)
+
+    def test_bot_chat_lost_creation_response_reconciles_across_clients(self):
+        bot = self.bot_fixture()
+        rid = self.make_room(members=[], settings={"harness_limits":{"max_creations":1}})
+        path = "/api/rooms/" + rid
+        launch = self.tmux.create_session
+
+        def lost_response(*args, **kwargs):
+            launch(*args, **kwargs)
+            raise RuntimeError("response lost")
+
+        self.tmux.create_session = lost_response
+        failed = self.client.post(path + "/members", json={"target":"%6"})
+        self.assertEqual(failed.status_code, 503, failed.text)
+        self.tmux.create_session = launch
+        retry = self.client.post(path + "/create-harness", json={
+            "bot_id":bot["id"], "idempotency_key":"different-client"})
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertTrue(retry.json()["duplicate"])
+        self.assertIn("Analyst", retry.json()["member"]["display_name"])
+        self.assertEqual(self.app.state.rooms.harness_creations(
+            rid, member_ref=rooms.HUMAN["member_ref"]), 1)
+        self.assertEqual(len(self.tmux.created), 1)
+        self.assertFalse(self.tmux.sent)
+
+    def test_room_coordinator_cannot_invite_private_or_other_room_bot(self):
+        self.bot_fixture()
+        self.make_room(members=["%6"])
+        rid = self.make_room(members=["%4"])
+        self.client.post(f"/api/rooms/{rid}/members/role", json={
+            "target": "%4", "role": "coordinator"}).raise_for_status()
+        token = self.issue(rid, "%4")["token"]
+        for ref in ("%6", "%7"):
+            error, detail = self.grant_mcp(token, "room_invite", {"room": rid, "target": ref})
+            self.assertTrue(error, detail)
+            self.assertIn("403", str(detail))
+        self.assertFalse(any(p in ("%6", "%7") for p, _, _ in self.tmux.sent))
+        members = self.client.get(f"/api/rooms/{rid}").json()["members"]
+        self.assertFalse(any(m.get("bot_id") for m in members))
+
+    def test_child_room_bot_replaces_cached_inventory_and_reuses_only_exact_chat(self):
+        fed = tmux_web.federation
+        ident, host = "a" * 24, "ab0123456789ff12"
+        node = {"id": host, "enabled": True, "prefix": "child", "base_url": "http://node"}
+        private = dict(self.tmux.panes[2], bot_chat=ident + "/" + "b"*24)
+        inventory = [private]
+        self.addCleanup(fed.FedTransport._panes_shared.pop, host, None)
+        def create(payload, anchor):
+            new = dict(private, id="%7", pane_pid="704",
+                       bot_chat=ident + "/" + payload["chat_id"])
+            inventory.append(new)
+            return {"session":{"session":"kimi"}, "panes":[new]}
+        with mock.patch.object(fed.FederationStore, "get_node", return_value=node), \
+             mock.patch.object(fed.FedClient, "panes", side_effect=lambda: list(inventory)), \
+             mock.patch.object(fed.FedClient, "bot_catalog", return_value={
+                 "bots":[{"id":ident, "agent":"kimi"}]}), \
+             mock.patch.object(fed.FedClient, "bot_chat", side_effect=create) as start, \
+             mock.patch.object(fed.FedClient, "transcript", return_value={"session_id":"new"}) as read:
+            rid = self.make_room(members=[], settings={"harness_limits":{"hosts":[host]}})
+            path = "/api/rooms/" + rid
+            for _ in range(2):
+                joined = self.client.post(path + "/members", json={"target":host + "~%6"})
+                self.assertEqual(joined.status_code, 200, joined.text)
+                self.assertEqual(joined.json()["member"]["member_ref"], host + "~%7")
+            self.assertEqual(start.call_count, 1)
+            self.assertTrue(all(call.args[0] == "%7" for call in read.call_args_list))
+            self.assertNotEqual(inventory[0]["bot_chat"], inventory[1]["bot_chat"])
+
+    def test_room_bot_identity_survives_store_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = tmp + "/rooms.db"
+            store = rooms.RoomStore(path)
+            rid = store.create_room(rooms.HUMAN, "one")["room"]["id"]
+            seat = store.bot_chat(rid, "local", "bot", reserve=("first", "a"))
+            store._db.close()
+            store = rooms.RoomStore(path)
+            self.addCleanup(store._db.close)
+            self.assertEqual(store.bot_chat(rid, "local", "bot", reserve=("other", "b")), seat)
+            remote = store.bot_chat(rid, "child", "bot", reserve=("first", "a"))
+            self.assertNotEqual(remote["chat_id"], seat["chat_id"])
+
     def test_join_starts_empty_kimi_once_with_scoped_prompt_and_roster(self):
-        self.tmux.panes[2].update(bot_chat="kimi/first")
+        self.bot_fixture()
         self.tmux.output = "╭────────────╮\n│ >          │\n╰────────────╯\nNever Ask\ncontext: 0%"
         original = self.tmux.transcript
         def fresh(pid,*a,**kw):
-            if pid == "%6":
+            if pid == "%7":
                 raise RuntimeError("this session has no messages yet")
             return original(pid,*a,**kw)
         self.tmux.transcript = fresh
@@ -1390,28 +1543,29 @@ class Room413AppTests(unittest.TestCase):
             duplicate = self.client.post(path+"/members",json=join)
             self.assertTrue(duplicate.json()["setup"]["duplicate"])
             self.assertEqual(configure.call_count,1)
-        self.assertEqual(self.wait_delivery(rid,"%6",{"submitted"})["mode"],"setup")
-        text = self.wait_sent("%6",f"seq={seq} setup")
+        self.assertEqual(self.wait_delivery(rid,"%7",{"submitted"})["mode"],"setup")
+        text = self.wait_sent("%7",f"seq={seq} setup")
         self.assertIn("项目统筹\\n检查名册",text)
         self.assertIn('"ref":"%4"',text)
-        self.assertIn('"ref":"%6"',text)
+        self.assertIn('"ref":"%7"',text)
         self.assertIn("client.py room_send", text)
         self.assertNotIn("twroom_",text)
         self.assertNotIn("项目统筹",self.client.get(path+"/messages?latest=1&limit=8").text)
         self.assertEqual(sum(" setup]" in t for _,t,_ in self.tmux.sent),1)
+        self.assertFalse(any(p == "%6" for p, _, _ in self.tmux.sent))
         grants = self.client.get(path+"/grants").json()["grants"]
         self.assertEqual(sorted(grants[0]["ops"]), ["read","send"])
-        mid = self.client.post(path+"/messages",json={"text":"start now","mentions":["%6"]}).json()["message"]["seq"]
-        self.assertIn("native conversation",self.wait_delivery(rid,"%6",{"pending"})["error"])
+        mid = self.client.post(path+"/messages",json={"text":"start now","mentions":["%7"]}).json()["message"]["seq"]
+        self.assertIn("native conversation",self.wait_delivery(rid,"%7",{"pending"})["error"])
         self.tmux.transcript=original
-        self.client.post(path+f"/deliveries/{mid}/%256/resolve",json={"action":"recheck"}).raise_for_status()
-        self.assertIn("start now",self.wait_sent("%6",f"seq={mid} "))
+        self.client.post(path+f"/deliveries/{mid}/%257/resolve",json={"action":"recheck"}).raise_for_status()
+        self.assertIn("start now",self.wait_sent("%7",f"seq={mid} "))
 
     def test_explicit_setup_can_unblock_pristine_member_without_bypassing_uncertainty(self):
         self.tmux.panes[2].update(bot_chat="k/1")
         self.tmux.output = "╭──────╮\n│ > abc│\n╰──────╯"
         self.tmux.transcript = mock.Mock(side_effect=RuntimeError("this session has no messages yet"))
-        rid=self.make_room(members=["%6"])
+        rid=self.legacy_bot_room(members=["%6"])
         path="/api/rooms/"+rid
         payload={"member_ref":"%6","prompt":"review","client_msg_id":"one"}
         self.assertEqual(self.client.post(path+"/members/brief",json=payload).status_code,409)
@@ -1448,7 +1602,7 @@ class Room413AppTests(unittest.TestCase):
     def test_bot_to_bot_direct_text_context_and_correlated_receipt(self):
         self.tmux.panes[0]["bot_chat"] = "a/main"
         self.tmux.panes[1]["bot_chat"] = "b/main"
-        rid = self.make_room()
+        rid = self.legacy_bot_room()
         sender = self.issue(rid, "%4")["token"]
         reader = self.issue(rid, "%5")["token"]
         path = f"/api/rooms/{rid}/messages"
@@ -1484,7 +1638,7 @@ class Room413AppTests(unittest.TestCase):
 
     def test_bot_direct_falls_back_without_partial_body(self):
         self.tmux.panes[1]["bot_chat"] = "b/main"
-        rid = self.make_room(members=["%5"])
+        rid = self.legacy_bot_room(members=["%5"])
         reader = self.issue(rid, "%5")["token"]
         for body in ("private "+"文"*5000, "private "+reader):
             msg = self.client.post(f"/api/rooms/{rid}/messages", json={
@@ -1784,7 +1938,7 @@ class Room413AppTests(unittest.TestCase):
         from tmux_web import bot_home
         ident = "a"*24
         self.tmux.panes[1]["bot_chat"] = ident+"/chat1"
-        rid = self.make_room(members=["%5"])
+        rid = self.legacy_bot_room(members=["%5"])
         url = "/api/hosts/localhost/bots/"+ident
         path = "/api/rooms/"+rid
         self.issue(rid, "%5", ["read"])
@@ -1801,7 +1955,7 @@ class Room413AppTests(unittest.TestCase):
         from tmux_web import agent_catalog, bot_home
         ident = 'a' * 24
         self.tmux.panes[1]["bot_chat"] = ident+"/chat1"
-        rid = self.make_room(members=["%5"])
+        rid = self.legacy_bot_room(members=["%5"])
         path = "/api/rooms/"+rid
         def peer():
             return next(m for m in self.client.get(path).json()["members"] if m["member_ref"]=="%5")
@@ -1821,7 +1975,7 @@ class Room413AppTests(unittest.TestCase):
             raise RuntimeError("this session has no messages yet")
         self.tmux.transcript = fresh
         self.tmux.panes[1]["bot_chat"] = "team/new"
-        rid = self.make_room(members=["%5"])
+        rid = self.legacy_bot_room(members=["%5"])
         path = f"/api/rooms/{rid}"
         def peer():
             members = self.client.get(path).json()["members"]

@@ -245,18 +245,19 @@
               <div id="room-default-editor"></div>
               <small>首次加入自动授权读取和发言，观察员只读。保留已有授权。</small>
             </div>
-            <h4>添加成员</h4>
-            <input type="search" id="room-candidate-search" placeholder="搜索窗格 / Bot Chat"
-              aria-label="搜索可添加的成员" autocomplete="off">
+            <h4><label for="room-candidate-search">添加成员</label></h4>
+            <small id="room-bot-note">Bot 使用本房间专属 Chat，共用配置和记忆。普通窗格沿用当前对话。</small>
+            <input type="search" id="room-candidate-search" placeholder="搜索窗格或 Bot"
+              aria-describedby="room-bot-note" autocomplete="off">
             <div id="room-candidates"></div>
-            <h4>新建角色</h4>
-            <form id="room-harness-form">
-              <label>主机<select id="room-harness-host"></select></label>
-              <label>Harness<select id="room-harness-agent"></select></label>
-              <label>名称（可选）<input id="room-harness-name" maxlength="80" autocomplete="off"></label>
-              <label>工作目录（可选）<input id="room-harness-path" autocomplete="off" spellcheck="false"></label>
-              <label>绑定 Bot（可选）<select id="room-harness-bot"><option value="">不绑定</option></select></label>
-              <label>房间权限<select id="room-harness-role">
+            <h4 id="room-harness-heading">新建角色</h4>
+            <form id="room-harness-form" aria-labelledby="room-harness-heading">
+              <label for="room-harness-host">主机<select id="room-harness-host"></select></label>
+              <label for="room-harness-agent">Harness<select id="room-harness-agent"></select></label>
+              <label for="room-harness-name">名称（可选）<input id="room-harness-name" maxlength="80" autocomplete="off"></label>
+              <label for="room-harness-path">工作目录（可选）<input id="room-harness-path" autocomplete="off" spellcheck="false"></label>
+              <label for="room-harness-bot">Bot 专属 Chat（可选）<select id="room-harness-bot"><option value="">不绑定</option></select></label>
+              <label for="room-harness-role">房间权限<select id="room-harness-role">
                 <option value="member">成员</option>
                 <option value="coordinator">协调员</option>
                 <option value="observer">观察员</option></select></label>
@@ -918,7 +919,7 @@
     if (!open) return;
     el('room-member-count').textContent = '（' + open.members.length + '）';
     const signature = JSON.stringify([capabilities(), open.members.map(m =>
-      [m.member_ref, m.display_name, m.kind, m.role, m.state, m.provider, m.avatar, m.has_read_grant])]);
+      [m.member_ref, m.display_name, m.kind, m.role, m.state, m.provider, m.avatar, m.has_read_grant, m.bot_host, m.bot_id, m.dedicated_chat])]);
     if (signature !== memberSignature) {
       memberSignature = signature;
       const choices = open.members.filter(m => m.kind === 'pane' && !m.observer && m.role !== 'observer' && m.state === 'joined');
@@ -973,6 +974,7 @@
         row.querySelector('strong').textContent = member.display_name || member.member_ref;
         row.querySelector('small').textContent =
           [member.provider && harnessName(member.provider), member.kind === 'human' ? '房主' : member.role, member.kind !== 'human' && member.member_ref,
+           member.dedicated_chat ? '房间专属' : member.bot_id ? '旧会话' : '',
            member.has_read_grant === false ? '未授权读取' : ''].filter(Boolean).join(' · ');
         const caps = capabilities();
         const isHuman = ['user', 'human'].includes(
@@ -1298,12 +1300,10 @@
   el('room-settings-toggle').onclick = () =>
     setSide(side.dataset.view === 'settings' ? null : 'settings');
 
-  // Member candidates (Phase 1): live harness panes only,
-  // Bot chats included — they are panes, so their target is
-  // the pane id. External bots and muse/dsh chats
-  // (chat_sessions) are deferred server-side and never listed.
+  // A Bot pane identifies the profile, never the chat to wake.
   function candidates() {
-    const rows = [], seen = new Set();
+    const rows = [], seen = new Set(), profiles = new Map();
+    const joined = new Set(open.members.filter(m => m.bot_id).map(m => m.bot_host + '/' + m.bot_id));
     for (const host of window.TmuxSidebar?.hosts || []) {
       if (host.kind === 'chat' || String(host.id).startsWith('muse') ||
           String(host.id).startsWith('workbuddy-account:') || host.id === 'dsh-gateway')
@@ -1316,13 +1316,21 @@
         seen.add(pane.id);
         const name = pane.custom_name || pane.title || pane.window_name || pane.id;
         const harness = harnessName(pane.provider || pane.agent || pane.command);
-        const sub = [host.name || host.id,
-          pane.number ? '#' + pane.number : '',
-          pane.bot_chat ? 'Bot Chat' : '']
-          .filter(Boolean).join(' · ');
-        rows.push({target: pane.id, name, sub, harness,
-          hay: [name, sub, harness, pane.id, pane.session, pane.target, pane.bot_chat]
-            .filter(Boolean).join(' ').toLowerCase()});
+        const botId = String(pane.bot_chat || '').split('/')[0];
+        const key = (host.id || 'localhost') + '/' + botId;
+        if (botId && joined.has(key)) continue;
+        const sub = [host.name || host.id, pane.number ? '#' + pane.number : '',
+          botId ? 'Bot · 房间专属' : ''].filter(Boolean).join(' · ');
+        const botName = pane.bot_name || (botId && window.TmuxBotSidebar?.cachedName?.(host.id, pane.bot_chat));
+        const hay = [name, sub, harness, pane.id, pane.session, pane.target, pane.bot_chat, botName]
+          .filter(Boolean).join(' ').toLowerCase();
+        if (botId && profiles.has(key)) {
+          profiles.get(key).hay += ' ' + hay;
+          continue;
+        }
+        const row = {target: pane.id, botId, name: botName || name, sub, harness, hay};
+        if (botId) profiles.set(key, row);
+        rows.push(row);
       }
     }
     return rows;
@@ -1337,7 +1345,7 @@
       .filter(row => terms.every(term =>
         window.TmuxSearch ? window.TmuxSearch.matches(row.hay, term) : row.hay.includes(term)))
       .slice(0, 40);
-    const signature = JSON.stringify([query, rows.map(r => [r.target,r.harness,r.name,r.sub]), [...memberRefs]]);
+    const signature = JSON.stringify([query, rows.map(r => [r.target,r.botId,r.harness,r.name,r.sub]), [...memberRefs]]);
     if (signature === candidateSignature) return;
     candidateSignature = signature;
     const box = el('room-candidates');
@@ -1442,20 +1450,21 @@
   }
   async function addMember(row) {
     const room = open;
-    if (!room) return;
+    if (!room || room.adding) return;
+    room.adding = true;
     const note = el('room-members-status');
     note.textContent = '正在添加 ' + row.name + '…';
     try {
-      const data = await api(roomPath('/members', room), {target: row.target, ...joinPrompt()});
+      const data = await api(roomPath('/members', room), {target: row.target, expected_bot_id: row.botId, ...joinPrompt()});
       if (open !== room) return;
       await loadDetail();
       if (open !== room) return;
       if (data.setup) loadGrants();
-      note.textContent = '已添加 ' + row.name + joinedStatus(data);
+      note.textContent = (data.dedicated_chat ? '已加入房间专属 Chat ' : '已添加 ') + (data.member?.display_name || row.name) + joinedStatus(data);
       pullMessages();
     } catch (error) {
       if (open === room) note.textContent = '添加失败：' + error.message;
-    }
+    } finally { room.adding = false; }
   }
   async function removeMember(member) {
     const room = open;
@@ -1657,17 +1666,28 @@
     catch (error) { data = {error:error.message}; }
     if (revision !== catalogRequest || (el('room-harness-host').value || 'localhost') !== host) return;
     const agents = data.agents || [];
-    agentPicker.replaceChildren(...(agents.length
-      ? agents.map(a => new Option(a.label || a.name, a.name))
-      : [new Option(data.error || '这台主机没检测到 harness', '')]));
-    agentPicker.disabled = !agents.length;
-    el('room-harness-submit').disabled = !agents.length;
     botPicker.replaceChildren(new Option('不绑定', ''),
       ...(data.bots || []).map(bot => new Option(
         (bot.name || bot.id) + ' · ' + bot.agent, bot.id || bot.name)));
-    if (agents.some(a => a.name === selected)) agentPicker.value = selected;
     if ([...botPicker.options].some(option => option.value === bot)) botPicker.value = bot;
     botPicker.disabled = false;
+    function syncProfile() {
+      const profile = (data.bots || []).find(b => (b.id || b.name) === botPicker.value);
+      const chosen = profile?.agent || selected || agents[0]?.name;
+      if (profile) {
+        agentPicker.replaceChildren(new Option(harnessName(chosen), chosen));
+      } else if (agents.length) {
+        agentPicker.replaceChildren(...agents.map(a => new Option(a.label || a.name, a.name)));
+        if (agents.some(a => a.name === chosen)) agentPicker.value = chosen;
+      } else {
+        agentPicker.replaceChildren(new Option(data.error || '这台主机没检测到 harness', ''));
+      }
+      agentPicker.disabled = !!profile || !agents.length;
+      el('room-harness-path').disabled = !!profile;
+      el('room-harness-submit').disabled = !agentPicker.value;
+    }
+    botPicker.onchange = syncProfile;
+    syncProfile();
   }
   el('room-harness-host').onchange = loadAgents;
   el('room-harness-form').onsubmit = async event => {
@@ -1686,7 +1706,7 @@
       const path = el('room-harness-path').value.trim();
       const botId = el('room-harness-bot').value;
       if (name) fields.name = name;
-      if (path) fields.path = path;
+      if (path && !botId) fields.path = path;
       if (botId) fields.bot_id = botId;
       // One idempotency key per intent: a retry with the same fields
       // reuses it; changing fields mints a new intent.
@@ -1701,7 +1721,7 @@
       await loadDetail();
       if (open !== room) return;
       if (data.setup) loadGrants();
-      note.textContent = 'harness 已新建并加入聊天室' + joinedStatus(data);
+      note.textContent = (data.dedicated_chat ? '已加入房间专属 Chat' : 'harness 已新建并加入聊天室') + joinedStatus(data);
       pullMessages();
     } catch (error) {
       if (open === room) note.textContent = '新建失败：' + error.message;

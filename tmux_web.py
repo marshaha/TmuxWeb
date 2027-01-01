@@ -2358,6 +2358,7 @@ class RoomMemberRequest(RoomRequest):
 
 
 class RoomJoinRequest(RoomMemberRequest):
+    expected_bot_id: str | None = Field(default=None, max_length=24)
     role_prompt: str = Field(default="", max_length=800)
 
 
@@ -5007,8 +5008,13 @@ def create_app(
                         "native_form": native_form_access(pane_provider(pane), host_id == "localhost", pane.get("pane_pid"))
                         if can_read_form else "view"},
                 })
-                if host_id == "localhost" and pane.get("bot_chat"):
+                if pane.get("bot_chat"):
+                    # Keep downstream Bot identity visible so a parent
+                    # cannot mistake its private chat for an ordinary pane.
                     found[-1]["bot_chat"] = pane["bot_chat"]
+                    if (host_id == "localhost" and "admin" in grants["scopes"]
+                            and policy.get("admin") and grants.get("panes", "all") == "all"):
+                        found[-1]["pane_pid"] = pane.get("pane_pid")
                 if script_report(pane.get("script_signal"), pane.get("pane_pid")):
                     found[-1].update(script_signal=pane["script_signal"], turn_owner=str(pane["pane_pid"]))
                 turn = turns.get(pane_id)
@@ -8590,7 +8596,12 @@ def create_app(
                     child = await asyncio.to_thread(transport.client.harness_session, args, raw)
                 elif bot_request:
                     raw_anchor = transport.raw_pane(window_anchor) if window_anchor else ""
-                    child = await asyncio.to_thread(transport.client.bot_chat, args, raw_anchor)
+                    try:
+                        child = await asyncio.to_thread(transport.client.bot_chat, args, raw_anchor)
+                    finally:
+                        # Joining via a profile just primed the old inventory.
+                        # Even an interrupted POST may have created the chat.
+                        federation.FedTransport._panes_shared.pop(host_id, None)
                 else:
                     child = await asyncio.to_thread(transport.new_window, window_anchor, args)
             except federation.FederationAccessError as exc:
@@ -14054,7 +14065,7 @@ def create_app(
             raise HTTPException(exc.status, exc.detail) from exc
 
     def room_descriptor_sync(target: str,
-                             with_conversation: bool = False) -> dict:
+                             with_conversation: bool = False, *, skip_bot_history=False) -> dict:
         """Resolve a member target (#N/%N/host~%N/child#N) to the canonical
         roster descriptor with a binding snapshot.  ext:/muse:/dsh: targets
         are deferred in phase 1 and refused explicitly.
@@ -14089,7 +14100,7 @@ def create_app(
                    "path": pane.get("path") or ""}
         if pane.get("bot_chat"):
             binding["bot_chat"] = str(pane["bot_chat"])
-        if with_conversation:
+        if with_conversation and not (skip_bot_history and binding.get("bot_chat")):
             try:
                 data = transport.transcript(actual, 1, pane=pane)
                 conversation = str(data.get("session_id") or "")
@@ -14102,9 +14113,9 @@ def create_app(
                 "binding": binding}
 
     async def room_descriptor(target: str,
-                              with_conversation: bool = False) -> dict:
+                              with_conversation: bool = False, *, skip_bot_history=False) -> dict:
         return await asyncio.to_thread(
-            room_descriptor_sync, target, with_conversation)
+            room_descriptor_sync, target, with_conversation, skip_bot_history=skip_bot_history)
 
     async def room_grant_from_header(request: Request):
         """twroom_ grant from X-Tmuxweb-Room-Grant, or None when absent.
@@ -14187,7 +14198,7 @@ def create_app(
         return hashlib.sha256(json.dumps(
             data, sort_keys=True, default=str).encode()).hexdigest()
 
-    async def reconcile_created_session(host_id: str, name: str):
+    async def reconcile_created_session(host_id: str, name: str, *, bot_chat=""):
         """Find a session a reserved/uncertain creation may have landed.
 
         Returns a create_session-shaped result, or None when the
@@ -14211,7 +14222,12 @@ def create_app(
                 503, f"cannot reconcile creation on {host_id}: {exc}") from exc
         fresh = []
         for pane in panes:
-            if pane.get("session") != name:
+            # All sibling Bot chats can share one tmux session. A title
+            # or session-name match is never proof of Bot chat identity.
+            if bot_chat:
+                if pane.get("bot_chat") != bot_chat or "~" in str(pane.get("pane_id") or ""):
+                    continue
+            elif pane.get("session") != name:
                 continue
             metadata = pane_metadata(pane)
             if host_id != "localhost":
@@ -14221,6 +14237,10 @@ def create_app(
             fresh.append(metadata)
         if not fresh:
             return None
+        if bot_chat:
+            if len(fresh) != 1:
+                raise HTTPException(409, "同一聊天室 Chat 存在多个窗格，请核对")
+            name = fresh[0]["session"]
         numbers = await asyncio.to_thread(
             home.ensure_numbers, [pane["id"] for pane in fresh])
         for pane in fresh:
@@ -14272,31 +14292,69 @@ def create_app(
             payload = payload.model_copy(update={
                 "inherit_skills": False, "inherit_mcp": False})
         async with room_create_lock:
-            agent = ""
+            agent, token = "", ""
+            profile = payload.bot_id or (bot_home.profile_id(payload.bot_name) if payload.bot_name else "")
+            seat = None
             if scoped:
-                agent = await validate_room_creation(
+                if payload.chat_id:
+                    raise HTTPException(422, "聊天室分配独立 Chat，不能指定已有 Chat")
+                if profile:
+                    seat = await room_op(room_store.bot_chat, room_id, payload.host, profile)
+                quota_key = seat["request_key"] if seat and seat["scope"] == scope else key
+                agent, profile_name = await validate_room_creation(
                     payload, grant, room_id,
-                    exclude_scope_key=scope + "\x1f" + key)
+                    exclude_scope_key=scope + "\x1f" + quota_key)
+            bot_info = {"room_bot_name": profile_name, "room_bot_agent": agent} if scoped and profile else {}
             fingerprint = session_fingerprint(payload)
             prior = await room_op(room_store.session_creation, scope, key)
             if prior is not None and prior["fingerprint"] != fingerprint:
                 raise HTTPException(
                     409, "idempotency_key was already used for a "
                          "different create_session request")
-            if prior is not None and prior["state"] == "created":
+            if scoped and profile:
+                if not seat and prior and prior["state"] != "failed":
+                    raise HTTPException(409, "旧请求没有独立 Chat 记录，请重新添加 Bot")
+                if not seat:
+                    seat = await room_op(room_store.bot_chat, room_id, payload.host, profile,
+                                         reserve=(scope, key))
+                payload = payload.model_copy(update={"chat_id": seat["chat_id"]})
+                token = profile + "/" + seat["chat_id"]
+                original = await room_op(room_store.session_creation, seat["scope"], seat["request_key"])
+                different_intent = (scope, key) != (seat["scope"], seat["request_key"])
+                recovering = different_intent and original and original["state"] in ("reserved", "uncertain")
+                if recovering or any(r and r["state"] == "created" for r in (prior, original)):
+                    found = await reconcile_created_session(payload.host, payload.name, bot_chat=token)
+                    if not found:
+                        if recovering:
+                            raise HTTPException(409, "独立 Chat 尚未确认创建，请重试原请求")
+                        raise HTTPException(409, "聊天室独立 Chat 已离线，请先恢复该 Chat")
+                    if recovering:
+                        await room_op(room_store.settle_session_creation,
+                                      seat["scope"], seat["request_key"], "created",
+                                      result=found, pane_ref=found["panes"][0]["id"])
+                    # A different client intent can reuse a live room chat,
+                    # but cannot debit quota again or replay an old pane ID.
+                    if not prior:
+                        await room_op(room_store.reserve_session_creation, scope, key, fingerprint,
+                                      name=payload.name, room_id=room_id,
+                                      grant_id=grant["grant_id"] if grant else "")
+                    await room_op(room_store.settle_session_creation, scope, key, "created",
+                                  result=found, pane_ref=found["panes"][0]["id"])
+                    return {**found, **bot_info, "duplicate": True, "idempotency_key": key}
+            elif prior is not None and prior["state"] == "created":
                 return {**prior["result"], "duplicate": True,
                         "idempotency_key": key}
             if prior is not None and prior["state"] in ("reserved",
                                                         "uncertain"):
                 found = await reconcile_created_session(
-                    payload.host, prior["name"] or payload.name)
+                    payload.host, prior["name"] or payload.name, bot_chat=token)
                 if found is not None:
                     panes = found.get("panes") or []
                     await room_op(
                         room_store.settle_session_creation, scope, key,
                         "created", result=found,
                         pane_ref=panes[0]["id"] if panes else "")
-                    return {**found, "duplicate": True,
+                    return {**found, **bot_info, "duplicate": True,
                             "idempotency_key": key}
                 if prior["state"] == "reserved" and \
                         time.time() - (prior["updated_at"]
@@ -14318,7 +14376,7 @@ def create_app(
                     "member_ref": grant["member_ref"] if grant
                     else room_mod.HUMAN["member_ref"],
                     "host": payload.host, "workspace": payload.path,
-                    "harness": agent}
+                    "harness": agent, "bot_id": profile}
             reservation = await room_op(
                 room_store.reserve_session_creation, scope, key,
                 fingerprint, name=payload.name,
@@ -14343,16 +14401,19 @@ def create_app(
                               scope, key, "uncertain")
                 raise
             panes = result.get("panes") or []
+            if token and (len(panes) != 1 or panes[0].get("bot_chat") != token):
+                await room_op(room_store.settle_session_creation, scope, key, "uncertain")
+                raise HTTPException(503, "无法核对新建的独立 Bot Chat，请用相同请求重试")
             await room_op(room_store.settle_session_creation, scope, key,
                           "created", result=result,
                           pane_ref=panes[0]["id"] if panes else "")
-            return {**result, "duplicate": False, "idempotency_key": key}
+            return {**result, **bot_info, "duplicate": False, "idempotency_key": key}
 
     async def validate_room_creation(payload, grant, room_id, *,
-                                     exclude_scope_key="") -> str:
+                                     exclude_scope_key="") -> tuple[str, str]:
         """Recheck grant/role/binding and validate the effective Bot,
-        host and workspace on the execution host.  Returns the
-        effective harness agent.  Runs before replay and execution."""
+        host and workspace on the execution host. Returns the
+        effective harness and Bot name.  Runs before replay and execution."""
         if grant is not None:
             actor = await room_grant_actor(grant)
             if "create_harness" not in grant["ops"]:
@@ -14467,14 +14528,31 @@ def create_app(
                 workspace_lexical=host_id != "localhost")
         except room_mod.RoomError as exc:
             raise HTTPException(exc.status, exc.detail) from exc
-        return agent
+        return agent, (str(bot.get("name") or "") if payload.bot_id else payload.bot_name)
+
+    def room_profile(target):
+        binding = target.get("binding") or {}
+        token = binding.get("bot_chat", "")
+        if not token:
+            return None
+        if target["member_ref"].count("~") > 1:
+            raise HTTPException(422, "请在 Bot 直属节点的聊天室添加该 Bot")
+        if not re.fullmatch(r"[a-f0-9]{24}/[a-f0-9]{24}", token):
+            raise HTTPException(409, "无法核对 Bot 身份，不能将私聊直接加入聊天室")
+        return binding.get("machine") or "localhost", token.split("/")[0]
+
+    async def room_bot_from_pane(room_id, target, role=None):
+        host, bot_id = room_profile(target)
+        return await room_create_harness(room_id, {
+            "host": host, "bot_id": bot_id, "role": role,
+            "idempotency_key": "join-" + hashlib.sha256(
+                f"{host}:{target['binding']['bot_chat']}".encode()).hexdigest()[:32]})
 
     async def room_create_harness(room_id: str, args: dict) -> dict:
         """Human-owner REST create-harness: create via the same
         create_session path (idempotency + room harness limits), then add
         the pane as a joined member.  Coordinators instead call
         create_session with their grant header, then room_invite."""
-        await room_op(room_store.assert_can_add, room_id, dict(room_mod.HUMAN))
         agent = str(args.get("agent") or "").strip()
         bot_name = str(args.get("bot_name") or "").strip()
         bot_id = str(args.get("bot_id") or "").strip()
@@ -14495,6 +14573,16 @@ def create_app(
             f"{bot_name}-chat-{generated_suffix}" if bot_name
             else f"room-{agent or 'bot'}-{generated_suffix}")
         host = resolve_mcp_host(str(args.get("host") or "localhost"))
+        profile = bot_id or (bot_home.profile_id(bot_name) if bot_name else "")
+        existing = None
+        if profile:
+            info = await room_op(room_store.owner_detail, room_id)
+            existing = next((m for m in info["members"]
+                             if m.get("bot_id") == profile and m.get("bot_host") == host), None)
+            if existing and not existing["dedicated_chat"]:
+                raise HTTPException(409, "此 Bot 仍使用旧会话，请先核对待投递消息并移除旧成员")
+        if not existing:
+            await room_op(room_store.assert_can_add, room_id, dict(room_mod.HUMAN))
         try:
             payload = SessionCreateRequest(
                 host=host, name=name, path=str(args.get("path") or ""),
@@ -14512,10 +14600,33 @@ def create_app(
         try:
             descriptor = await room_descriptor(pane["id"],
                                                with_conversation=True)
+            if profile:
+                # A new tmux window can briefly report its startup shell.
+                # Do not install a grant or bind that shell as the Bot.
+                for delay in ((0.15, 0.35, 0.7, 1.2) if host == "localhost" else ()):
+                    if descriptor["binding"].get("provider") not in room_mod.SHELL_PROVIDERS:
+                        break
+                    await asyncio.sleep(delay)
+                    descriptor = await room_descriptor(pane["id"], with_conversation=True)
+                binding = descriptor["binding"]
+                if binding.get("provider") in room_mod.SHELL_PROVIDERS:
+                    raise HTTPException(409, "独立 Chat 正在启动，请稍后重新添加同一 Bot")
+                if (binding.get("provider") != result.get("room_bot_agent") or
+                        binding.get("bot_chat") != pane.get("bot_chat") or
+                        binding.get("machine") != host or not binding.get("pane_pid")):
+                    raise HTTPException(409, "独立 Chat 窗格身份已变化，请刷新")
+                if result.get("room_bot_name"):
+                    descriptor["display_name"] = f"{binding['handle']} {result['room_bot_name']}"
+                if existing:
+                    await room_op(room_store.verify_live, existing["binding"], binding)
+                    if existing["member_ref"] != descriptor["member_ref"]:
+                        raise HTTPException(409, "独立 Chat 已移动，请核对成员")
             if descriptor["binding"].get("provider") in room_mod.SHELL_PROVIDERS \
                     and agent:
                 descriptor["binding"]["provider"] = agent
         except HTTPException:
+            if profile:
+                raise
             handle = pane.get("handle") or (
                 f"#{pane['number']}" if pane.get("number") else pane["id"])
             descriptor = {"member_ref": pane["id"], "kind": "pane",
@@ -14531,7 +14642,7 @@ def create_app(
             added = await room_op(room_store.add_member, room_id,
                                   dict(room_mod.HUMAN), descriptor,
                                   state="joined",
-                                  role=str(args.get("role") or "member"))
+                                  role=existing["role"] if existing else str(args.get("role") or "member"))
         except HTTPException as exc:
             raise HTTPException(
                 exc.status_code,
@@ -14540,6 +14651,7 @@ def create_app(
         detail = await room_op(room_store.get_room, room_id, room_mod.HUMAN)
         await room_join_project(detail["room"]["project_name"], [descriptor])
         return {"member": room_public(added["member"]),
+                **({"dedicated_chat": True} if profile else {}),
                 "pane": {"id": pane["id"], "number": pane.get("number"),
                          "handle": pane.get("handle") or descriptor["binding"].get("handle")},
                 "duplicate": bool(result.get("duplicate")),
@@ -14634,8 +14746,10 @@ def create_app(
         if name == "list_rooms":
             return room_public(await room_op(room_store.list_rooms, actor))
         if name == "create_room":
-            members = [await room_descriptor(target, with_conversation=True)
+            members = [await room_descriptor(target, with_conversation=True, skip_bot_history=True)
                        for target in args.get("members") or ()]
+            if room_profile(actor) or any(room_profile(m) for m in members):
+                raise HTTPException(403, "Bot 必须使用新房间专属 Chat，请由房主创建聊天室后添加 Bot")
             project = (project_name(args.get("project_name"))
                        if str(args.get("project_name") or "").strip() else "")
             if project and actor["member_ref"] != room_mod.HUMAN["member_ref"]:
@@ -14686,7 +14800,14 @@ def create_app(
             return room_public(result)
         elif name == "room_invite":
             target = await room_descriptor(str(args.get("target") or ""),
-                                           with_conversation=True)
+                                           with_conversation=True, skip_bot_history=True)
+            if profile := room_profile(target):
+                seat = await room_op(room_store.bot_chat, room_id, *profile)
+                if not seat or target["binding"]["bot_chat"] != profile[1] + "/" + seat["chat_id"]:
+                    raise HTTPException(403, "不能邀请私聊。请先用 create_session 和 bot_id 创建本房间专属 Chat")
+                live = await room_descriptor(target["member_ref"], with_conversation=True)
+                await room_op(room_store.verify_live, target["binding"], live["binding"])
+                target = live
             result = await room_op(room_store.add_member, room_id, actor, target,
                                    state="invited",
                                    role=args.get("role") or None)
@@ -14969,14 +15090,30 @@ def create_app(
     @app.post("/api/rooms")
     async def create_room_route(request: Request, payload: RoomCreateRequest):
         require_room_owner(request)
-        members = [await room_descriptor(target, with_conversation=True)
-                   for target in payload.members]
+        members, bots = [], {}
+        for target in payload.members:
+            item = await room_descriptor(target, with_conversation=True, skip_bot_history=True)
+            if profile := room_profile(item):
+                bots.setdefault(profile, item)
+            else:
+                members.append(item)
         project = project_name(payload.project_name) if payload.project_name.strip() else ""
         result = await room_op(
             room_store.create_room, dict(room_mod.HUMAN), payload.name,
             payload.topic, members, project, settings=payload.settings,
             member_state="joined")
         await room_join_project(project, members)
+        if bots:
+            rid = result["room"]["id"]
+            errors = []
+            for target in bots.values():
+                try:
+                    await room_bot_from_pane(rid, target)
+                except HTTPException as exc:
+                    errors.append({"target": target["member_ref"], "error": str(exc.detail)})
+            result = await room_op(room_store.owner_detail, rid)
+            if errors:
+                result["member_errors"] = errors
         room_dispatcher.notify()
         return room_public(result)
 
@@ -15004,10 +15141,16 @@ def create_app(
     async def add_room_member_route(request: Request, room_id: str,
                                     payload: RoomJoinRequest):
         require_room_owner(request)
-        target = await room_descriptor(payload.target, with_conversation=True)
-        result = await room_op(room_store.add_member, room_id,
-                               dict(room_mod.HUMAN), target, state="joined",
-                               role=payload.role)
+        target = await room_descriptor(payload.target, with_conversation=True, skip_bot_history=True)
+        profile = room_profile(target)
+        if payload.expected_bot_id is not None and payload.expected_bot_id != (profile[1] if profile else ""):
+            raise HTTPException(409, "所选窗格所属 Bot 已变化，请刷新后重试")
+        if profile:
+            result = await room_bot_from_pane(room_id, target, payload.role)
+        else:
+            result = await room_op(room_store.add_member, room_id,
+                                   dict(room_mod.HUMAN), target, state="joined",
+                                   role=payload.role)
         await onboard_joined_member(request, room_id, result, payload.role_prompt)
         room_dispatcher.notify()
         return room_public(result)

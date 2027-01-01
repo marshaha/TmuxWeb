@@ -143,7 +143,9 @@ def main():
                     if path == "/api/hosts":
                         return r.fulfill(json={"hosts": [{"id": "localhost", "name": "Studio",
                             "panes": [pane, dict(pane, id="%9", number=9, title="评审会话",
-                                                 bot_chat="", session="review")],
+                                                 bot_chat="", session="review"),
+                                      dict(pane, id="%61", number=61, title="分析甲", bot_chat="analyst/a"),
+                                      dict(pane, id="%62", number=62, title="分析乙", bot_chat="analyst/b")],
                             "chat_sessions": [
                                 {"id": "muse:chat1", "title": "Muse 对话候选"},
                                 {"id": "dsh:chat1", "title": "DSH 对话候选"}]}]})
@@ -562,6 +564,14 @@ def main():
                     # reuses the same idempotency key per intent.
                     expect(page.locator("#room-harness-agent option")).to_have_count(2)
                     expect(page.locator("#room-harness-bot option")).to_have_count(2)
+                    for query in ("分析", "分析乙", "#62"):
+                        page.locator("#room-candidate-search").fill(query)
+                        expect(page.locator(".room-candidate")).to_have_count(1)
+                        expect(page.locator(".room-candidate")).to_contain_text("房间专属")
+                    page.locator("#room-harness-bot").select_option(index=1)
+                    expect(page.locator("#room-harness-agent")).to_have_value("hermes")
+                    expect(page.locator("#room-harness-agent")).to_be_disabled()
+                    expect(page.locator("#room-harness-path")).to_be_disabled()
                     state["deletedBot"] = True
                     page.evaluate("""() => dispatchEvent(new CustomEvent('tmuxweb:bot-deleted',
                         {detail:{host:'localhost'}}))""")
