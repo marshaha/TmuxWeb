@@ -98,6 +98,8 @@ def main():
                 group = "channels" if kind=="public" else "groups"
                 url = panel.locator("[data-create-link]").get_attribute("href")
                 assert url.startswith("https://api.slack.com/apps?new_app=1&manifest_json=")
+                command = ".venv/bin/python -m tmuxweb.slack_bridge dot --origin https://tmuxweb.test"
+                assert copy("cli") == command + (" --public" if kind=="public" else "") + " --apply"
                 initial = json.loads(parse_qs(urlsplit(url).query)["manifest_json"][0])
                 assert initial == json.loads(copy("initial"))
                 assert initial["oauth_config"] == {"scopes":{"bot":["chat:write",group+":history"]}}
@@ -131,6 +133,7 @@ def main():
                 panel.locator("#ts-slack-"+k).fill(v)
             save.click()
             expect(panel.locator("[data-auth]")).to_have_text("已验证")
+            expect(panel.locator("[data-cli]")).to_be_hidden()
             expect(panel.locator("[data-callback]")).to_have_text("待验证")
             state["callback_at"] = 456
             panel.locator("[data-events] [data-action=refresh]").click()

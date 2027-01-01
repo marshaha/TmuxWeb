@@ -10,7 +10,7 @@ import time
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException, Request
 
-from tmuxweb import bot_mailbox
+from tmuxweb import bot_mailbox, slack_setup
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ext_slack(
@@ -91,6 +91,7 @@ class Slack:
         self.box, self.cipher = mailbox, cipher
         self.db, self.lock = mailbox.db, mailbox.lock
         self.flushing = asyncio.Lock()
+        self.pending = slack_setup.Pending()
         with self.lock:
             self.db.executescript(SCHEMA)
             # Additive migration. Existing encrypted bindings and threads stay live.
@@ -133,7 +134,7 @@ class Slack:
             return dict(cfg, enabled=True, recent=[dict(r) for r in rows],
                         probe=dict(probe) if probe else None)
 
-    def configure(self, bot, revision, new=None, channel_type=""):
+    def configure(self, bot, revision, new=None, channel_type="", callback_at=0):
         name = bot["name"]
         with self.lock, self.db:
             current = self.db.execute("SELECT created, webhook_url FROM ext_bots WHERE name=?", (name,)).fetchone()
@@ -154,8 +155,8 @@ class Slack:
                 self.db.execute("DELETE FROM ext_slack WHERE bot=?", (name,))
             if new:
                 self.db.execute("""INSERT INTO ext_slack
-                    (bot,revision,credentials,team,channel,peer,own,authorized_at,channel_type)
-                    VALUES (?,?,?,?,?,?,?,?,?)""", (name, secrets.token_hex(12), *new, time.time(), channel_type))
+                    (bot,revision,credentials,team,channel,peer,own,authorized_at,channel_type,callback_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""", (name, secrets.token_hex(12), *new, time.time(), channel_type, callback_at))
 
     def offer(self, ident, name, chat_id, *, probe=False):
         """Reserve before any poll can see the message, inside Mailbox.add."""
@@ -258,6 +259,8 @@ class Slack:
                 raise HTTPException(404, "机器人不存在")
             return bot
 
+        self.pending.install(app, path, self, owner, body, decode)
+
         @app.get(path)
         def settings(name: str, request: Request):
             bot = owner(request, name)
@@ -269,6 +272,7 @@ class Slack:
             if bot["webhook_url"]:
                 raise HTTPException(409, "已有 Webhook，不能同时启用 Slack")
             data = decode(await body(request))
+            ticket = data.pop("setup_ticket", None)
             channel_type = data.pop("channel_type", "")
             if channel_type not in ("", "private", "public"):
                 raise HTTPException(422, "请选择私密或公开频道")
@@ -282,6 +286,9 @@ class Slack:
                     and re.fullmatch(r"xoxb-[\w.-]{10,500}", token, re.ASCII)
                     and re.fullmatch(r"[!-~]{16,128}", secret)):
                 raise HTTPException(422, "请检查频道 ID、成员 ID、Bot Token 和 Signing Secret")
+            job = self.pending.require(name, bot, ticket) if ticket is not None else None
+            if job and (not job.consumed or data["revision"] or job.kind != channel_type or job.secret != secret):
+                raise HTTPException(409, "Installation does not match")
             try:
                 auth = await call("auth.test", token, {})
             except SlackError as exc:
@@ -289,7 +296,12 @@ class Slack:
             if not auth.get("team_id") or not auth.get("user_id") or auth["user_id"] == peer:
                 raise HTTPException(422, "请选择同一工作区内的另一个成员或 Bot")
             encrypted = self.cipher.encrypt(json.dumps(dict(token=token, secret=secret)).encode()).decode()
-            self.configure(bot, data["revision"], (encrypted, auth["team_id"], channel, peer, auth["user_id"]), channel_type)
+            if job:
+                self.pending.require(name, bot, ticket)
+            self.configure(bot, data["revision"], (encrypted, auth["team_id"], channel, peer, auth["user_id"]),
+                           channel_type, job.callback_at if job else 0)
+            if job:
+                self.pending.drop(name, job)
             signal(name)
             return self.view(name)
 
@@ -314,20 +326,26 @@ class Slack:
         @app.post(path + "/events")
         async def events(name: str, request: Request):
             cfg = self.get(name)
+            pending = self.pending.current(name, self.box.get(name)) if not cfg and name in self.pending.jobs else None
             ts = request.headers.get("x-slack-request-timestamp", "")
             sig = request.headers.get("x-slack-signature", "")
-            if (not cfg or not re.fullmatch("[0-9]{10}", ts) or abs(time.time()-int(ts)) > 300
+            if (not (cfg or (pending and pending.secret)) or not re.fullmatch("[0-9]{10}", ts) or abs(time.time()-int(ts)) > 300
                     or not re.fullmatch("v0=[0-9a-f]{64}", sig)):
                 raise HTTPException(403, "Invalid Slack event")
             raw = await body(request)
             try:
-                secret = self.keys(cfg)["secret"]
+                secret = self.keys(cfg)["secret"] if cfg else pending.secret
             except SlackError:
                 raise HTTPException(503, "Slack credentials unavailable") from None
             expected = hmac.new(secret.encode(), b"v0:" + ts.encode() + b":" + raw, hashlib.sha256)
             if not hmac.compare_digest("v0=" + expected.hexdigest(), sig):
                 raise HTTPException(403, "Invalid Slack signature")
             data = decode(raw)
+            if pending:
+                if data.get("type") != "url_verification" or not isinstance(data.get("challenge"), str):
+                    raise HTTPException(403, "Slack connection not active")
+                pending.callback_at = time.time()
+                return {"challenge": data["challenge"]}
             if data.get("type") == "url_verification" and isinstance(data.get("challenge"), str):
                 with self.lock, self.db:
                     self.db.execute("UPDATE ext_slack SET callback_at=? WHERE bot=? AND revision=?",

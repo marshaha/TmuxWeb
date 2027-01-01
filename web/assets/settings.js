@@ -2015,8 +2015,12 @@
             </select>
           </label>
           <p class="ts-hint" data-scopes></p>
+          <div data-cli>
+            <button type="button" class="ts-btn primary" data-copy-slack="cli">复制服务器创建命令</button>
+            <p class="ts-hint">在本机 TmuxWeb 项目目录运行。需 Slack 应用配置令牌和安装授权。粘贴目标成员的一条频道消息链接即可识别频道和成员 ID。命令不含密钥。</p>
+          </div>
           <div class="ts-btns">
-            <a data-create-link class="ts-btn primary" target="_blank" rel="noopener noreferrer">创建 Slack Bridge ↗</a>
+            <a data-create-link class="ts-btn" target="_blank" rel="noopener noreferrer">创建 Slack Bridge ↗</a>
             <button type="button" class="ts-btn" data-copy-slack="initial">复制初始 Manifest</button>
           </div>
           <p class="ts-hint">在 Slack 选择工作区，检查权限并创建。若未预填，选 From a manifest 并粘贴初始配置。点 Install to Workspace，完成授权后邀请桥接应用和目标成员加入频道。</p>
@@ -2078,6 +2082,12 @@
       find('[data-scopes]').textContent = '只申请 '+manifests.initial.oauth_config.scopes.bot.join('、')+
         '。更改选择仅更新清单，已安装应用需在 Slack 同步修改。';
       find('[data-create-link]').href = manifests.create;
+      // Shell arguments come only from the canonical ID and a restricted HTTPS origin.
+      const compatible = /^[a-z][a-z0-9-]{1,23}$/.test(name) &&
+        /^https:\/\/[a-z0-9.-]+(:[0-9]+)?$/.test(location.origin);
+      find('[data-cli]').hidden = !compatible || !!revision;
+      manifests.cli = compatible && !revision ? '.venv/bin/python -m tmuxweb.slack_bridge '+name+
+        ' --origin '+location.origin+(field('kind').value === 'public' ? ' --public' : '')+' --apply' : '';
       find('[data-copy-slack=event]').textContent = '复制 '+manifests.event;
       field('url').value = callback;
       field('manual').parentElement.hidden = true;
@@ -2090,7 +2100,7 @@
     };
     for (const b of panel.querySelectorAll('[data-copy-slack]')) b.onclick = async () => {
       const copy = {initial:JSON.stringify(manifests.initial,null,2),complete:JSON.stringify(manifests.complete,null,2),
-        url:callback,event:manifests.event}[b.dataset.copySlack];
+        url:callback,event:manifests.event,cli:manifests.cli}[b.dataset.copySlack];
       if (!copy || steps.hidden) return;
       field('manual').parentElement.hidden = true;
       try {

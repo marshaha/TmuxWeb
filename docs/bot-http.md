@@ -160,6 +160,25 @@
 
 以已有的 `ext:dot` 为例。用宿主密码从 Slack 可访问的 **HTTPS 地址** 打开 TmuxWeb，进入「设置 → 外部机器人 → dot → Slack 通信」。回调取当前站点的源地址，不会带上页面查询参数或片段。若已有通用 Webhook，请保留现有通路或另建独立机器人，向导不会自动替换。
 
+### 推荐方式 · 服务器 CLI 自动创建
+
+在「创建并安装应用」选择频道类型，点「复制服务器创建命令」，到运行 TmuxWeb 的服务器项目根目录执行。已有 Slack 连接或 Webhook 时 CLI 会停止，不会覆盖。仅适用于有权为工作区创建和安装应用的管理员。没有配置令牌可走下方手动流程。
+
+```sh
+# 不访问网络，仅预览最终清单。将域名替换为实际公开 HTTPS 地址。
+.venv/bin/python -m tmuxweb.slack_bridge dot --origin https://tmuxweb.example.org
+# 创建独立应用，默认私密频道。公开频道加 --public。
+.venv/bin/python -m tmuxweb.slack_bridge dot --origin https://tmuxweb.example.org --apply
+```
+
+1. CLI 使用本机 `127.0.0.1` 的 TmuxWeb 登录接口，默认端口 `8787`，可用 `--port` 或 `TMUX_WEB_PORT` 指定。使用当前进程已有的 `TMUX_WEB_PASSWORD` 或按提示隐藏输入宿主密码。需单进程 TmuxWeb 支持本机登录；若只允许安全 Cookie，使用手动向导。
+2. 从 [Slack 应用列表](https://api.slack.com/apps) 下方为目标工作区生成短期 [App Configuration Access Token](https://docs.slack.dev/authentication/tokens/)，在终端隐藏提示处输入。该令牌管理权限较大，仅发送给 Slack，勿放到命令行、聊天或录屏中。CLI 调用 [apps.manifest.create](https://docs.slack.dev/reference/methods/apps.manifest.create/)，仅对本次新建的 App ID 调用 [apps.manifest.update](https://docs.slack.dev/reference/methods/apps.manifest.update/) 设置事件回调。不会给 Bot 增加管理权限。
+3. 在 15 分钟内用宿主账号打开 CLI 打印的安装链接，完成 [Slack OAuth 授权](https://docs.slack.dev/authentication/installing-with-oauth/)。使用同一浏览器并保留 Cookie。回调走现有站点，无需另开端口。代理应保留 Host、签名头和请求体，并关闭 OAuth 回调的查询串日志。CLI 自动换取 Bot Token，用户无需复制 Signing Secret 或 Bot Token。
+4. 邀请桥接应用和 Dot 加入同一个专用频道。按提示粘贴 Dot **顶层消息**的 Slack 链接。程序只解析频道和时间戳，调用 [conversations.history](https://docs.slack.dev/reference/methods/conversations.history/) 限一条，严格匹配发送者。也可在运行命令时同时传入 `--channel C… --peer U…` 跳过查询。核对工作区、频道和成员，输入 `yes` 才启用转发。到第 4 步发送合成测试。
+5. 本地安装状态临时保存在内存。服务重启、授权取消或超时后，先检查 Slack 应用列表。已创建的应用不会自动删除，若要沿用请按下方手动流程填写现有应用的信息，避免重复创建。Bot 间提及能否唤醒 Dot 仍需验证。
+
+### 手动方式
+
 ### 1. 创建 Slack Bridge
 
 每个外部机器人使用一个单独的桥接应用。选频道类型后点「创建 Slack Bridge」。浏览器将不含凭证和回调的初始 JSON 编码到 Slack 的 `manifest_json` 创建链接。如果 Slack 没有预填，请点「复制初始 Manifest」，到 [Slack 应用页](https://api.slack.com/apps) 选 **Create New App → From a manifest**，粘贴后核对权限。
