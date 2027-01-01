@@ -94,6 +94,12 @@ struct ExtBotDetailView: View {
             }
             Section {
                 NavigationLink {
+                    SlackBridgeView(api: api, botName: bot.name,
+                                    webhookUrl: bot.webhookUrl)
+                } label: {
+                    Label("Slack 通信", systemImage: "number")
+                }
+                NavigationLink {
                     BotRelayView(api: api, botName: bot.name)
                 } label: {
                     Label("Relay 权限", systemImage: "arrow.left.arrow.right")

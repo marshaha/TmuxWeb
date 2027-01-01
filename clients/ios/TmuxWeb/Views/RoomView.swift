@@ -315,6 +315,7 @@ struct RoomChatView: View {
     @State private var intentWatcher: Task<Void, Never>?
     @State private var showMembers = false
     @State private var membersFocusRef: String?
+    @State private var membersBriefRef: String?
     @State private var attachments: [RoomPendingAttachment] = []
     @State private var uploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var uploadGate = RoomLogic.UploadAttemptGate()
@@ -382,7 +383,18 @@ struct RoomChatView: View {
                         },
                         onAuthorize: { ref in
                             membersFocusRef = ref
+                            membersBriefRef = nil
                             showMembers = true
+                        },
+                        onAssignBrief: { ref in
+                            membersFocusRef = ref
+                            membersBriefRef = ref
+                            showMembers = true
+                        },
+                        onResolveSeq: { seq, ref, action in
+                            resolveDelivery(seq: seq,
+                                            memberRef: ref,
+                                            action: action)
                         },
                         onTranslate: { translateMessage($0) })
                         .equatable()
@@ -485,6 +497,7 @@ struct RoomChatView: View {
             RoomMembersView(api: api, room: room,
                             members: members,
                             focusRef: membersFocusRef,
+                            briefRef: membersBriefRef,
                             onOpenMemberChat: { ref in
                                 showMembers = false
                                 onOpenMemberChat?(ref)
@@ -703,20 +716,35 @@ struct RoomChatView: View {
     private func resolveDelivery(message: RoomMessage,
                                  memberRef: String,
                                  action: String) {
+        resolveDelivery(seq: message.seq,
+                        memberRef: memberRef, action: action)
+    }
+
+    /// Resolve one delivery by seq (the blocked-by row
+    /// resolves the OLD uncertain seq, not the queued
+    /// message that surfaced it).
+    private func resolveDelivery(seq: Int,
+                                 memberRef: String,
+                                 action: String) {
+        let scope = scopeKey
         Task {
             do {
                 try await api.resolveRoomDelivery(
-                    id: room.id, seq: message.seq,
+                    id: room.id, seq: seq,
                     memberRef: memberRef, action: action)
+                guard scope == scopeKey else { return }
                 error = nil
                 // Re-read the row by seq so its delivery
                 // state settles in place; the cursor is
-                // not dragged back.
+                // not dragged back. The queued rows behind
+                // it refresh through the unsettled poll.
                 if let page = try? await api.roomMessagesBySeqs(
-                    id: room.id, seqs: [message.seq]) {
+                    id: room.id, seqs: [seq]),
+                   scope == scopeKey {
                     apply(page, advance: false)
                 }
             } catch {
+                guard scope == scopeKey else { return }
                 self.error = "投递处理失败："
                     + error.localizedDescription
             }
@@ -1402,6 +1430,8 @@ private struct RoomRowsView: View, Equatable {
     var onResolve: (RoomMessage, String, String) -> Void
     var onOpenMemberChat: (String) -> Void
     var onAuthorize: (String) -> Void
+    var onAssignBrief: (String) -> Void
+    var onResolveSeq: (Int, String, String) -> Void
     var onTranslate: (RoomMessage) -> Void
 
     var body: some View {
@@ -1433,6 +1463,8 @@ private struct RoomRowsView: View, Equatable {
                     },
                     onOpenMemberChat: onOpenMemberChat,
                     onAuthorize: onAuthorize,
+                    onAssignBrief: onAssignBrief,
+                    onResolveSeq: onResolveSeq,
                     onTranslate: { onTranslate(message) })
                     .equatable()
                     .id(message.seq)
@@ -1472,6 +1504,8 @@ private struct RoomMessageRow: View, Equatable {
     var onResolve: (String, String) -> Void
     var onOpenMemberChat: (String) -> Void
     var onAuthorize: (String) -> Void
+    var onAssignBrief: (String) -> Void
+    var onResolveSeq: (Int, String, String) -> Void
     var onTranslate: () -> Void
 
     private var isOwn: Bool {
@@ -1488,13 +1522,22 @@ private struct RoomMessageRow: View, Equatable {
     var body: some View {
         Group {
             if message.isSystem {
-                Text(message.body)
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.twTertiaryFill, in: Capsule())
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 2) {
+                    Text(message.body)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.twTertiaryFill,
+                                    in: Capsule())
+                    // Role-setup turns carry deliveries;
+                    // plain system notices do not (Web).
+                    if message.setup == true {
+                        deliveryLine
+                    }
+                }
+                .frame(maxWidth: .infinity)
             } else if isOwn {
                 HStack {
                     Spacer(minLength: 48)
@@ -1642,7 +1685,10 @@ private struct RoomMessageRow: View, Equatable {
     /// submitted alone never does.
     @ViewBuilder
     private var deliveryLine: some View {
-        if message.deliveries.isEmpty, message.wake == false,
+        if message.isSystem, message.setup != true {
+            EmptyView()
+        } else if message.deliveries.isEmpty,
+                  message.wake == false,
            !message.isSystem {
             Text("仅记录 · 未唤醒").font(.caption2)
                 .foregroundStyle(.tertiary)
@@ -1661,6 +1707,26 @@ private struct RoomMessageRow: View, Equatable {
 
     @ViewBuilder
     private func blockerLine(_ delivery: RoomDelivery) -> some View {
+        if let blocked = RoomLogic.blockedSeq(delivery) {
+            // Queued behind an uncertain older delivery:
+            // expandable in place, retry/skip the old seq.
+            RoomBlockedDeliveryRow(
+                api: api, roomId: roomId, scopeKey: scopeKey,
+                memberRef: delivery.memberRef,
+                memberLabel: memberLabel(delivery.memberRef),
+                blockedSeq: blocked,
+                onResolve: { action in
+                    onResolveSeq(blocked, delivery.memberRef,
+                                 action)
+                })
+        } else {
+            blockerDetail(delivery)
+        }
+    }
+
+    @ViewBuilder
+    private func blockerDetail(_ delivery: RoomDelivery)
+        -> some View {
         let kind = RoomLogic.deliveryKind(delivery.state)
         let reason = RoomLogic.deliveryExplanation(delivery.error) ?? ""
         let member = members.first {
@@ -1674,6 +1740,14 @@ private struct RoomMessageRow: View, Equatable {
                     .font(.caption2).foregroundStyle(.orange)
                 HStack(spacing: 8) {
                     if member?.kind == "pane" {
+                        if message.setup != true,
+                           RoomLogic.waitingForNativeConversation(
+                               delivery) {
+                            Button("分配角色") {
+                                onAssignBrief(delivery.memberRef)
+                            }
+                            .font(.caption2)
+                        }
                         Button("打开 Chat") {
                             onOpenMemberChat(delivery.memberRef)
                         }
@@ -1715,7 +1789,11 @@ private struct RoomMessageRow: View, Equatable {
     private func blockerText(_ delivery: RoomDelivery,
                              member: RoomMember?,
                              reason: String) -> String {
-        var parts = [memberLabel(delivery.memberRef), reason]
+        let shown = RoomLogic.isKimiFirstConversation(
+            member: member, delivery: delivery)
+            ? "等待 Kimi 首次对话，可直接分配角色启动。"
+            : reason
+        var parts = [memberLabel(delivery.memberRef), shown]
         if member?.hasReadGrant == false,
            !(delivery.error ?? "").contains("room read grant") {
             parts.append("需授权读取")
@@ -2397,6 +2475,274 @@ private struct RoomComposerView: View {
     }
 }
 
+
+/// One queued delivery blocked behind an older uncertain
+/// seq (0.233, Web blockedDelivery): collapsed summary,
+/// expand to preview the old message (single bounded seq
+/// read, only on expand), then retry/skip that old row in
+/// place. State is retained while the row identity lasts;
+/// a stale fetch (scope/seq moved on) never lands.
+private struct RoomBlockedDeliveryRow: View {
+    let api: APIClient
+    let roomId: String
+    let scopeKey: String
+    let memberRef: String
+    let memberLabel: String
+    let blockedSeq: Int
+    var onResolve: (String) -> Void
+
+    @State private var expanded = false
+    @State private var loading = false
+    @State private var preview: String?
+    @State private var note: String?
+    @State private var busy = false
+    @State private var generation = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                expanded.toggle()
+                if expanded { loadPreview() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: expanded
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                    Text(memberLabel + " · 等待核对第 "
+                         + "\(blockedSeq) 条投递")
+                        .font(.caption2)
+                }
+                .foregroundStyle(.orange)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                memberLabel + "等待核对第\(blockedSeq)条投递")
+            if expanded {
+                if loading {
+                    Text("正在读取…").font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if let preview {
+                    Text(preview).font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    Text("未收到才重试。已收到或不再需要时可跳过。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Button("重试此条") { resolve("retry") }
+                            .font(.caption2)
+                            .disabled(busy)
+                        Button("跳过此条") { resolve("skip") }
+                            .font(.caption2)
+                            .disabled(busy)
+                    }
+                }
+                if let note {
+                    Text(note).font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onDisappear { generation += 1 }
+    }
+
+    private func loadPreview() {
+        guard preview == nil, !loading else { return }
+        loading = true
+        note = nil
+        generation += 1
+        let gen = generation
+        let scope = scopeKey
+        let seq = blockedSeq
+        let ref = memberRef
+        Task {
+            defer { if gen == generation { loading = false } }
+            do {
+                let page = try await api.roomMessagesBySeqs(
+                    id: roomId, seqs: [seq])
+                guard gen == generation, scope == scopeKey
+                else { return }
+                let old = page.messages.first { $0.seq == seq }
+                guard RoomLogic.blockedStillUncertain(
+                    old, memberRef: ref), let old else {
+                    note = "投递状态已变化，正在刷新"
+                    return
+                }
+                let time = RoomLogic.relativeLabel(
+                    old.createdAt,
+                    now: Date().timeIntervalSince1970)
+                preview = [time,
+                           RoomLogic.blockedPreview(old.body)]
+                    .compactMap { $0 }
+                    .joined(separator: " · ")
+            } catch {
+                guard gen == generation, scope == scopeKey
+                else { return }
+                note = "读取失败，请重新展开"
+                expanded = false
+            }
+        }
+    }
+
+    private func resolve(_ action: String) {
+        guard !busy else { return }
+        busy = true
+        onResolve(action)
+        note = action == "retry"
+            ? "已提交重试，队列将继续" : "已跳过，队列将继续"
+        // The parent re-reads the old seq and the unsettled
+        // poll clears this row; keep buttons disabled so a
+        // double tap cannot resolve twice.
+    }
+}
+
+
+/// Role-brief editor shared by join/create/member flows
+/// (0.235): preset picker + editable prompt (800 cap).
+/// The join/create sheets embed the fields; the member
+/// sheet below wraps them with the brief request.
+struct RoomBriefFields: View {
+    @Binding var autoBrief: Bool
+    @Binding var preset: String
+    @Binding var prompt: String
+    var showToggle = true
+
+    var body: some View {
+        if showToggle {
+            Toggle("加入时发送提示词和名册", isOn: $autoBrief)
+        }
+        if autoBrief || !showToggle {
+            Picker("角色模板", selection: $preset) {
+                ForEach(RoomLogic.briefPresets,
+                        id: \.name) { item in
+                    Text(item.name).tag(item.name)
+                }
+            }
+            .onChange(of: preset) { _, name in
+                if let item = RoomLogic.briefPresets.first(
+                    where: { $0.name == name }) {
+                    prompt = item.prompt
+                }
+            }
+            TextEditor(text: $prompt)
+                .frame(minHeight: 72)
+                .accessibilityLabel("角色提示词")
+                .onChange(of: prompt) { _, value in
+                    if value.count > 800 {
+                        prompt = String(value.prefix(800))
+                    }
+                }
+            Text("首次加入自动授权读取和发言，观察员只读。保留已有授权。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Assign a role to an existing joined member: brief +
+/// current roster, basic access installed when missing
+/// (Web editBrief). One client_msg_id per prompt intent.
+struct RoomBriefSheet: View {
+    let api: APIClient
+    let room: Room
+    let member: RoomMember
+    var onDone: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var preset = RoomLogic.briefPresets[0].name
+    @State private var prompt: String
+    @State private var busy = false
+    @State private var error: String?
+    @State private var intentPrompt = ""
+    @State private var intentId = ""
+
+    init(api: APIClient, room: Room, member: RoomMember,
+         onDone: @escaping () -> Void) {
+        self.api = api
+        self.room = room
+        self.member = member
+        self.onDone = onDone
+        _prompt = State(initialValue:
+            RoomLogic.defaultBriefPrompt(role: member.role))
+        _preset = State(initialValue:
+            member.role?.lowercased() == "coordinator"
+            ? RoomLogic.briefPresets[1].name
+            : RoomLogic.briefPresets[0].name)
+    }
+
+    private var scopeKey: String {
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
+            + "|" + member.memberRef
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("分配角色给 \(member.displayName)") {
+                    RoomBriefFields(
+                        autoBrief: .constant(true),
+                        preset: $preset, prompt: $prompt,
+                        showToggle: false)
+                    Text("附带当前名册。首次授权读取和发言，观察员只读。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let error {
+                    Section {
+                        Text(error).foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("分配角色")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "分配中…" : "发送角色和名册") {
+                        submit()
+                    }
+                    .disabled(busy || prompt.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        let text = prompt.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !busy else { return }
+        if intentPrompt != text {
+            intentPrompt = text
+            intentId = "ios-" + UUID().uuidString
+        }
+        let id = intentId
+        let scope = scopeKey
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await api.assignRoomBrief(
+                    id: room.id,
+                    memberRef: member.memberRef,
+                    prompt: text, clientMsgId: id,
+                    authorize: true)
+                guard scope == scopeKey else { return }
+                onDone()
+                dismiss()
+            } catch {
+                guard scope == scopeKey else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
 // MARK: - members
 
 /// Roster management: who is in the room (and perceives the
@@ -2416,6 +2762,9 @@ struct RoomMembersView: View {
     let api: APIClient
     let room: Room
     var focusRef: String? = nil
+    /// Open straight into this member's brief editor
+    /// (Kimi first-conversation 分配角色 entry).
+    var briefRef: String? = nil
     var onOpenMemberChat: ((String) -> Void)? = nil
     var onRosterChange: ([RoomMember]) -> Void
 
@@ -2442,14 +2791,17 @@ struct RoomMembersView: View {
     @State private var revokingId: String?
     @State private var roleBusyRef: String?
     @State private var avatarTarget: RoomMember?
+    @State private var briefTarget: RoomMember?
+    @State private var briefOpened = false
 
     init(api: APIClient, room: Room, members: [RoomMember],
-         focusRef: String? = nil,
+         focusRef: String? = nil, briefRef: String? = nil,
          onOpenMemberChat: ((String) -> Void)? = nil,
          onRosterChange: @escaping ([RoomMember]) -> Void) {
         self.api = api
         self.room = room
         self.focusRef = focusRef
+        self.briefRef = briefRef
         self.onOpenMemberChat = onOpenMemberChat
         self.onRosterChange = onRosterChange
         _members = State(initialValue: RoomLogic.roster(members))
@@ -2469,13 +2821,13 @@ struct RoomMembersView: View {
                         Button {
                             showAdd = true
                         } label: {
-                            Label("添加成员（窗格 / Bot Chat）",
+                            Label("添加成员（窗格 / Bot）",
                                   systemImage: "person.badge.plus")
                         }
                         Button {
                             showCreateHarness = true
                         } label: {
-                            Label("新建 harness 加入",
+                            Label("新建角色",
                                   systemImage: "plus.circle")
                         }
                     }
@@ -2561,6 +2913,19 @@ struct RoomMembersView: View {
                 accessSheet(member)
                     .presentationDetents([.medium, .large])
             }
+            .sheet(item: $briefTarget) { member in
+                RoomBriefSheet(api: api, room: room,
+                               member: member) {
+                    notice = member.displayName
+                        + " · 角色已排队，可在消息中查看投递状态"
+                    error = nil
+                    Task {
+                        await reload()
+                        await loadGrants()
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
             .sheet(item: $avatarTarget) { member in
                 AvatarPickerView(
                     title: member.displayName,
@@ -2568,7 +2933,18 @@ struct RoomMembersView: View {
                     try await saveAvatar(member, avatar: picked)
                 }
             }
-            .task { await reload(); await loadGrants() }
+            .task {
+                await reload()
+                await loadGrants()
+                if !briefOpened, let briefRef,
+                   let target = members.first(where: {
+                       $0.memberRef == briefRef
+                   }), !isHuman(target),
+                   target.state == "joined" {
+                    briefOpened = true
+                    briefTarget = target
+                }
+            }
         }
     }
 
@@ -2814,10 +3190,10 @@ struct RoomMembersView: View {
                     if roleBusyRef == member.memberRef {
                         ProgressView().controlSize(.small)
                     } else {
-                        Menu(member.role ?? "member") {
+                        Menu(RoomLogic.roleLabel(member.role)) {
                             ForEach(room.caps.roles, id: \.self) {
                                 role in
-                                Button(role) {
+                                Button(RoomLogic.roleLabel(role)) {
                                     setRole(member, role: role)
                                 }
                             }
@@ -2838,6 +3214,16 @@ struct RoomMembersView: View {
                         .font(.caption)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    }
+                    if isOwner, member.state == "joined" {
+                        Button("分配角色") {
+                            briefTarget = member
+                        }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityLabel(
+                            "分配角色 \(member.displayName)")
                     }
                     if room.caps.canIssueGrants {
                         accessButtons(member)
@@ -2930,10 +3316,15 @@ struct RoomMembersView: View {
         if isHuman(member) {
             parts.append("房主")
         } else if let role = member.role, !role.isEmpty {
-            parts.append(role)
+            parts.append(RoomLogic.roleLabel(role))
         }
         if !isHuman(member) {
             parts.append(member.memberRef)
+        }
+        if member.dedicatedChat == true {
+            parts.append("房间专属")
+        } else if member.botId != nil {
+            parts.append("旧会话")
         }
         if member.hasReadGrant == false {
             parts.append("未授权读取")
@@ -2981,10 +3372,12 @@ struct RoomMembersView: View {
 }
 
 /// Manual add: search-filtered picker over live harness
-/// panes only, Bot chats included (target = pane id;
-/// external bots and muse/dsh chats are deferred). The
-/// sidebar search language: multi-term AND. Candidates load
-/// only when the sheet opens, never on the chat surface.
+/// panes; a Bot's many panes merge into one profile row
+/// and joining allocates the room-dedicated Chat (0.236,
+/// never the private chat). Join-time role brief + YOLO
+/// default ride along (0.235/0.237); a federation child
+/// outside the room limits needs one explicit approval.
+/// Candidates load only when the sheet opens.
 struct RoomAddMemberView: View {
     let api: APIClient
     let room: Room
@@ -2996,15 +3389,46 @@ struct RoomAddMemberView: View {
     @State private var hosts: [Host] = []
     @State private var loaded = false
     @State private var error: String?
-    @State private var adding: Set<String> = []
+    @State private var notice: String?
+    @State private var adding: String?
     @State private var added: Set<String> = []
+    @State private var autoBrief = true
+    @State private var preset = RoomLogic.briefPresets[0].name
+    @State private var prompt = RoomLogic.briefPresets[0].prompt
+    @State private var fullAccess = true
+    @State private var childConfirm: RoomLogic.Candidate?
+    @State private var generation = 0
 
-    /// Render cap per section; search narrows past it.
-    private let rowCap = 60
+    /// Render cap; search narrows past it (Web slice 40).
+    private let rowCap = 40
+
+    private var scopeKey: String {
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                Section("加入时分配角色") {
+                    RoomBriefFields(autoBrief: $autoBrief,
+                                    preset: $preset,
+                                    prompt: $prompt)
+                    Toggle("新会话默认完整授权（YOLO）",
+                           isOn: $fullAccess)
+                    Text("工具可直接执行命令。仅影响新建的会话，已有对话权限不变。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let notice {
+                    Section {
+                        Text(notice).foregroundStyle(.secondary)
+                    }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
                 if !loaded {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -3012,29 +3436,25 @@ struct RoomAddMemberView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if let error {
-                    Text(error).foregroundStyle(.red)
-                }
-                let paneRows = filteredPanes
-                if !paneRows.isEmpty {
-                    Section("窗格 / Bot Chat") {
-                        ForEach(Array(paneRows.prefix(rowCap)
-                                        .enumerated()),
-                                id: \.offset) { _, row in
-                            candidateRow(
-                                title: row.pane.displayTitle,
-                                meta: paneMeta(row.host, row.pane),
-                                target: RoomLogic.paneTarget(
-                                    paneId: row.pane.id))
+                let rows = filteredCandidates
+                if !rows.isEmpty {
+                    Section {
+                        ForEach(Array(rows.prefix(rowCap))) {
+                            row in
+                            candidateRow(row)
                         }
-                        if paneRows.count > rowCap {
-                            Text("还有 \(paneRows.count - rowCap) 个，搜索缩小范围")
+                        if rows.count > rowCap {
+                            Text("还有 \(rows.count - rowCap) 个，搜索缩小范围")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    } header: {
+                        Text("添加成员")
+                    } footer: {
+                        Text("Bot 使用本房间专属 Chat，共用配置和记忆。普通窗格沿用当前对话。")
                     }
                 }
-                if loaded && paneRows.isEmpty {
+                if loaded && rows.isEmpty {
                     Text(search.isEmpty ? "暂无可添加的成员"
                          : "没有匹配的成员")
                         .foregroundStyle(.secondary)
@@ -3043,7 +3463,7 @@ struct RoomAddMemberView: View {
             .searchable(text: $search,
                         placement: .navigationBarDrawer(
                             displayMode: .always),
-                        prompt: "搜索窗格 / Bot Chat")
+                        prompt: "搜索窗格或 Bot")
             .navigationTitle("添加成员")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3052,41 +3472,74 @@ struct RoomAddMemberView: View {
                 }
             }
             .task { await loadCandidates() }
+            .onDisappear { generation += 1 }
+            .confirmationDialog(
+                childConfirmTitle,
+                isPresented: Binding(
+                    get: { childConfirm != nil },
+                    set: { if !$0 { childConfirm = nil } }),
+                titleVisibility: .visible) {
+                Button("仅本次允许") {
+                    if let row = childConfirm {
+                        childConfirm = nil
+                        add(row, childOnce: true)
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    childConfirm = nil
+                }
+            } message: {
+                Text("聊天室的主机授权列表保持不变，协调员配额照常计算。")
+            }
         }
     }
 
-    private func candidateRow(title: String, meta: String,
-                              target: String) -> some View {
-        let already = added.contains(target) || isMember(target)
+    private var childConfirmTitle: String {
+        guard let row = childConfirm else { return "" }
+        let yolo = RoomLogic.fullAccess(
+            toggle: fullAccess, agent: row.agent)
+        return "仅本次允许在子节点 \(row.hostName) 创建会话"
+            + (yolo ? "（YOLO 完整授权）" : "") + "？"
+    }
+
+    private func candidateRow(
+        _ row: RoomLogic.Candidate
+    ) -> some View {
+        let already = added.contains(row.target)
+            || (!row.isBot && isMember(row.target))
         return HStack(spacing: 10) {
-            RoomAvatar(name: title, seed: target, size: 32)
+            RoomAvatar(name: row.name, seed: row.target,
+                       size: 32)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 15)).lineLimit(1)
-                if !meta.isEmpty {
-                    Text(meta).font(.caption)
-                        .foregroundStyle(.secondary).lineLimit(1)
+                Text(row.name).font(.system(size: 15))
+                    .lineLimit(1)
+                if !row.meta.isEmpty {
+                    Text(row.meta).font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             Spacer()
-            if adding.contains(target) {
+            if adding == row.target {
                 ProgressView().controlSize(.small)
             } else if already {
                 Text("已在群内").font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Button("添加") { add(target) }
+                Button("添加") { beginAdd(row) }
                     .font(.caption.weight(.medium))
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(adding != nil)
             }
         }
     }
 
-    /// Already-member heuristic: the server's member_ref
-    /// equals our add target, or embeds the pane id.
+    /// Already-member heuristic for plain panes: the
+    /// server's member_ref equals our add target, or
+    /// embeds the pane id. Bot profiles already in the
+    /// room never reach the candidate list at all.
     private func isMember(_ target: String) -> Bool {
-        // Departed members retired from the roster, so their
-        // pane is a candidate again (0.231.5 re-add).
         RoomLogic.roster(members).contains {
             $0.memberRef == target
                 || $0.memberRef.hasSuffix(":" + target)
@@ -3094,87 +3547,143 @@ struct RoomAddMemberView: View {
         }
     }
 
-    private func paneMeta(_ host: Host, _ pane: Pane) -> String {
-        var parts = [host.displayName]
-        if let number = pane.number { parts.append("#\(number)") }
-        if let provider = pane.provider, !provider.isEmpty {
-            parts.append(provider)
-        }
-        if pane.isBot { parts.append("Bot Chat") }
-        return parts.joined(separator: " · ")
-    }
-
     private var terms: [String] {
         PaneContentSearch.terms(from: search)
     }
 
-    private func matches(_ haystack: String) -> Bool {
-        let terms = terms
-        guard !terms.isEmpty else { return true }
-        let lowered = haystack.lowercased()
-        return terms.allSatisfy { lowered.contains($0) }
-    }
-
-    private var filteredPanes: [(host: Host, pane: Pane)] {
-        hosts.filter {
+    private var filteredCandidates: [RoomLogic.Candidate] {
+        let inputs: [RoomLogic.CandidateInput] = hosts.filter {
             !$0.isMuseChatHost && !$0.isWorkBuddyAccountHost
                 && $0.id != "dsh-gateway" && $0.kind != "chat"
         }.flatMap { host in
             (host.panes ?? []).filter {
-                // muse/dsh/workbuddy chats are not live
-                // harness panes (Phase 1 deferred).
                 !$0.id.hasPrefix("muse:")
                     && !$0.id.hasPrefix("dsh:")
                     && !$0.id.hasPrefix("workbuddy:")
-            }.compactMap {
-                pane -> (host: Host, pane: Pane)? in
-                let haystack = [pane.displayTitle, pane.id,
-                                pane.session ?? "",
-                                pane.windowName ?? "",
-                                pane.provider ?? "",
-                                pane.path ?? "",
-                                host.displayName,
-                                pane.number.map { "#\($0)" } ?? ""]
-                    .joined(separator: " ")
-                return matches(haystack) ? (host, pane) : nil
+            }.map { pane in
+                RoomLogic.CandidateInput(
+                    target: RoomLogic.paneTarget(paneId: pane.id),
+                    hostId: host.id,
+                    hostName: host.displayName,
+                    hostKind: host.kind,
+                    paneNumber: pane.number,
+                    name: pane.displayTitle,
+                    botChat: pane.botChat,
+                    botName: pane.botName,
+                    provider: pane.provider,
+                    agent: pane.provider ?? pane.command,
+                    searchText: [pane.id, pane.session ?? "",
+                                 pane.windowName ?? "",
+                                 pane.path ?? "",
+                                 pane.target ?? ""]
+                        .joined(separator: " "))
             }
+        }
+        let merged = RoomLogic.mergeCandidates(
+            inputs,
+            joinedBotKeys: RoomLogic.joinedBotKeys(members))
+        let terms = terms
+        guard !terms.isEmpty else { return merged }
+        return merged.filter { row in
+            terms.allSatisfy { row.haystack.contains($0) }
         }
     }
 
     private func loadCandidates() async {
+        generation += 1
+        let gen = generation
+        let scope = scopeKey
         do {
-            hosts = try await api.hosts(refresh: false)
+            let fresh = try await api.hosts(refresh: false)
+            guard gen == generation, scope == scopeKey
+            else { return }
+            hosts = fresh
             loaded = true
         } catch {
+            guard gen == generation, scope == scopeKey
+            else { return }
             loaded = true
             self.error = error.localizedDescription
         }
     }
 
-    private func add(_ target: String) {
-        guard !adding.contains(target) else { return }
-        adding.insert(target)
+    private func beginAdd(_ row: RoomLogic.Candidate) {
+        guard adding == nil else { return }
+        if case .empty = RoomLogic.joinPrompt(
+            autoBrief: autoBrief, prompt: prompt) {
+            error = "请填写角色提示词或取消自动发送"
+            return
+        }
+        if row.isBot, RoomLogic.childOnceNeeded(
+            hostKind: row.hostKind, hostId: row.hostId,
+            hostName: row.hostName,
+            limitHosts: RoomLogic.harnessLimitHosts(room)) {
+            childConfirm = row
+            return
+        }
+        add(row, childOnce: false)
+    }
+
+    private func add(_ row: RoomLogic.Candidate,
+                     childOnce: Bool) {
+        guard adding == nil else { return }
+        let rolePrompt: String?
+        switch RoomLogic.joinPrompt(autoBrief: autoBrief,
+                                    prompt: prompt) {
+        case .none: rolePrompt = nil
+        case .prompt(let value): rolePrompt = value
+        case .empty:
+            error = "请填写角色提示词或取消自动发送"
+            return
+        }
+        adding = row.target
+        error = nil
+        notice = "正在添加 " + row.name + "…"
+        let scope = scopeKey
+        let gen = generation
         Task {
-            defer { adding.remove(target) }
+            defer { if gen == generation { adding = nil } }
             do {
-                try await api.addRoomMember(id: room.id,
-                                            target: target)
-                added.insert(target)
-                error = nil
+                let result = try await api.addRoomMember(
+                    id: room.id, target: row.target,
+                    expectedBotId: row.isBot ? row.botId : nil,
+                    fullAccess: RoomLogic.fullAccess(
+                        toggle: fullAccess, agent: row.agent),
+                    childOnce: childOnce,
+                    rolePrompt: rolePrompt)
+                guard gen == generation, scope == scopeKey
+                else { return }
+                added.insert(row.target)
+                let name = result.member?.displayName ?? row.name
+                notice = (result.dedicatedChat == true
+                          ? "已加入房间专属 Chat " : "已添加 ")
+                    + name
+                    + RoomLogic.setupStatus(
+                        setup: result.setup,
+                        setupError: result.setupError)
                 if let detail = try? await api.roomDetail(
-                    id: room.id) {
-                    onRosterChange(RoomLogic.roster(detail.members))
+                    id: room.id),
+                   gen == generation, scope == scopeKey {
+                    onRosterChange(
+                        RoomLogic.roster(detail.members))
                 }
             } catch {
-                self.error = error.localizedDescription
+                guard gen == generation, scope == scopeKey
+                else { return }
+                notice = nil
+                self.error = "添加失败："
+                    + error.localizedDescription
             }
         }
     }
 }
 
-/// New harness straight into the room: host + agent pickers
-/// reuse the new-session catalog (api.agents per host, tmux
-/// hosts only), name/path/bot_name optional.
+/// New role straight into the room (0.237): host +
+/// harness pickers reuse the agents catalog (installed
+/// harnesses only, incl. federation children with
+/// whole-machine management), optional Bot profile for a
+/// room-dedicated Chat, join-time brief, YOLO default on,
+/// one-time child approval outside the room limits.
 struct RoomCreateHarnessView: View {
     let api: APIClient
     let room: Room
@@ -3183,12 +3692,19 @@ struct RoomCreateHarnessView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var hosts: [Host] = []
     @State private var hostId = "localhost"
-    @State private var agents: [AgentInfo] = []
+    @State private var agents: [BotAgentInfo] = []
+    @State private var bots: [BotInfo] = []
     @State private var agent = ""
     @State private var name = ""
     @State private var path = ""
-    @State private var botName = ""
+    @State private var botId = ""
     @State private var role = "member"
+    @State private var autoBrief = true
+    @State private var preset = RoomLogic.briefPresets[0].name
+    @State private var prompt = RoomLogic.briefPresets[0].prompt
+    @State private var fullAccess = true
+    @State private var childConfirm = false
+    @State private var notice: String?
     /// One idempotency key per create intent: retry with
     /// the same fields reuses it, changed fields mint new.
     @State private var intentKey = UUID().uuidString
@@ -3197,12 +3713,42 @@ struct RoomCreateHarnessView: View {
     @State private var error: String?
     /// Generation guard: a slow catalog fetch for a
     /// previously picked host must not overwrite the
-    /// current host's agent list (NewSessionView discipline).
+    /// current host's agent list.
     @State private var agentsGeneration = 0
+
+    private var scopeKey: String {
+        RoomLogic.roomScope(profileId: api.config.profileId,
+                            baseURL: api.config.baseURL,
+                            roomId: room.id)
+    }
+
+    private var selectedHost: Host? {
+        hosts.first { $0.id == hostId }
+    }
+
+    private var selectedBot: BotInfo? {
+        bots.first { $0.id == botId }
+    }
+
+    /// A chosen Bot profile pins the harness (Web
+    /// syncProfile) and the working directory.
+    private var effectiveAgent: String {
+        selectedBot?.agent ?? agent
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("加入时分配角色") {
+                    RoomBriefFields(autoBrief: $autoBrief,
+                                    preset: $preset,
+                                    prompt: $prompt)
+                    Toggle("新会话默认完整授权（YOLO）",
+                           isOn: $fullAccess)
+                    Text("工具可直接执行命令。仅影响新建的会话，已有对话权限不变。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Section("主机") {
                     Picker("主机", selection: $hostId) {
                         ForEach(hosts) { host in
@@ -3213,13 +3759,35 @@ struct RoomCreateHarnessView: View {
                         }
                     }
                 }
-                Section("Harness") {
-                    Picker("Agent", selection: $agent) {
-                        if agents.isEmpty {
+                Section("新建角色") {
+                    Picker("Bot 专属 Chat（可选）",
+                           selection: $botId) {
+                        Text("不绑定").tag("")
+                        ForEach(bots) { bot in
+                            Text(bot.displayName + " · "
+                                 + (bot.agent ?? ""))
+                                .tag(bot.id)
+                        }
+                    }
+                    Picker("Harness", selection: $agent) {
+                        if agents.isEmpty, selectedBot == nil {
                             Text("加载中…").tag("")
                         }
-                        ForEach(agents) { info in
-                            Text(info.displayName).tag(info.name)
+                        if let bot = selectedBot {
+                            Text(RoomLogic.harnessName(
+                                provider: bot.agent))
+                                .tag(bot.agent ?? "")
+                        } else {
+                            ForEach(agents) { info in
+                                Text(info.displayName)
+                                    .tag(info.name)
+                            }
+                        }
+                    }
+                    .disabled(selectedBot != nil)
+                    .onChange(of: botId) { _, _ in
+                        if let bot = selectedBot {
+                            agent = bot.agent ?? agent
                         }
                     }
                     TextField("名称（可选）", text: $name)
@@ -3227,40 +3795,67 @@ struct RoomCreateHarnessView: View {
                     TextField("工作目录（留空为默认）", text: $path)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    TextField("Bot 名（可选，建为 Bot）", text: $botName)
-                        .autocorrectionDisabled()
-                    Picker("角色", selection: $role) {
-                        Text("member").tag("member")
-                        Text("coordinator").tag("coordinator")
-                        Text("observer").tag("observer")
+                        .disabled(selectedBot != nil)
+                    Picker("房间权限", selection: $role) {
+                        Text("成员").tag("member")
+                        Text("协调员").tag("coordinator")
+                        Text("观察员").tag("observer")
+                    }
+                }
+                if let notice {
+                    Section {
+                        Text(notice).foregroundStyle(.secondary)
                     }
                 }
                 if let error {
                     Section { Text(error).foregroundStyle(.red) }
                 }
             }
-            .navigationTitle("新建 harness 加入")
+            .navigationTitle("新建角色")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(busy ? "创建中…" : "创建并加入") {
-                        create()
+                    Button(busy ? "创建中…" : "创建角色并加入") {
+                        beginCreate()
                     }
-                    .disabled(busy || agent.isEmpty)
+                    .disabled(busy || effectiveAgent.isEmpty)
                 }
             }
             .task { await loadHosts() }
             .task(id: hostId) { await loadAgents() }
+            .confirmationDialog(
+                childConfirmTitle,
+                isPresented: $childConfirm,
+                titleVisibility: .visible) {
+                Button("仅本次允许") {
+                    childConfirm = false
+                    create(childOnce: true)
+                }
+                Button("取消", role: .cancel) {
+                    childConfirm = false
+                }
+            } message: {
+                Text("聊天室的主机授权列表保持不变，协调员配额照常计算。")
+            }
         }
+    }
+
+    private var childConfirmTitle: String {
+        let hostName = selectedHost?.displayName ?? hostId
+        let yolo = RoomLogic.fullAccess(
+            toggle: fullAccess, agent: effectiveAgent)
+        return "仅本次允许在子节点 \(hostName) 创建会话"
+            + (yolo ? "（YOLO 完整授权）" : "") + "？"
     }
 
     private func loadHosts() async {
         let all = (try? await api.hosts(refresh: false)) ?? []
         hosts = all.filter {
-            !$0.isMuseChatHost && $0.id != "dsh-gateway"
+            !$0.isMuseChatHost && !$0.isWorkBuddyAccountHost
+                && $0.id != "dsh-gateway" && $0.kind != "chat"
         }
         if !hosts.contains(where: { $0.id == hostId }) {
             hostId = hosts.first(where: { $0.id == "localhost" })?.id
@@ -3272,49 +3867,109 @@ struct RoomCreateHarnessView: View {
         agentsGeneration += 1
         let generation = agentsGeneration
         let requested = hostId
+        let scope = scopeKey
         agents = []
+        bots = []
+        botId = ""
         agent = ""
-        let resp = try? await api.agents(host: requested)
-        guard generation == agentsGeneration,
-              requested == hostId, !Task.isCancelled else { return }
-        agents = resp?.agents ?? []
-        agent = agents.first?.name ?? ""
-        if resp == nil {
-            error = "无法加载该主机的 agent 列表"
+        do {
+            let resp = try await api.hostAgents(host: requested)
+            guard generation == agentsGeneration,
+                  requested == hostId, scope == scopeKey,
+                  !Task.isCancelled else { return }
+            agents = resp.agents
+            bots = resp.bots
+            agent = agents.first?.name ?? ""
+            error = agents.isEmpty && bots.isEmpty
+                ? "这台主机没检测到 harness" : nil
+        } catch {
+            guard generation == agentsGeneration,
+                  requested == hostId, scope == scopeKey
+            else { return }
+            error = "无法加载该主机的 harness 列表："
+                + error.localizedDescription
         }
     }
 
-    private func create() {
+    private func beginCreate() {
+        guard !busy, !effectiveAgent.isEmpty else { return }
+        if case .empty = RoomLogic.joinPrompt(
+            autoBrief: autoBrief, prompt: prompt, role: role) {
+            error = "请填写角色提示词或取消自动发送"
+            return
+        }
+        if RoomLogic.childOnceNeeded(
+            hostKind: selectedHost?.kind, hostId: hostId,
+            hostName: selectedHost?.name,
+            limitHosts: RoomLogic.harnessLimitHosts(room)) {
+            childConfirm = true
+            return
+        }
+        create(childOnce: false)
+    }
+
+    private func create(childOnce: Bool) {
+        let rolePrompt: String?
+        switch RoomLogic.joinPrompt(autoBrief: autoBrief,
+                                    prompt: prompt, role: role) {
+        case .none: rolePrompt = nil
+        case .prompt(let value): rolePrompt = value
+        case .empty:
+            error = "请填写角色提示词或取消自动发送"
+            return
+        }
+        let yolo = RoomLogic.fullAccess(
+            toggle: fullAccess, agent: effectiveAgent)
         busy = true
         error = nil
-        let fingerprint = [hostId, agent, name, path, botName,
-                           role].joined(separator: "\u{1f}")
+        notice = "正在新建角色…"
+        let fingerprint = [hostId, effectiveAgent, name,
+                           selectedBot == nil ? path : "",
+                           botId, role, String(yolo),
+                           String(childOnce),
+                           rolePrompt ?? ""]
+            .joined(separator: "\u{1f}")
         if fingerprint != intentFingerprint {
             intentFingerprint = fingerprint
             intentKey = UUID().uuidString
         }
         let key = intentKey
+        let scope = scopeKey
         Task {
             defer { busy = false }
             do {
-                _ = try await api.createRoomHarness(
-                    id: room.id, agent: agent,
+                let result = try await api.createRoomHarness(
+                    id: room.id, agent: effectiveAgent,
                     name: name.trimmingCharacters(
                         in: .whitespaces),
-                    path: path.trimmingCharacters(
-                        in: .whitespaces),
+                    path: selectedBot == nil
+                        ? path.trimmingCharacters(
+                            in: .whitespaces) : nil,
                     host: hostId,
-                    botName: botName.trimmingCharacters(
-                        in: .whitespaces),
+                    botId: botId.isEmpty ? nil : botId,
                     role: role,
+                    fullAccess: yolo,
+                    childOnce: childOnce,
+                    rolePrompt: rolePrompt,
                     idempotencyKey: key)
+                guard scope == scopeKey else { return }
+                notice = (result.dedicatedChat == true
+                          ? "已加入房间专属 Chat"
+                          : "角色已新建并加入聊天室")
+                    + RoomLogic.setupStatus(
+                        setup: result.setup,
+                        setupError: result.setupError)
                 if let detail = try? await api.roomDetail(
-                    id: room.id) {
-                    onRosterChange(RoomLogic.roster(detail.members))
+                    id: room.id), scope == scopeKey {
+                    onRosterChange(
+                        RoomLogic.roster(detail.members))
                 }
                 dismiss()
             } catch {
-                self.error = error.localizedDescription
+                guard scope == scopeKey else { return }
+                notice = nil
+                self.error = "新建失败："
+                    + error.localizedDescription
             }
         }
     }

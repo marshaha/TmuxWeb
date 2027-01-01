@@ -12,7 +12,13 @@ import Foundation
 //   GET    /api/rooms/{id} -> {room,members}
 //   PATCH  /api/rooms/{id} {name?,topic?,settings?}
 //   DELETE /api/rooms/{id}
-//   POST   /api/rooms/{id}/members {target}
+//   POST   /api/rooms/{id}/members
+//          {target,expected_bot_id?,full_access?,child_once?,
+//           role_prompt?} -> {member,dedicated_chat?,setup?,
+//           setup_error?}
+//   POST   /api/rooms/{id}/members/brief
+//          {member_ref,prompt,client_msg_id,authorize}
+//          -> {message}
 //   POST   /api/rooms/{id}/members/remove {target}
 //   POST   /api/rooms/{id}/messages
 //          {text,mentions?,reply_to?,client_msg_id?,
@@ -23,7 +29,9 @@ import Foundation
 //   POST   /api/rooms/{id}/members/role {target,role}
 //   POST   /api/rooms/{id}/create-harness
 //          {agent,name?,path?,host?,bot_id?,bot_name?,role?,
-//           idempotency_key} -> {member,pane}
+//           full_access?,child_once?,role_prompt?,
+//           idempotency_key} -> {member,pane,dedicated_chat?,
+//           setup?,setup_error?}
 //   POST   /api/rooms/{id}/pause {paused} -> {room}
 //   POST   /api/rooms/{id}/deliveries/{seq}/{member_ref}/resolve
 //          {action: retry|skip}
@@ -111,14 +119,36 @@ struct RoomSendResponse: Decodable {
 struct RoomHarnessResponse: Decodable {
     var member: RoomMember?
     var pane: Pane?
+    /// 0.236: joined through a Bot profile's room-dedicated
+    /// Chat. 0.235: setup = role brief queued, setupError =
+    /// membership landed but the brief did not (retry from
+    /// the member row, never re-create).
+    var dedicatedChat: Bool?
+    var setup: Bool?
+    var setupError: String?
 
-    enum CodingKeys: String, CodingKey { case member, pane }
+    enum CodingKeys: String, CodingKey {
+        case member, pane, setup
+        case dedicatedChat = "dedicated_chat"
+        case setupError = "setup_error"
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         member = try? c.decode(RoomMember.self, forKey: .member)
         pane = try? c.decode(Pane.self, forKey: .pane)
+        dedicatedChat = c.flexibleBool(forKey: .dedicatedChat)
+        // setup is {message} on the brief route and a bool
+        // flag on join/create; accept either spelling.
+        setup = c.flexibleBool(forKey: .setup)
+            ?? ((try? c.decode(RoomSendResponse.self,
+                               forKey: .setup)) != nil
+                ? true : nil)
+        setupError = c.flexibleString(forKey: .setupError)
     }
 }
+
+/// POST /members answer: same join fields, no pane.
+typealias RoomJoinResponse = RoomHarnessResponse
 
 /// POST /access -> {grant:{grant_id,member_ref,ops,managed,
 /// active}}. Managed grants carry no token, ever.
@@ -216,10 +246,52 @@ extension APIClient {
             "/api/rooms/\(roomSegment(id))", method: "DELETE"))
     }
 
-    func addRoomMember(id: String, target: String) async throws {
-        try await twSendVoid(try twRequest(
+    /// Join a pane, or a Bot profile (target pane carries
+    /// bot_chat; expectedBotId pins the profile so a pane
+    /// reused by another Bot 409s instead of misjoining).
+    /// fullAccess/childOnce only ride a Bot join (the
+    /// server 422s them for a plain pane); rolePrompt is
+    /// the join-time brief + roster setup turn.
+    @discardableResult
+    func addRoomMember(id: String, target: String,
+                       expectedBotId: String? = nil,
+                       fullAccess: Bool = false,
+                       childOnce: Bool = false,
+                       rolePrompt: String? = nil)
+        async throws -> RoomJoinResponse {
+        var body: [String: Any] = ["target": target]
+        if let expectedBotId, !expectedBotId.isEmpty {
+            body["expected_bot_id"] = expectedBotId
+            body["full_access"] = fullAccess
+            if childOnce { body["child_once"] = true }
+        }
+        if let rolePrompt, !rolePrompt.isEmpty {
+            body["role_prompt"] = rolePrompt
+        }
+        return try await twSend(try twRequest(
             "/api/rooms/\(roomSegment(id))/members",
-            method: "POST", jsonBody: ["target": target]))
+            method: "POST", jsonBody: body))
+    }
+
+    /// Assign a role brief (+ current roster) to an existing
+    /// joined member. authorize installs basic read/send
+    /// (observer: read only) when no grant exists yet;
+    /// existing grants are never replaced. clientMsgId is
+    /// minted once per prompt intent and reused on retry.
+    @discardableResult
+    func assignRoomBrief(id: String, memberRef: String,
+                         prompt: String, clientMsgId: String,
+                         authorize: Bool = true)
+        async throws -> RoomMessage? {
+        let resp: RoomSendResponse = try await twSend(
+            try twRequest(
+                "/api/rooms/\(roomSegment(id))/members/brief",
+                method: "POST",
+                jsonBody: ["member_ref": memberRef,
+                           "prompt": prompt,
+                           "client_msg_id": clientMsgId,
+                           "authorize": authorize]))
+        return resp.message
     }
 
     /// `target` is the server's own member_ref, echoed
@@ -327,6 +399,9 @@ extension APIClient {
                            botId: String? = nil,
                            botName: String? = nil,
                            role: String? = nil,
+                           fullAccess: Bool = false,
+                           childOnce: Bool = false,
+                           rolePrompt: String? = nil,
                            idempotencyKey: String)
         async throws -> RoomHarnessResponse {
         var body: [String: Any] = [
@@ -341,6 +416,11 @@ extension APIClient {
             body["bot_name"] = botName
         }
         if let role, !role.isEmpty { body["role"] = role }
+        body["full_access"] = fullAccess
+        if childOnce { body["child_once"] = true }
+        if let rolePrompt, !rolePrompt.isEmpty {
+            body["role_prompt"] = rolePrompt
+        }
         return try await twSend(try twRequest(
             "/api/rooms/\(roomSegment(id))/create-harness",
             method: "POST", jsonBody: body))

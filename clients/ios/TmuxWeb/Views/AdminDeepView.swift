@@ -122,10 +122,12 @@ struct RestartResumeResult: Decodable {
     var command: String?
     var verified: Bool?
     var detail: String?
+    var roomWarning: String?
 
     enum CodingKeys: String, CodingKey {
         case status, pane, provider, command, verified, detail
         case sessionId = "session_id"
+        case roomWarning = "room_warning"
     }
 
     init(from decoder: Decoder) throws {
@@ -141,6 +143,7 @@ struct RestartResumeResult: Decodable {
         }
         verified = c.flexibleBool(forKey: .verified)
         detail = c.flexibleString(forKey: .detail)
+        roomWarning = c.flexibleString(forKey: .roomWarning)
     }
 }
 
@@ -230,10 +233,16 @@ extension APIClient {
             jsonBody: ["name": name, "version": version]))
     }
 
-    func restartResume(paneId: String) async throws -> RestartResumeResult {
-        try await twSend(twRequest(
+    /// `fullAccess` nil = default resume; true = YOLO
+    /// flags, false = restart without them (0.237).
+    func restartResume(paneId: String,
+                       fullAccess: Bool? = nil)
+        async throws -> RestartResumeResult {
+        var body: [String: Any] = [:]
+        if let fullAccess { body["full_access"] = fullAccess }
+        return try await twSend(twRequest(
             "/api/panes/\(Self.encodePaneId(paneId))/restart-resume",
-            method: "POST", jsonBody: [:]))
+            method: "POST", jsonBody: body))
     }
 }
 
@@ -302,6 +311,7 @@ struct AdminDeepView: View {
     // Restart-resume section
     @State private var restartPaneId = ""
     @State private var restartResult: RestartResumeResult?
+    @State private var restartAccess = ""
     @State private var confirmRestart = false
 
     private enum AgentAction: String, Identifiable {
@@ -379,7 +389,12 @@ struct AdminDeepView: View {
             Button("重启恢复", role: .destructive) { runRestart() }
             Button("取消", role: .cancel) { }
         } message: {
-            Text("会结束窗格里当前的 CLI 进程，再以原会话恢复。")
+            Text("会结束窗格里当前的 CLI 进程，再以原会话恢复。"
+                 + (restartAccess == "yolo"
+                    ? "将开启 YOLO 完整授权，工具可直接执行命令。"
+                    : restartAccess == "normal"
+                    ? "启动时不附加 YOLO 参数。" : "")
+                 + "终端滚动记录会清空。")
         }
     }
 
@@ -722,6 +737,14 @@ struct AdminDeepView: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.footnote.monospaced())
+                .onChange(of: restartPaneId) { _, _ in
+                    restartAccess = ""
+                }
+            Picker("启动权限", selection: $restartAccess) {
+                Text("默认续聊").tag("")
+                Text("YOLO 完整授权").tag("yolo")
+                Text("不加 YOLO 参数").tag("normal")
+            }
             Button {
                 confirmRestart = true
             } label: {
@@ -740,6 +763,7 @@ struct AdminDeepView: View {
                         resultRow("已验证", verified ? "是" : "否")
                     }
                     resultRow("详情", result.detail)
+                    resultRow("聊天室提示", result.roomWarning)
                 }
                 .padding(.vertical, 4)
             }
@@ -765,8 +789,11 @@ struct AdminDeepView: View {
 
     private func runRestart() {
         let paneId = restartPaneId.trimmingCharacters(in: .whitespaces)
+        let fullAccess: Bool? = restartAccess == "yolo"
+            ? true : restartAccess == "normal" ? false : nil
         perform("重启恢复中…") {
-            restartResult = try await api.restartResume(paneId: paneId)
+            restartResult = try await api.restartResume(
+                paneId: paneId, fullAccess: fullAccess)
             notice = "窗格已重启并恢复"
         }
     }

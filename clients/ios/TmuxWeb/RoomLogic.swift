@@ -15,7 +15,14 @@ import Foundation
 //   GET    /api/rooms/{id} -> {room,members:[RoomMember]}
 //   PATCH  /api/rooms/{id} {name?,topic?,settings?}
 //   DELETE /api/rooms/{id}
-//   POST   /api/rooms/{id}/members {target}
+//   POST   /api/rooms/{id}/members
+//          {target,expected_bot_id?,full_access?,child_once?,
+//           role_prompt?} -> {member,dedicated_chat?,setup?,
+//           setup_error?} (Bot target = profile; server makes
+//           the room-dedicated Chat, never wakes a private chat)
+//   POST   /api/rooms/{id}/members/brief
+//          {member_ref,prompt,client_msg_id,authorize}
+//          -> {message} (setup turn + roster, 0.235)
 //   POST   /api/rooms/{id}/members/remove {target}
 //   POST   /api/rooms/{id}/messages
 //          {text,mentions?,reply_to?,client_msg_id?}
@@ -26,7 +33,9 @@ import Foundation
 //   POST   /api/rooms/{id}/members/role {target,role}
 //   POST   /api/rooms/{id}/create-harness
 //          {agent,name?,path?,host?,bot_id?,bot_name?,role?,
-//           idempotency_key} -> {member,pane}
+//           full_access?,child_once?,role_prompt?,
+//           idempotency_key} -> {member,pane,dedicated_chat?,
+//           setup?,setup_error?}
 //   POST   /api/rooms/{id}/pause {paused} -> {room}
 //   POST   /api/rooms/{id}/deliveries/{seq}/{member_ref}/resolve
 //          {action: retry|skip}
@@ -40,9 +49,9 @@ import Foundation
 // Legacy/manual grants are listed only so the owner can
 // replace or revoke them.
 //
-// Phase 1 members are live harness panes only (Bot chats
-// included, target = pane id); external bots and muse/dsh
-// chats are deferred. Waking is explicit by default: no @
+// Members are live harness panes; a Bot pane identifies the
+// profile only — joining allocates the room-dedicated Chat
+// (0.236). External bots and muse/dsh chats are deferred. Waking is explicit by default: no @
 // is a silent note, @member wakes it, @all (owner) wakes
 // everyone. Room.agent_paused suspends waking; each message
 // may carry deliveries:[{member_ref,state}].
@@ -378,6 +387,19 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
     /// Explicit observer flag when sent; role == "observer"
     /// means the same thing (see isObserver).
     var observer: Bool?
+    /// Bot profile identity (0.236 owner detail): botHost +
+    /// botId name the profile, dedicatedChat says this
+    /// member's chat is the room-dedicated one (false with a
+    /// botId = legacy/private-chat binding, 旧会话). Nil on
+    /// non-Bot members and older payloads.
+    var botHost: String?
+    var botId: String?
+    var dedicatedChat: Bool?
+    /// Last roster seq the member has seen / read cursor,
+    /// retained so polls compare the full server state.
+    var lastReadSeq: Int?
+    var rosterSeen: Int?
+    var muted: Bool?
 
     var id: String { memberRef }
     var isOnline: Bool {
@@ -410,13 +432,23 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
         case displayName = "display_name"
         case joinedAt = "joined_at"
         case hasReadGrant = "has_read_grant"
+        case botHost = "bot_host"
+        case botId = "bot_id"
+        case dedicatedChat = "dedicated_chat"
+        case lastReadSeq = "last_read_seq"
+        case rosterSeen = "roster_seen"
+        case muted
     }
 
     init(memberRef: String, kind: String? = nil,
          displayName: String = "", role: String? = nil,
          state: String? = nil, joinedAt: String? = nil,
          provider: String? = nil, avatar: String? = nil,
-         hasReadGrant: Bool? = nil, observer: Bool? = nil) {
+         hasReadGrant: Bool? = nil, observer: Bool? = nil,
+         botHost: String? = nil, botId: String? = nil,
+         dedicatedChat: Bool? = nil,
+         lastReadSeq: Int? = nil, rosterSeen: Int? = nil,
+         muted: Bool? = nil) {
         self.memberRef = memberRef
         self.kind = kind
         self.displayName = displayName.isEmpty
@@ -428,6 +460,12 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
         self.avatar = roomNonEmpty(avatar)
         self.hasReadGrant = hasReadGrant
         self.observer = observer
+        self.botHost = roomNonEmpty(botHost)
+        self.botId = roomNonEmpty(botId)
+        self.dedicatedChat = dedicatedChat
+        self.lastReadSeq = lastReadSeq
+        self.rosterSeen = rosterSeen
+        self.muted = muted
     }
 
     init(from decoder: Decoder) throws {
@@ -443,6 +481,12 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
         avatar = roomNonEmpty(c.roomString(forKey: .avatar))
         hasReadGrant = c.roomBool(forKey: .hasReadGrant)
         observer = c.roomBool(forKey: .observer)
+        botHost = roomNonEmpty(c.roomString(forKey: .botHost))
+        botId = roomNonEmpty(c.roomString(forKey: .botId))
+        dedicatedChat = c.roomBool(forKey: .dedicatedChat)
+        lastReadSeq = c.roomInt(forKey: .lastReadSeq)
+        rosterSeen = c.roomInt(forKey: .rosterSeen)
+        muted = c.roomBool(forKey: .muted)
     }
 }
 
@@ -457,6 +501,14 @@ struct RoomDelivery: Decodable, Equatable, Hashable {
     var state: String?
     var error: String?
     var attempts: Int?
+    /// 0.233: a pending row blocked behind an earlier
+    /// uncertain delivery to the same member names that
+    /// seq; the owner expands it and retry/skips the old
+    /// row in place. Nil/absent = not blocked.
+    var blockedBySeq: Int?
+    /// Direct-delivery mode ("direct" | "setup", 0.234/235):
+    /// retained for state comparison; no client entry point.
+    var mode: String?
     var nextAt: Double?
     var updatedAt: Double?
     var startedAt: Double?
@@ -469,7 +521,8 @@ struct RoomDelivery: Decodable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case state, error, attempts
+        case state, error, attempts, mode
+        case blockedBySeq = "blocked_by_seq"
         case memberRef = "member_ref"
         case nextAt = "next_at"
         case updatedAt = "updated_at"
@@ -478,12 +531,17 @@ struct RoomDelivery: Decodable, Equatable, Hashable {
 
     init(memberRef: String, state: String? = nil,
          error: String? = nil, attempts: Int? = nil,
+         blockedBySeq: Int? = nil, mode: String? = nil,
          nextAt: Double? = nil, updatedAt: Double? = nil,
          startedAt: Double? = nil) {
         self.memberRef = memberRef
         self.state = state
         self.error = error
         self.attempts = attempts
+        self.blockedBySeq = blockedBySeq.flatMap {
+            $0 > 0 ? $0 : nil
+        }
+        self.mode = roomNonEmpty(mode)
         self.nextAt = nextAt.flatMap { $0.isFinite ? $0 : nil }
         self.updatedAt = updatedAt.flatMap { $0.isFinite ? $0 : nil }
         self.startedAt = startedAt.flatMap { $0.isFinite ? $0 : nil }
@@ -495,6 +553,9 @@ struct RoomDelivery: Decodable, Equatable, Hashable {
         state = c.roomString(forKey: .state)
         error = c.roomString(forKey: .error)
         attempts = c.roomInt(forKey: .attempts)
+        let blocked = c.roomInt(forKey: .blockedBySeq)
+        blockedBySeq = blocked.flatMap { $0 > 0 ? $0 : nil }
+        mode = roomNonEmpty(c.roomString(forKey: .mode))
         nextAt = c.roomDouble(forKey: .nextAt)
         updatedAt = c.roomDouble(forKey: .updatedAt)
         startedAt = c.roomDouble(forKey: .startedAt)
@@ -605,6 +666,11 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
     /// Whether this message was sent as a wake (mentions
     /// present) when the server says so; nil = unknown.
     var wake: Bool?
+    /// Owner role-setup turn (0.235): a system message whose
+    /// deliveries still render (blocked/uncertain included).
+    var setup: Bool?
+    /// Silent note spelling of wake == false, retained.
+    var note: Bool?
 
     var id: Int { seq }
     var isSystem: Bool { kind?.lowercased() == "system" }
@@ -622,7 +688,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         case replyTo = "reply_to"
         case createdAt = "created_at"
         case clientMsgId = "client_msg_id"
-        case deliveries, attachments, wake
+        case deliveries, attachments, wake, setup, note
     }
 
     init(seq: Int, roomId: String? = nil,
@@ -633,7 +699,8 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
          clientMsgId: String? = nil,
          deliveries: [RoomDelivery] = [],
          attachments: [RoomAttachment] = [],
-         wake: Bool? = nil) {
+         wake: Bool? = nil, setup: Bool? = nil,
+         note: Bool? = nil) {
         self.seq = seq
         self.roomId = roomId
         self.senderRef = senderRef
@@ -648,6 +715,8 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         self.deliveries = deliveries
         self.attachments = attachments
         self.wake = wake
+        self.setup = setup
+        self.note = note
     }
 
     init(from decoder: Decoder) throws {
@@ -669,6 +738,8 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         attachments = (try? c.decode([RoomAttachment].self,
                                       forKey: .attachments)) ?? []
         wake = c.roomBool(forKey: .wake)
+        setup = c.roomBool(forKey: .setup)
+        note = c.roomBool(forKey: .note)
     }
 }
 
@@ -799,6 +870,11 @@ enum RoomLogic {
         if let role = roomNonEmpty(member.role) { parts.append(role) }
         if let state = roomNonEmpty(member.state) {
             parts.append(state)
+        }
+        if member.dedicatedChat == true {
+            parts.append("房间专属")
+        } else if member.botId != nil {
+            parts.append("旧会话")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -1499,6 +1575,9 @@ enum RoomLogic {
     static func deliveryExplanation(_ error: String?) -> String? {
         guard let raw = roomNonEmpty(error) else { return nil }
         let text = raw.lowercased()
+        if text.contains("empty harness input") {
+            return "等待成员输入框清空"
+        }
         if text.contains("busy retry exhausted") {
             return "等待超时，请检查后重试"
         }
@@ -1513,6 +1592,9 @@ enum RoomLogic {
             || text.contains("can't verify bound") {
             return "无法核对会话，请检查成员 Chat"
         }
+        if text.contains("busy") {
+            return "成员忙碌"
+        }
         if text.contains("permission") || text.contains("decision") {
             return "成员等待确认"
         }
@@ -1522,10 +1604,301 @@ enum RoomLogic {
         if text.contains("changed") {
             return "会话已变更，请核对成员"
         }
-        if text.contains("busy") {
-            return "成员忙碌"
-        }
         return "暂未送达，请检查成员 Chat"
+    }
+
+
+    // MARK: - Role briefs, Bot candidates, launch options
+    // (0.235-0.237, Web sidebar-rooms.js parity)
+
+    struct BriefPreset: Equatable, Identifiable {
+        var name: String
+        var prompt: String
+        var id: String { name }
+    }
+
+    /// Role templates in Web order.
+    static let briefPresets: [BriefPreset] = [
+        BriefPreset(
+            name: "协作成员",
+            prompt: "先在群里简要说明自己的能力和可以承担的工作，等待明确分工。"),
+        BriefPreset(
+            name: "项目统筹",
+            prompt: "阅读成员名册，梳理团队能力和当前目标，提出分工建议并发到群里。"),
+        BriefPreset(
+            name: "开发工程师",
+            prompt: "负责技术方案、实现和验证。在群里同步进展、结果与阻塞。"),
+        BriefPreset(
+            name: "评审员",
+            prompt: "检查方案和交付物，在群里给出风险、复现步骤和优先级。"),
+    ]
+
+    static let observerBriefPrompt =
+        "仅阅读群内进展，在本会话整理摘要，不在群里发言。"
+
+    /// Default editor prompt for a room role (Web briefEditor).
+    static func defaultBriefPrompt(role: String?) -> String {
+        switch role?.lowercased() {
+        case "coordinator": return briefPresets[1].prompt
+        case "observer": return observerBriefPrompt
+        default: return briefPresets[0].prompt
+        }
+    }
+
+    /// Join-time role_prompt wire value, or nil when the
+    /// auto-brief toggle is off. Empty prompt with the
+    /// toggle on is an error the caller surfaces (Web
+    /// joinPrompt throws); observer prompts get the
+    /// read-only prefix inside the 800-char server cap.
+    enum JoinPrompt: Equatable {
+        case none
+        case prompt(String)
+        case empty
+    }
+
+    static func joinPrompt(autoBrief: Bool, prompt: String,
+                           role: String? = nil) -> JoinPrompt {
+        guard autoBrief else { return .none }
+        let value = prompt.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return .empty }
+        if role?.lowercased() == "observer" {
+            return .prompt("仅观察，不在群里发言。"
+                           + String(value.prefix(780)))
+        }
+        return .prompt(String(value.prefix(800)))
+    }
+
+    /// Joined-status suffix (Web joinedStatus).
+    static func setupStatus(setup: Bool?,
+                            setupError: String?) -> String {
+        if let setupError = roomNonEmpty(setupError) {
+            return "，角色未发送，请在成员行重试：" + setupError
+        }
+        return setup == true ? "，角色已排队" : ""
+    }
+
+    /// Chinese room-role label (Web member/harness pickers).
+    static func roleLabel(_ role: String?) -> String {
+        switch role?.lowercased() {
+        case "owner": return "房主"
+        case "coordinator": return "协调员"
+        case "observer": return "观察员"
+        case "member": return "成员"
+        default: return roomNonEmpty(role) ?? "成员"
+        }
+    }
+
+    /// Agents that accept a full-access launch flag
+    /// (server FULL_ACCESS_FLAGS / Web launchOptions list).
+    static let fullAccessAgents: Set<String> =
+        ["claude", "codex", "hermes", "kimi"]
+
+    /// YOLO wire value: the toggle only counts for an
+    /// agent that has a full-access flag; anything else
+    /// launches with default permissions (never a 422).
+    static func fullAccess(toggle: Bool, agent: String?) -> Bool {
+        toggle && fullAccessAgents.contains(
+            (agent ?? "").lowercased())
+    }
+
+    /// Hosts the room's persistent harness_limits allow
+    /// (settings.harness_limits.hosts, default localhost).
+    static func harnessLimitHosts(_ room: Room) -> [String] {
+        guard case .object(let limits)? =
+                room.settings["harness_limits"],
+              case .array(let hosts)? = limits["hosts"]
+        else { return ["localhost"] }
+        let names = hosts.compactMap { value -> String? in
+            if case .string(let name) = value { return name }
+            return nil
+        }
+        return names.isEmpty ? ["localhost"] : names
+    }
+
+    /// One-time child-node approval needed (Web
+    /// launchOptions): a federation child outside the
+    /// room's persistent host list. The approval is for
+    /// this launch only; coordinator limits never widen.
+    static func childOnceNeeded(hostKind: String?,
+                                hostId: String,
+                                hostName: String?,
+                                limitHosts: [String]) -> Bool {
+        guard hostKind == "fed" else { return false }
+        if limitHosts.contains(hostId) { return false }
+        if let hostName, limitHosts.contains(hostName) {
+            return false
+        }
+        return true
+    }
+
+    /// One add-member candidate before merging. `botChat`
+    /// is the pane's "botId/chatId" token; only the botId
+    /// half identifies the profile (0.236).
+    struct CandidateInput: Equatable {
+        var target: String
+        var hostId: String
+        var hostName: String
+        var hostKind: String?
+        var paneNumber: Int?
+        var name: String
+        var botChat: String?
+        var botName: String?
+        var provider: String?
+        var agent: String?
+        var searchText: String
+
+        init(target: String, hostId: String, hostName: String,
+             hostKind: String? = nil, paneNumber: Int? = nil,
+             name: String, botChat: String? = nil,
+             botName: String? = nil, provider: String? = nil,
+             agent: String? = nil,
+             searchText: String = "") {
+            self.target = target
+            self.hostId = hostId
+            self.hostName = hostName
+            self.hostKind = hostKind
+            self.paneNumber = paneNumber
+            self.name = name
+            self.botChat = botChat
+            self.botName = botName
+            self.provider = provider
+            self.agent = agent ?? provider
+            self.searchText = searchText
+        }
+
+        var botId: String {
+            let token = botChat ?? ""
+            guard let slash = token.firstIndex(of: "/")
+            else { return "" }
+            return String(token[..<slash])
+        }
+    }
+
+    struct Candidate: Equatable, Identifiable {
+        var target: String
+        var hostId: String
+        var hostName: String
+        var hostKind: String?
+        var botId: String
+        var agent: String?
+        var name: String
+        var meta: String
+        var haystack: String
+        var id: String { target }
+        var isBot: Bool { !botId.isEmpty }
+    }
+
+    /// Web candidates(): one row per Bot profile (its many
+    /// panes merge, search text accumulates), Bots already
+    /// in the room disappear, plain panes stay individual.
+    /// `joinedBotKeys` are "host/botId" of current members.
+    static func mergeCandidates(
+        _ inputs: [CandidateInput],
+        joinedBotKeys: Set<String>
+    ) -> [Candidate] {
+        var rows: [Candidate] = []
+        var profileIndex: [String: Int] = [:]
+        var seenTargets: Set<String> = []
+        for input in inputs {
+            guard seenTargets.insert(input.target).inserted
+            else { continue }
+            let botId = input.botId
+            let key = input.hostId + "/" + botId
+            if !botId.isEmpty, joinedBotKeys.contains(key) {
+                continue
+            }
+            var metaParts = [input.hostName]
+            if let number = input.paneNumber {
+                metaParts.append("#\(number)")
+            }
+            if !botId.isEmpty {
+                metaParts.append("Bot · 房间专属")
+            } else if let provider = roomNonEmpty(
+                        input.provider) {
+                metaParts.append(harnessName(provider: provider))
+            }
+            let name = roomNonEmpty(input.botName) ?? input.name
+            let hay = [name, metaParts.joined(separator: " · "),
+                       harnessName(provider: input.provider),
+                       input.target, input.botChat ?? "",
+                       input.botName ?? "", input.searchText]
+                .joined(separator: " ").lowercased()
+            if !botId.isEmpty, let index = profileIndex[key] {
+                rows[index].haystack += " " + hay
+                continue
+            }
+            if !botId.isEmpty {
+                profileIndex[key] = rows.count
+            }
+            rows.append(Candidate(
+                target: input.target, hostId: input.hostId,
+                hostName: input.hostName,
+                hostKind: input.hostKind, botId: botId,
+                agent: roomNonEmpty(input.agent),
+                name: name,
+                meta: metaParts.joined(separator: " · "),
+                haystack: hay))
+        }
+        return rows
+    }
+
+    /// "host/botId" keys of Bot members already in the room.
+    static func joinedBotKeys(
+        _ members: [RoomMember]
+    ) -> Set<String> {
+        Set(roster(members).compactMap { member in
+            guard let botId = member.botId else { return nil }
+            return (member.botHost ?? "localhost") + "/" + botId
+        })
+    }
+
+    // MARK: - Blocked deliveries (0.233)
+
+    /// The old seq a pending row waits on, when valid.
+    static func blockedSeq(_ delivery: RoomDelivery) -> Int? {
+        guard delivery.state == "pending",
+              let seq = delivery.blockedBySeq, seq > 0
+        else { return nil }
+        return seq
+    }
+
+    /// Expandable preview of the blocking message: first
+    /// 160 characters, ellipsis when truncated (Web).
+    static func blockedPreview(_ body: String) -> String {
+        let head = String(body.prefix(160))
+        return body.count > 160 ? head + "…" : head
+    }
+
+    /// The blocking row is still resolvable only while its
+    /// delivery to this member is uncertain (Web re-checks
+    /// on expand; a settled row just refreshes).
+    static func blockedStillUncertain(
+        _ message: RoomMessage?, memberRef: String
+    ) -> Bool {
+        guard let message else { return false }
+        return message.deliveries.contains {
+            $0.memberRef == memberRef
+                && deliveryKind($0.state) == .uncertain
+        }
+    }
+
+    /// Kimi first-conversation hint (0.233 Web): a Kimi
+    /// member with no native conversation yet can be
+    /// started by assigning a role instead of chatting first.
+    static func isKimiFirstConversation(
+        member: RoomMember?, delivery: RoomDelivery
+    ) -> Bool {
+        member?.provider?.lowercased() == "kimi"
+            && (delivery.error ?? "").contains(
+                "waiting for native conversation id")
+    }
+
+    static func waitingForNativeConversation(
+        _ delivery: RoomDelivery
+    ) -> Bool {
+        (delivery.error ?? "").contains(
+            "waiting for native conversation id")
     }
 
     /// Normalize a contract timestamp (epoch seconds as a

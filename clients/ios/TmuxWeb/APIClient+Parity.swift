@@ -251,14 +251,20 @@ extension APIClient {
     /// POST /api/hosts/{host}/harnesses/restart-batch — same payload
     /// web harness-maintenance.js sends: local pane id (host prefix
     /// stripped), provider, pane_pid as string. One provider only.
+    /// `fullAccess` nil = default resume (no flag change);
+    /// true = YOLO, false = restart without YOLO flags
+    /// (0.237 Web restartOptions). The key rides only when
+    /// the owner picked a mode.
     func harnessRestartBatch(host: String,
-                             panes: [(pane: String, provider: String, pid: String)])
+                             panes: [(pane: String, provider: String, pid: String)],
+                             fullAccess: Bool? = nil)
         async throws -> HarnessBatchResult {
-        try await twSend(twRequest(
+        var body: [String: Any] = ["panes": panes.map {
+            ["pane": $0.pane, "provider": $0.provider, "pid": $0.pid]
+        }]
+        if let fullAccess { body["full_access"] = fullAccess }
+        return try await twSend(twRequest(
             "/api/hosts/\(Self.encodePaneId(host))/harnesses/restart-batch",
-            method: "POST",
-            jsonBody: ["panes": panes.map {
-                ["pane": $0.pane, "provider": $0.provider, "pid": $0.pid]
-            }]))
+            method: "POST", jsonBody: body))
     }
 }

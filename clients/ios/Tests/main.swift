@@ -9,6 +9,7 @@
 //          clients/ios/TmuxWeb/SplashQuoteLogic.swift \
 //          clients/ios/TmuxWeb/WorkspaceTabsLogic.swift \
 //          clients/ios/TmuxWeb/RoomLogic.swift \
+//          clients/ios/TmuxWeb/SlackLogic.swift \
 //          clients/ios/TmuxWeb/RelayTimelineLogic.swift \
 //          clients/ios/TmuxWeb/TailSwitchLogic.swift \
 //          clients/ios/TmuxWeb/AgentsLogic.swift \
@@ -2767,6 +2768,194 @@ do {
           "cache: clock rollback still reaches hard caps")
 }
 
+
+
+// 0.233-0.240 alignment: blocked deliveries, role briefs,
+// Bot-dedicated candidates, child/YOLO launch options,
+// Slack status/validation.
+do {
+    let json = """
+    {"seq":9,"kind":"user","body":"later","setup":true,
+     "deliveries":[{"member_ref":"%1","state":"pending",
+       "blocked_by_seq":4,"mode":"direct",
+       "error":"waiting for native conversation id"}]}
+    """
+    let msg = try! JSONDecoder().decode(
+        RoomMessage.self, from: Data(json.utf8))
+    check(msg.setup == true, "align0240: setup retained")
+    check(msg.deliveries.first?.blockedBySeq == 4,
+          "align0240: blocked_by_seq retained")
+    check(msg.deliveries.first?.mode == "direct",
+          "align0240: delivery mode retained")
+    check(RoomLogic.blockedSeq(msg.deliveries[0]) == 4,
+          "align0240: blocked seq for pending")
+    check(RoomLogic.blockedSeq(RoomDelivery(
+        memberRef: "%1", state: "uncertain",
+        blockedBySeq: 4)) == nil,
+          "align0240: blocked only while pending")
+    let old = RoomMessage(
+        seq: 4, body: String(repeating: "x", count: 200),
+        deliveries: [RoomDelivery(memberRef: "%1",
+                                  state: "uncertain")])
+    check(RoomLogic.blockedStillUncertain(old, memberRef: "%1"),
+          "align0240: blocker still uncertain")
+    check(!RoomLogic.blockedStillUncertain(old, memberRef: "%2"),
+          "align0240: blocker is per-member")
+    check(RoomLogic.blockedPreview(old.body).count == 161,
+          "align0240: preview caps at 160 + ellipsis")
+    check(RoomLogic.deliveryExplanation(
+        "empty harness input; busy") == "等待成员输入框清空",
+          "align0240: empty-input explanation first")
+    let kimi = RoomMember(memberRef: "%1", kind: "pane",
+                          provider: "kimi")
+    check(RoomLogic.isKimiFirstConversation(
+        member: kimi, delivery: msg.deliveries[0]),
+          "align0240: kimi first conversation")
+    check(RoomLogic.joinPrompt(autoBrief: false, prompt: "")
+            == .none,
+          "align0240: brief toggle off sends nothing")
+    check(RoomLogic.joinPrompt(autoBrief: true, prompt: " ")
+            == .empty,
+          "align0240: brief toggle on needs prompt")
+    check(RoomLogic.joinPrompt(autoBrief: true, prompt: "看",
+                               role: "observer")
+            == .prompt("仅观察，不在群里发言。看"),
+          "align0240: observer brief prefix")
+    check(RoomLogic.defaultBriefPrompt(role: "coordinator")
+            == RoomLogic.briefPresets[1].prompt,
+          "align0240: coordinator default brief")
+    check(RoomLogic.setupStatus(setup: true, setupError: nil)
+            == "，角色已排队",
+          "align0240: setup queued status")
+    check(RoomLogic.setupStatus(setup: nil,
+                                setupError: "boom")
+            .contains("请在成员行重试"),
+          "align0240: setup error status")
+
+    let memberJSON = """
+    {"member_ref":"host~%9","kind":"pane","display_name":"Bot",
+     "role":"member","state":"joined","bot_host":"host",
+     "bot_id":"abc","dedicated_chat":true,
+     "last_read_seq":3,"roster_seen":5,"muted":false}
+    """
+    let member = try! JSONDecoder().decode(
+        RoomMember.self, from: Data(memberJSON.utf8))
+    check(member.botId == "abc" && member.dedicatedChat == true
+          && member.lastReadSeq == 3 && member.rosterSeen == 5,
+          "align0240: member bot fields retained")
+    check((RoomLogic.memberMeta(member) ?? "")
+            .contains("房间专属"),
+          "align0240: dedicated chat meta")
+    let legacy = RoomMember(memberRef: "%2", botId: "abc",
+                            dedicatedChat: false)
+    check((RoomLogic.memberMeta(legacy) ?? "").contains("旧会话"),
+          "align0240: legacy chat meta")
+
+    func cand(_ target: String, _ host: String,
+              _ botChat: String?, _ name: String)
+        -> RoomLogic.CandidateInput {
+        RoomLogic.CandidateInput(
+            target: target, hostId: host, hostName: host,
+            hostKind: host == "localhost" ? nil : "fed",
+            paneNumber: 1, name: name, botChat: botChat,
+            botName: botChat == nil ? nil : "MyBot",
+            provider: "codex", searchText: name)
+    }
+    let merged = RoomLogic.mergeCandidates(
+        [cand("%1", "localhost", "abc/chat1", "one"),
+         cand("%2", "localhost", "abc/chat2", "two"),
+         cand("%3", "localhost", nil, "plain"),
+         cand("kid~%4", "kid", "xyz/chat9", "kidbot")],
+        joinedBotKeys: ["kid/xyz"])
+    check(merged.count == 2,
+          "align0240: bot panes merge, joined bot hidden")
+    check(merged[0].isBot && merged[0].name == "MyBot"
+          && merged[0].haystack.contains("two"),
+          "align0240: merged bot keeps search text")
+    check(merged[0].meta.contains("Bot · 房间专属"),
+          "align0240: candidate dedicated meta")
+    check(RoomLogic.joinedBotKeys([member]) == ["host/abc"],
+          "align0240: joined bot keys")
+
+    check(RoomLogic.fullAccess(toggle: true, agent: "kimi"),
+          "align0240: yolo for kimi")
+    check(!RoomLogic.fullAccess(toggle: true, agent: "agy"),
+          "align0240: no yolo flag for agy")
+    check(!RoomLogic.fullAccess(toggle: false, agent: "codex"),
+          "align0240: yolo toggle off")
+    check(RoomLogic.childOnceNeeded(
+        hostKind: "fed", hostId: "kid", hostName: "Kid",
+        limitHosts: ["localhost"]),
+          "align0240: child once outside limits")
+    check(!RoomLogic.childOnceNeeded(
+        hostKind: "fed", hostId: "kid", hostName: "Kid",
+        limitHosts: ["localhost", "Kid"]),
+          "align0240: child in limits by name")
+    check(!RoomLogic.childOnceNeeded(
+        hostKind: nil, hostId: "localhost", hostName: nil,
+        limitHosts: ["localhost"]),
+          "align0240: local host needs no approval")
+    let room = Room(id: "r", name: "r", settings: [
+        "harness_limits": .object([
+            "hosts": .array([.string("localhost"),
+                             .string("kid")])])])
+    check(RoomLogic.harnessLimitHosts(room)
+            == ["localhost", "kid"],
+          "align0240: harness limit hosts decoded")
+
+    let slackJSON = """
+    {"enabled":true,"team":"T1","channel":"C12345",
+     "peer":"U12345","revision":"r1","callback_at":10,
+     "channel_type":"private","webhook_conflict":false,
+     "probe":{"id":"p1","state":"posted","matched_at":20},
+     "recent":[{"id":"a","state":"posted","answered":30,
+                "handoff":"slack"}],
+     "setup":{"id":"s1","phase":"confirm","kind":"private",
+              "team":"T1","channel":"C12345","peer":"U12345",
+              "callback":true}}
+    """
+    let slack = try! JSONDecoder().decode(
+        SlackStatus.self, from: Data(slackJSON.utf8))
+    check(slack.enabled && slack.setup?.phase == "confirm",
+          "align0240: slack status + setup decoded")
+    check(SlackLogic.checks(slack).reply == "已答复",
+          "align0240: slack reply check")
+    check(SlackLogic.targetLine(botName: "dot",
+                                setup: slack.setup!)
+            == "ext:dot → T1 / C12345 / U12345。"
+            + "频道成员可见后续主聊消息。",
+          "align0240: slack confirm target line")
+    check(SlackLogic.pollDelay(phase: "install") == 3.5
+          && SlackLogic.pollDelay(phase: "channel") == nil,
+          "align0240: slack poll phases")
+    check(SlackLogic.httpsOrigin(
+        URL(string: "https://example.org:8443/x")!)
+            == "https://example.org:8443",
+          "align0240: slack https origin")
+    check(SlackLogic.httpsOrigin(
+        URL(string: "http://100.123.123.3:8787")!) == nil,
+          "align0240: slack http origin rejected")
+    check(SlackLogic.isValidChannelId("C12345")
+          && !SlackLogic.isValidChannelId("U12345")
+          && SlackLogic.isValidPeerId("U12345"),
+          "align0240: slack id shapes")
+    check(SlackLogic.isValidConfigToken("abcd1234efgh")
+          && !SlackLogic.isValidConfigToken("xoxb-1234567890"),
+          "align0240: config token is not a bot token")
+    check(SlackLogic.manifestJSON(
+        botName: "dot", kind: "private",
+        callback: "https://example.org/cb", complete: false)
+            .contains("groups:history"),
+          "align0240: private manifest scope")
+    check(!SlackLogic.manifestJSON(
+        botName: "dot", kind: "private",
+        callback: "https://example.org/cb", complete: false)
+            .contains("request_url"),
+          "align0240: initial manifest has no callback")
+    check(SlackLogic.recentLine(slack.recent[0])
+            == "a · 已答复",
+          "align0240: slack recent line")
+}
 
 if failures > 0 {
     print("\(failures) FAILURES")

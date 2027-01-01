@@ -1490,6 +1490,13 @@ struct HarnessAdminView: View {
     @State private var busy = false
     @State private var panes: [Pane] = []
     @State private var batchProvider: String?
+    @State private var batchAccess = ""
+    @State private var accessByProvider: [String: String] = [:]
+    @State private var paneByProvider: [String: String] = [:]
+    @State private var singleTarget: (provider: String,
+                                     paneId: String,
+                                     access: String)?
+    @State private var loadGeneration = 0
     @State private var notice: String?
 
     /// Web harness-maintenance resumable set.
@@ -1550,18 +1557,14 @@ struct HarnessAdminView: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
-                    // Web 全部重启续聊: restart every session of this
-                    // CLI on the host and resume the same conversation.
+                    // Web harness maintenance: pick one
+                    // session or all of this CLI, choose the
+                    // restart permission mode, resume the
+                    // same conversation(s) (0.237).
                     if Self.resumable.contains(row.name.lowercased()),
                        !batchPanes(row.name.lowercased()).isEmpty {
-                        Button {
-                            batchProvider = row.name.lowercased()
-                        } label: {
-                            Label("全部重启续聊（\(batchPanes(row.name.lowercased()).count) 个会话）",
-                                  systemImage: "arrow.counterclockwise")
-                                .font(.caption)
-                        }
-                        .disabled(busy)
+                        harnessRestartControls(
+                            provider: row.name.lowercased())
                     }
                 }
                 if rows.isEmpty && error == nil {
@@ -1575,22 +1578,155 @@ struct HarnessAdminView: View {
             await load()
         }
         .confirmationDialog(
-            "在 \(host) 重启 \(batchProvider.map { batchPanes($0).count } ?? 0) 个 \(batchProvider ?? "") 会话并接回原对话？终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。",
+            "在 \(host) 重启 \(batchProvider.map { batchPanes($0).count } ?? 0) 个 \(batchProvider ?? "") 会话并接回原对话？"
+                + Self.accessWarning(batchAccess)
+                + "终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。",
             isPresented: Binding(
                 get: { batchProvider != nil },
                 set: { if !$0 { batchProvider = nil } }),
             titleVisibility: .visible) {
             Button("全部重启续聊", role: .destructive) {
                 if let provider = batchProvider {
-                    Task { await restartBatch(provider) }
+                    let access = batchAccess
+                    Task {
+                        await restartBatch(provider,
+                                           access: access)
+                    }
                 }
                 batchProvider = nil
             }
             Button("取消", role: .cancel) { batchProvider = nil }
         }
+        .confirmationDialog(
+            singleConfirmTitle,
+            isPresented: Binding(
+                get: { singleTarget != nil },
+                set: { if !$0 { singleTarget = nil } }),
+            titleVisibility: .visible) {
+            Button("重启续聊", role: .destructive) {
+                if let target = singleTarget {
+                    Task { await restartSingle(target) }
+                }
+                singleTarget = nil
+            }
+            Button("取消", role: .cancel) {
+                singleTarget = nil
+            }
+        }
+    }
+
+    private static func accessWarning(_ access: String)
+        -> String {
+        access == "yolo"
+            ? "将开启 YOLO 完整授权，工具可直接执行命令。"
+            : access == "normal" ? "启动时不附加 YOLO 参数。" : ""
+    }
+
+    private static func fullAccess(_ access: String) -> Bool? {
+        access == "yolo" ? true
+            : access == "normal" ? false : nil
+    }
+
+    private var singleConfirmTitle: String {
+        guard let target = singleTarget else { return "" }
+        let pane = panes.first { $0.id == target.paneId }
+        let label = pane.map(paneLabel) ?? target.paneId
+        return "重启 " + label + " 并接回原对话？"
+            + Self.accessWarning(target.access)
+            + "终端滚动记录会清空。"
+    }
+
+    private func paneLabel(_ pane: Pane) -> String {
+        (pane.number.map { "#\($0) · " } ?? "")
+            + pane.displayTitle
+    }
+
+    @ViewBuilder
+    private func harnessRestartControls(provider: String)
+        -> some View {
+        let candidates = batchPanes(provider)
+        let access = Binding(
+            get: { accessByProvider[provider] ?? "" },
+            set: { accessByProvider[provider] = $0 })
+        let selected = Binding(
+            get: {
+                let current = paneByProvider[provider] ?? ""
+                return candidates.contains { $0.id == current }
+                    ? current : (candidates.first?.id ?? "")
+            },
+            set: {
+                paneByProvider[provider] = $0
+                // A mode choice belongs to this selection.
+                accessByProvider[provider] = ""
+            })
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("对话", selection: selected) {
+                ForEach(candidates) { pane in
+                    Text(paneLabel(pane)).tag(pane.id)
+                }
+            }
+            .font(.caption)
+            .disabled(busy)
+            Picker("重启权限", selection: access) {
+                Text("默认续聊").tag("")
+                Text("YOLO 完整授权").tag("yolo")
+                Text("不加 YOLO 参数").tag("normal")
+            }
+            .font(.caption)
+            .disabled(busy)
+            HStack(spacing: 8) {
+                Button {
+                    singleTarget = (
+                        provider: provider,
+                        paneId: selected.wrappedValue,
+                        access: access.wrappedValue)
+                } label: {
+                    Label("重启续聊",
+                          systemImage: "arrow.counterclockwise")
+                        .font(.caption)
+                }
+                .disabled(busy || selected.wrappedValue.isEmpty)
+                Button {
+                    batchAccess = access.wrappedValue
+                    batchProvider = provider
+                } label: {
+                    Label("全部重启续聊（\(candidates.count) 个会话）",
+                          systemImage: "arrow.counterclockwise")
+                        .font(.caption)
+                }
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func restartSingle(
+        _ target: (provider: String, paneId: String,
+                   access: String)
+    ) async {
+        busy = true
+        let requestedHost = host
+        do {
+            let result = try await api.restartResume(
+                paneId: target.paneId,
+                fullAccess: Self.fullAccess(target.access))
+            guard requestedHost == host else { busy = false; return }
+            notice = "已接回会话 "
+                + (result.sessionId ?? target.paneId)
+                + ((result.roomWarning ?? "").isEmpty
+                   ? "" : " · " + (result.roomWarning ?? ""))
+            error = nil
+        } catch {
+            if requestedHost == host {
+                self.error = error.localizedDescription
+            }
+        }
+        busy = false
+        if requestedHost == host { await load() }
     }
 
     private func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         busy = true
         // Host list for the picker: tmux hosts only (chat
         // account rows have no harness to manage), same
@@ -1610,12 +1746,23 @@ struct HarnessAdminView: View {
             }
             panes = hosts.first(where: { $0.id == host })?.panes ?? []
         }
-        do { rows = try await api.harnesses(host: host); error = nil }
-        catch { self.error = error.localizedDescription }
+        let requestedHost = host
+        do {
+            let fresh = try await api.harnesses(host: host)
+            guard generation == loadGeneration,
+                  requestedHost == host else { return }
+            rows = fresh
+            error = nil
+        } catch {
+            guard generation == loadGeneration,
+                  requestedHost == host else { return }
+            self.error = error.localizedDescription
+        }
         busy = false
     }
 
-    private func restartBatch(_ provider: String) async {
+    private func restartBatch(_ provider: String,
+                              access: String = "") async {
         busy = true
         // Web payload: local pane id (host prefix stripped),
         // provider, pane_pid as string.
@@ -1627,7 +1774,8 @@ struct HarnessAdminView: View {
         }
         do {
             let result = try await api.harnessRestartBatch(
-                host: host, panes: targets)
+                host: host, panes: targets,
+                fullAccess: Self.fullAccess(access))
             notice = "已提交批量重启：\(result.total ?? targets.count) 个会话，后台逐个接回"
             error = nil
         } catch {

@@ -229,6 +229,9 @@ struct Pane: Decodable, Identifiable, Hashable {
     /// tmux target string (session:window.pane), for search.
     var target: String?
     var botChat: String?
+    /// Bot profile display name when the server sends it
+    /// (room candidate rows merge panes by profile).
+    var botName: String?
     /// tmux pane_pid (stringly-typed); harness restart-batch
     /// identity check needs it, like web harness-maintenance.
     var panePid: String?
@@ -352,6 +355,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         case windowName = "window_name"
         case customName = "custom_name"
         case botChat = "bot_chat"
+        case botName = "bot_name"
         case panePid = "pane_pid"
         case sleepOwner = "sleep_owner"
         case sleepSession = "sleep_session"
@@ -379,6 +383,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         searchAliases = (try? c.decode([String].self, forKey: .searchAliases)) ?? []
         target = c.flexibleString(forKey: .target)
         botChat = c.flexibleString(forKey: .botChat)
+        botName = c.flexibleString(forKey: .botName)
         panePid = c.flexibleString(forKey: .panePid)
         sleepOwner = c.flexibleString(forKey: .sleepOwner)
         sleepSession = c.flexibleString(forKey: .sleepSession)
