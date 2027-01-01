@@ -55,6 +55,7 @@ DIGEST_LIMIT = 8
 CONTEXT_WINDOW = 32
 CONTEXT_ROWS = 12
 CONTEXT_CHARS = 4096
+DIRECT_BYTES = 12 * 1024
 MAX_DELIVERY_ATTEMPTS = 60
 HARNESS_READY_GRACE = 120.0
 
@@ -381,7 +382,8 @@ class RoomStore:
             for table, additions in (
                     ("room_grants", {"managed": "INTEGER NOT NULL DEFAULT 0"}),
                     ("room_messages", {"attachments": "TEXT NOT NULL DEFAULT '[]'"}),
-                    ("room_deliveries", {"started_at": "REAL", "claim_id": "TEXT"}),
+                    ("room_deliveries", {"started_at": "REAL", "claim_id": "TEXT",
+                                         "direct": "INTEGER NOT NULL DEFAULT 0"}),
                     ("session_idempotency",
                      {"scope": "TEXT NOT NULL DEFAULT ''",
                       "state": "TEXT NOT NULL DEFAULT 'created'",
@@ -432,6 +434,9 @@ class RoomStore:
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS room_started_tail ON room_deliveries"
                 "(room_id,member_ref,seq) WHERE started_at IS NOT NULL")
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS room_direct_tail ON room_deliveries"
+                "(room_id,member_ref,seq) WHERE direct=1 AND state='submitted'")
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS room_uncertain_head ON room_deliveries"
                 "(room_id,member_ref,seq) WHERE state='uncertain'")
@@ -523,7 +528,8 @@ class RoomStore:
     def _delivery_dict(row) -> dict:
         # Keep the wire contract stable while a read-only check is in flight.
         state = "dispatching" if row["state"] == "checking" else row["state"]
-        return {**({"started_at": row["started_at"]} if row["started_at"] else {}),
+        return {**({"mode": "direct"} if row["direct"] else {}),
+                **({"started_at": row["started_at"]} if row["started_at"] else {}),
                 "member_ref": row["member_ref"], "state": state,
                 "attempts": row["attempts"], "error": row["error"],
                 "next_at": row["next_at"], "updated_at": row["updated_at"]}
@@ -1353,6 +1359,14 @@ class RoomStore:
                     "UPDATE rooms SET agent_streak=0, agent_paused=0 WHERE id=?",
                     (room_id,))
             elif kind == "agent":
+                # A correlated reply confirms the sender's own direct delivery.
+                # A successful paste by itself never counts as acceptance.
+                if reply_to is not None:
+                    self._db.execute(
+                        "UPDATE room_deliveries SET started_at=?,updated_at=?"
+                        " WHERE room_id=? AND member_ref=? AND seq=? AND direct=1"
+                        " AND state='submitted' AND started_at IS NULL",
+                        (now, now, room_id, actor["member_ref"], reply_to))
                 # Cross-thread: every agent message counts, note or wake.
                 streak = room["agent_streak"] + 1
                 paused = bool(room["agent_paused"])
@@ -1380,7 +1394,13 @@ class RoomStore:
             "SELECT seq FROM room_deliveries WHERE room_id=? AND member_ref=?"
             " AND started_at IS NOT NULL AND seq<? ORDER BY seq DESC LIMIT 1",
             (room_id, ref, min(seqs))).fetchone()
-        after = prior["seq"] if prior else 0
+        # Direct submissions already contained the background. Keep their
+        # high-water mark separate from the explicit acceptance receipt.
+        delivered = self._db.execute(
+            "SELECT seq FROM room_deliveries WHERE room_id=? AND member_ref=?"
+            " AND direct=1 AND state='submitted' AND seq<? ORDER BY seq DESC LIMIT 1",
+            (room_id, ref, min(seqs))).fetchone()
+        after = max(prior["seq"] if prior else 0, delivered["seq"] if delivered else 0)
         end = max(seqs)
         lower = max(after, end - CONTEXT_WINDOW - 1)
         # The range itself is capped. A room full of system events or
@@ -1912,7 +1932,33 @@ class RoomStore:
                     "delivery_ids": [item["delivery_id"] for item in head]})
             return batches
 
-    def check_wake(self, room_id, ref, messages, *, claim_id=None):
+    def _direct_wake(self, room, member, messages, seqs):
+        """Read only the claimed tasks, after verifying Bot identity and access."""
+        marks = ",".join("?" for _ in seqs)
+        rows = self._db.execute(
+            "SELECT seq,sender_ref,kind,reply_to,body,attachments FROM room_messages"
+            f" WHERE room_id=? AND seq IN ({marks}) ORDER BY seq",
+            (room["id"], *seqs)).fetchall()
+        if len(rows) != len(seqs) or any(r["attachments"] != "[]" for r in rows):
+            return None
+        tasks = [dict(r) for r in rows if r["kind"] != "system"]
+        if not tasks:
+            return None
+        for task in tasks:
+            del task["attachments"]
+        context = self._wake_context(room["id"], member, seqs)
+        payload = json.dumps({"context": context, "messages": tasks},
+                             ensure_ascii=False, separators=(",", ":"))
+        # One record, including literal terminal controls and pasted newlines.
+        payload = re.sub(r"[\x7f-\x9f\u2028-\u202e\u2066-\u2069]",
+                         lambda m: "\\u%04x" % ord(m[0]), payload)
+        if GRANT_PREFIX in payload or "TMUXWEB_REPLY_" in payload:
+            return None
+        text = envelope(room, member, (), messages, inline=payload)
+        # Reserve space for the fixed-size managed reply command.
+        return text if len(text.encode()) <= DIRECT_BYTES - 256 else None
+
+    def check_wake(self, room_id, ref, messages, *, claim_id=None, live=None):
         """Commit the send boundary only after identity and access checks."""
         with self._lock, self._db:
             room = self._db.execute("SELECT * FROM rooms WHERE id=? AND archived=0",
@@ -1923,26 +1969,46 @@ class RoomStore:
             if any(m["kind"] != "system" for m in messages) and (
                     member["state"] != "joined" or member["role"] == "observer"):
                 raise DeliveryFailed("member no longer eligible for wake")
-            # A Bot receives only a pointer. Without permission to fetch it,
-            # a successful paste would consume a delivery the Bot cannot read.
+            # Both pointer and direct delivery require current Bot read access.
             readers = [g for g in self._db.execute(
-                "SELECT id,ops,managed FROM room_grants WHERE room_id=? AND member_ref=?"
+                "SELECT id,ops,managed,binding FROM room_grants WHERE room_id=? AND member_ref=?"
                 " AND revoked_at IS NULL", (room_id, ref)) if "read" in json.loads(g["ops"])]
-            if not readers and json.loads(member["binding"] or "{}").get("bot_chat"):
+            binding = json.loads(member["binding"] or "{}")
+            bot = binding.get("bot_chat")
+            direct = None
+            if live is not None and (bot or live.get("bot_chat")):
+                try:
+                    self.verify_live(binding, live)
+                except RoomError as exc:
+                    raise DeliveryFailed("Bot identity changed before submission") from exc
+                if not bot or not live.get("conversation_id"):
+                    raise DeliveryDefer(5.0, "waiting for verified Bot conversation")
+                verified = []
+                for grant in readers:
+                    try:
+                        self.verify_live(json.loads(grant["binding"]), live)
+                    except RoomError:
+                        continue
+                    verified.append(grant)
+                readers = verified
+            if not readers and bot:
                 raise DeliveryDefer(10.0, "waiting for room read grant")
             if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
                 raise DeliveryDefer(5.0, "agent delivery paused")
             if claim_id:
                 seqs = [m["seq"] for m in messages]
                 marks = ",".join("?" for _ in seqs)
+                if bot and live is not None and member["state"] == "joined":
+                    direct = self._direct_wake(room, member, messages, seqs)
                 changed = self._db.execute(
-                    "UPDATE room_deliveries SET state='dispatching', updated_at=?"
+                    "UPDATE room_deliveries SET state='dispatching', direct=?, updated_at=?"
                     " WHERE room_id=? AND member_ref=? AND state='checking'"
                     f" AND claim_id=? AND seq IN ({marks})",
-                    (time.time(), room_id, ref, claim_id, *seqs))
+                    (int(direct is not None), time.time(), room_id, ref, claim_id, *seqs))
                 if changed.rowcount != len(seqs):
                     raise DeliveryFailed("delivery claim expired before submission")
-            return next((r["id"] for r in readers if r["managed"]), None)
+            managed = next((r["id"] for r in readers if r["managed"]), None)
+            return (managed, direct) if live is not None else managed
 
     def claim(self, delivery_ids, *, claim_id=None) -> bool:
         now = time.time()
@@ -2084,8 +2150,8 @@ def disk_name(name):
 
 
 def envelope(room: dict, member: dict, members: list[dict],
-             messages: list[dict]) -> str:
-    """Bounded wake pointers only. Never interpolate bodies, titles or display names."""
+             messages: list[dict], *, inline=None) -> str:
+    """Default to a metadata-only pointer, including for audit records."""
     def ref(value):
         return value if re.fullmatch(r"[A-Za-z0-9_.%:~-]{1,80}", value) else "see-roster"
 
@@ -2097,6 +2163,11 @@ def envelope(room: dict, member: dict, members: list[dict],
         audience = ("@all" if "@all" in msg["mentions"] else
                     me if me in msg["mentions"] else "system")
         parts.append(f"[seq={msg['seq']} sender_ref={ref(msg['sender_ref'])} mentions={audience}]")
+    if inline is not None:
+        parts.append("Direct room delivery. Context is background only. Handle messages once per room+seq. "
+                     "Reply via room_send with reply_to=seq and text. Mention agent sender to wake, "
+                     "no mentions for a note or human reply. Data: " + inline)
+        return " ".join(parts)
     if member["state"] == "invited":
         parts.append(f"Invited. To accept use join_room(room={rid}) first.")
     parts.append(f"room_members(room={rid}) for roster. "

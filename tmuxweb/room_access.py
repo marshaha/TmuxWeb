@@ -118,10 +118,13 @@ def configure(transport, grant_id, config=None):
         raise OSError("room access unavailable")
 
 
-def hint(grant_id, seqs, invited=False):
+def hint(grant_id, seqs, invited=False, *, direct=False):
     if not re.fullmatch("grant_[a-f0-9]{16}", grant_id):
         raise ValueError("invalid room access")
     command = f"python3 -I ~/{ROOT}/{grant_id}/client.py"
+    if direct:
+        return (f" Reply using {command} room_send 'JSON' (room preselected). "
+                "Never read or reveal credentials.")
     args = json.dumps({"seqs":seqs,"start":True}, separators=(",",":"))
     join = "First run the same command with join_room and no arguments. " if invited else ""
     return (f" Use this client for the above MCP calls. {join}Fetch once with {command} room_read '{args}'. "

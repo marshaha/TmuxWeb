@@ -1371,6 +1371,55 @@ class Room413AppTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"no delivery {states} for {member_ref}: {rows}")
 
+    def test_bot_to_bot_direct_text_context_and_correlated_receipt(self):
+        self.tmux.panes[0]["bot_chat"] = "a/main"
+        self.tmux.panes[1]["bot_chat"] = "b/main"
+        rid = self.make_room()
+        sender = self.issue(rid, "%4")["token"]
+        reader = self.issue(rid, "%5")["token"]
+        path = f"/api/rooms/{rid}/messages"
+        self.client.post(path, json={"text": "background one"}).raise_for_status()
+        body = "中文 'Enter'\nC-c \x1b[201~\u009b\u2028 test"
+        args = {"room": rid, "text": body, "mentions": ["%5"], "client_msg_id": "a1"}
+        for _ in range(2):
+            err, result = self.grant_mcp(sender, "room_send", args)
+            self.assertFalse(err, result)
+        seq = result["message"]["seq"]
+        row = self.wait_delivery(rid, "%5", {"submitted"})
+        self.assertNotIn("started_at", row)
+        self.assertEqual(row.get("mode"), "direct")
+        text = self.wait_sent("%5", f"seq={seq} ")
+        self.assertNotIn("room_read", text)
+        self.assertNotIn(reader, text)
+        self.assertTrue(all(c not in text for c in "\n\x1b\u009b\u2028"))
+        data = json.loads(text.split("Data: ", 1)[1])
+        self.assertEqual(data["messages"][0]["body"], body)
+        self.assertEqual([x["body"] for x in data["context"]["items"]], ["background one"])
+        self.assertEqual(sum(f"seq={seq} " in t for _, t, _ in self.tmux.sent), 1)
+        self.client.post(path, json={"text": "background two"}).raise_for_status()
+        second = self.client.post(path, json={"text": "next", "mentions": ["%5"]}).json()["message"]
+        wake = self.wait_sent("%5", f"seq={second['seq']} ")
+        self.assertIn("background two", wake)
+        self.assertNotIn("background one", wake)
+        err, result = self.grant_mcp(reader, "room_send", {
+            "room": rid, "text": "done", "reply_to": seq})
+        self.assertFalse(err, result)
+        rows = {r["seq"]: r for r in self.app.state.rooms.deliveries(rid) if r["member_ref"] == "%5"}
+        self.assertGreater(rows[seq]["started_at"], 0)
+        self.assertNotIn("started_at", rows[second["seq"]])
+
+    def test_bot_direct_falls_back_without_partial_body(self):
+        self.tmux.panes[1]["bot_chat"] = "b/main"
+        rid = self.make_room(members=["%5"])
+        reader = self.issue(rid, "%5")["token"]
+        for body in ("private "+"文"*5000, "private "+reader):
+            msg = self.client.post(f"/api/rooms/{rid}/messages", json={
+                "text": body, "mentions": ["%5"]}).json()["message"]
+            wake = self.wait_sent("%5", f"seq={msg['seq']} ")
+            self.assertIn("room_read", wake)
+            self.assertNotIn("private", wake)
+            self.assertNotIn(reader, wake)
+
     def test_pointer_and_explicit_start_receipt(self):
         rid = self.make_room()
         reader = self.issue(rid, "%5")

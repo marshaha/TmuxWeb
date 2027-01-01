@@ -14849,20 +14849,27 @@ def create_app(
             raise room_mod.DeliveryDefer(
                 5.0, "pane has a pending permission/form prompt")
         # State may have changed during network and transcript reads.
-        managed = await room_op(room_store.check_wake, room["id"], ref, messages, claim_id=claim_id)
+        live = dict(pane_pid=live_pid, session=pane.get("session"), machine=live_machine,
+                    bot_chat=pane.get("bot_chat"), provider=provider,
+                    conversation_id=live_conversation)
+        managed, direct = await room_op(room_store.check_wake, room["id"], ref, messages,
+                                        claim_id=claim_id, live=live)
+        if direct:
+            text = direct
         if managed:
             text += room_access.hint(managed, [m["seq"] for m in messages],
-                                     member.get("state") == "invited")
+                                     member.get("state") == "invited", direct=bool(direct))
         try:
             sent = await asyncio.to_thread(transport.send, actual, text, True,
                                            pane=pane)
         except HTTPException as exc:
+            reason = f"Bot submission HTTP {exc.status_code}" if direct else str(exc.detail)
             if exc.status_code == 409:
-                raise room_mod.DeliveryDefer(5.0, str(exc.detail)) from exc
-            raise room_mod.DeliveryUncertain(str(exc.detail)) from exc
+                raise room_mod.DeliveryDefer(5.0, reason) from exc
+            raise room_mod.DeliveryUncertain(reason) from exc
         except Exception as exc:  # noqa: BLE001 - the paste may have landed
-            raise room_mod.DeliveryUncertain(
-                f"{type(exc).__name__}: {exc}") from exc
+            reason = type(exc).__name__ if direct else f"{type(exc).__name__}: {exc}"
+            raise room_mod.DeliveryUncertain(reason) from exc
         if sent is False:
             raise room_mod.DeliveryUncertain("pasted but not submitted")
 

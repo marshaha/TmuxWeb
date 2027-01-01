@@ -125,6 +125,12 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
   明示，**永不粘进 shell、永不投 rebound pane**（pid/session/
   bot_chat/machine/provider 投递前重验）。
 
+## 0.234.0 内部 Bot 直送
+
+- 已加入且有当前读取授权的 Bot 在收到提及时，服务器核对 tmux 窗格、进程、原生会话和空闲状态，将限量背景和本批正文作为单行 JSON 粘贴并提交。人和 Bot 都可以发起。Bot 用房间的 `room_send` 发言，无需调用 `send_agent` 或轮询外部信箱。无提及仍为静默记录。
+- `deliveries[].mode=direct` 表示正文直送。已提交只表示输入已提交。收件 Bot 用 `reply_to` 回复对应序号才为该条直送补记接单时间，也可显式接单。增量背景排除该成员此前已直送的部分。
+- 单次最多 12 KiB。含附件、过长或含授权及回执标记的批次沿用下面的指针协议，避免截断任务。普通窗格、邀请和纯系统通知也沿用指针。外部机器人不使用 tmux 直送，暂无房间成员权限。
+
 ## 0.227.0 投递协议
 
 - 现有 tmux 会话、Bot 和结构化客户端保持原模式。唤醒只通过现有输入通道发送房间编号、收件人、名册版本、序号、发送者和提及范围。正文、名称、凭据不会进入唤醒提示。单批最多 8 条。
@@ -266,7 +272,7 @@ create_session 幂等记录。
    消息的 attachments 数组用于卡片、预览和下载，文件内容不进轮询响应。
    GET `/api/rooms/{id}/files/{file_id}`，下载加 `?download=1`。
    需要房主登录或该房间有效成员的 read 授权头，未发出的文件不可读。
-3. 唤醒仍然只发送短指针。收到唤醒的成员调用
+3. 有附件的唤醒仍然只发送短指针。收到唤醒的成员调用
    `room_read(room=..., seqs=[...], start=true)`，返回的 attachments[].path 和
    attachment_prompt 使用接收端绝对路径。同机或同路径共享挂载的内容通过 SHA-256 校验后复用。
    跨主机不匹配时，服务端复用 MCP send_file 的分块传输，复制到接收端
