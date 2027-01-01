@@ -2772,7 +2772,7 @@ do {
 
 // 0.233-0.240 alignment: blocked deliveries, role briefs,
 // Bot-dedicated candidates, child/YOLO launch options,
-// Slack status/validation.
+// Slack status/link-out.
 do {
     let json = """
     {"seq":9,"kind":"user","body":"later","setup":true,
@@ -2935,26 +2935,161 @@ do {
     check(SlackLogic.httpsOrigin(
         URL(string: "http://100.123.123.3:8787")!) == nil,
           "align0240: slack http origin rejected")
-    check(SlackLogic.isValidChannelId("C12345")
-          && !SlackLogic.isValidChannelId("U12345")
-          && SlackLogic.isValidPeerId("U12345"),
-          "align0240: slack id shapes")
-    check(SlackLogic.isValidConfigToken("abcd1234efgh")
-          && !SlackLogic.isValidConfigToken("xoxb-1234567890"),
-          "align0240: config token is not a bot token")
-    check(SlackLogic.manifestJSON(
-        botName: "dot", kind: "private",
-        callback: "https://example.org/cb", complete: false)
-            .contains("groups:history"),
-          "align0240: private manifest scope")
-    check(!SlackLogic.manifestJSON(
-        botName: "dot", kind: "private",
-        callback: "https://example.org/cb", complete: false)
-            .contains("request_url"),
-          "align0240: initial manifest has no callback")
+    check(SlackLogic.webSettingsURL(
+        URL(string: "https://example.org:8443/x")!)?.absoluteString
+            == "https://example.org:8443/?settings=1",
+          "align0240: slack web settings link-out")
+    check(SlackLogic.webSettingsURL(
+        URL(string: "http://100.123.123.3:8787")!) == nil,
+          "align0240: slack link-out needs https")
     check(SlackLogic.recentLine(slack.recent[0])
             == "a · 已答复",
           "align0240: slack recent line")
+}
+
+
+// #229 review fixes: blocked-row identity, brief retry
+// preservation, candidate name upgrade, harness restart
+// choice binding.
+do {
+    // Blocker N→M under the same member resets state.
+    var row = RoomLogic.BlockedRowState()
+    let keyN = RoomLogic.blockedRowKey(
+        scope: "p|s|r", memberRef: "%1", blockedSeq: 4)
+    let keyM = RoomLogic.blockedRowKey(
+        scope: "p|s|r", memberRef: "%1", blockedSeq: 7)
+    row.retarget(key: keyN)
+    _ = row.toggleExpanded()
+    check(row.beginLoad(), "review229: blocked load begins")
+    check(row.finishLoad(key: keyN, preview: "old"),
+          "review229: blocked preview lands")
+    check(row.beginResolve(), "review229: resolve busy")
+    row.retarget(key: keyM)
+    check(row.preview == nil && !row.busy && !row.expanded
+          && !row.loading,
+          "review229: N to M resets preview and busy")
+    check(!row.finishLoad(key: keyN, preview: "stale"),
+          "review229: late N preview rejected")
+    check(!row.finishResolve(key: keyN, action: "skip",
+                             success: true),
+          "review229: late N resolve rejected")
+    // Disappear/return: loading cleared, same-key preview
+    // retained, failed skip recovers buttons.
+    row.retarget(key: keyM)
+    _ = row.toggleExpanded()
+    check(row.beginLoad(), "review229: M load begins")
+    row.disappear()
+    check(!row.loading && row.expanded,
+          "review229: disappear clears loading only")
+    check(row.beginLoad(), "review229: return reloads")
+    check(row.finishLoad(key: keyM, preview: "m"),
+          "review229: M preview lands")
+    check(row.beginResolve(), "review229: M resolve busy")
+    check(row.finishResolve(key: keyM, action: "skip",
+                            success: false)
+          && !row.busy && row.preview == "m",
+          "review229: failed skip recovers buttons")
+    check(row.beginResolve(), "review229: retry after failure")
+    check(row.finishResolve(key: keyM, action: "retry",
+                            success: true) && !row.busy,
+          "review229: ack settles resolve")
+
+    // setup_error preservation: only with member+prompt+
+    // error; failure keeps state, success clears.
+    check(RoomLogic.BriefRetryState.make(
+        memberRef: nil, memberName: "x", prompt: "p",
+        setupError: "boom", clientMsgId: "c1") == nil,
+          "review229: brief retry needs member")
+    check(RoomLogic.BriefRetryState.make(
+        memberRef: "%9", memberName: "x", prompt: "p",
+        setupError: nil, clientMsgId: "c1") == nil,
+          "review229: no setup error no retry state")
+    var brief = RoomLogic.BriefRetryState.make(
+        memberRef: "%9", memberName: "Bot", prompt: "role",
+        setupError: "boom", clientMsgId: "c1")!
+    check(brief.beginRetry() && !brief.beginRetry(),
+          "review229: brief retry single-flight")
+    check(!brief.finishRetry(success: false, error: "again")
+          && brief.error == "again" && !brief.busy
+          && brief.clientMsgId == "c1",
+          "review229: brief failure keeps same intent")
+    check(brief.beginRetry()
+          && brief.finishRetry(success: true, error: nil),
+          "review229: brief success clears")
+
+    // Candidate Bot name: stable ID until a later pane
+    // supplies bot_name; harness shown in meta.
+    func botCand(_ target: String, _ botName: String?,
+                 _ title: String)
+        -> RoomLogic.CandidateInput {
+        RoomLogic.CandidateInput(
+            target: target, hostId: "localhost",
+            hostName: "localhost", paneNumber: 1,
+            name: title, botChat: "abc/chat",
+            botName: botName, provider: "kimi",
+            searchText: title)
+    }
+    let unnamed = RoomLogic.mergeCandidates(
+        [botCand("%1", nil, "random chat title")],
+        joinedBotKeys: [])
+    check(unnamed.first?.name == "abc",
+          "review229: bot id over chat title")
+    check(unnamed.first?.meta.contains("Kimi") == true,
+          "review229: bot candidate shows harness")
+    let upgraded = RoomLogic.mergeCandidates(
+        [botCand("%1", nil, "random chat title"),
+         botCand("%2", "MyBot", "other title")],
+        joinedBotKeys: [])
+    check(upgraded.count == 1
+          && upgraded.first?.name == "MyBot",
+          "review229: later bot_name upgrades row")
+
+    // Harness restart choice binding.
+    typealias HR = HarnessRestartLogic
+    let paneA = HR.PaneIdentity(id: "%1", pid: "10",
+                                provider: "codex")
+    let paneB = HR.PaneIdentity(id: "%1", pid: "11",
+                                provider: "codex")
+    var choices: [String: String] = [:]
+    choices[HR.choiceKey(host: "h1", provider: "codex",
+                         paneId: "%1", panePid: "10")] = "yolo"
+    check(HR.access(choices: choices, host: "h1",
+                    provider: "codex", pane: paneA) == "yolo",
+          "review229: exact choice kept")
+    check(HR.access(choices: choices, host: "h2",
+                    provider: "codex", pane: paneA) == "",
+          "review229: same provider other host cleared")
+    check(HR.access(choices: choices, host: "h1",
+                    provider: "codex", pane: paneB) == "",
+          "review229: reused pane id new pid cleared")
+    check(HR.access(choices: choices, host: "h1",
+                    provider: "codex", pane: nil) == "",
+          "review229: missing pane no choice")
+    check(HR.fullAccess("") == nil
+          && HR.fullAccess("yolo") == true
+          && HR.fullAccess("normal") == false,
+          "review229: omission true false")
+    check(HR.identitiesChanged(old: [paneA], new: [paneB])
+          && !HR.identitiesChanged(old: [paneA], new: [paneA]),
+          "review229: identity change detection")
+    let choice = HR.Choice(host: "h1", provider: "codex",
+                           paneId: "%1", panePid: "10",
+                           access: "yolo")
+    check(HR.isCurrent(choice, host: "h1", panes: [paneA])
+          && !HR.isCurrent(choice, host: "h2", panes: [paneA])
+          && !HR.isCurrent(choice, host: "h1", panes: [paneB]),
+          "review229: confirmation bound to host and pid")
+    let batch = HR.batch(
+        host: "h1", provider: "codex", access: "normal",
+        panes: [HR.PaneIdentity(id: "kid~%3", pid: "30",
+                                provider: "codex"),
+                HR.PaneIdentity(id: "%4", pid: "40",
+                                provider: "kimi")])
+    check(batch.targets.count == 1
+          && batch.targets[0].pane == "%3"
+          && batch.targets[0].pid == "30"
+          && batch.access == "normal",
+          "review229: batch snapshot exact targets")
 }
 
 if failures > 0 {

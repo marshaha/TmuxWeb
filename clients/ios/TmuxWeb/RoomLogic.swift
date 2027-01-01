@@ -1814,11 +1814,19 @@ enum RoomLogic {
             }
             if !botId.isEmpty {
                 metaParts.append("Bot · 房间专属")
-            } else if let provider = roomNonEmpty(
-                        input.provider) {
+            }
+            if let provider = roomNonEmpty(input.provider) {
                 metaParts.append(harnessName(provider: provider))
             }
-            let name = roomNonEmpty(input.botName) ?? input.name
+            // A Bot row is the profile, not whichever chat
+            // pane surfaced first: without a profile name
+            // show the stable Bot ID, never an arbitrary
+            // chat title. A later pane carrying bot_name
+            // upgrades the merged row in place (no per-pane
+            // lookups).
+            let profileName = roomNonEmpty(input.botName)
+            let name = profileName
+                ?? (botId.isEmpty ? input.name : botId)
             let hay = [name, metaParts.joined(separator: " · "),
                        harnessName(provider: input.provider),
                        input.target, input.botChat ?? "",
@@ -1826,6 +1834,14 @@ enum RoomLogic {
                 .joined(separator: " ").lowercased()
             if !botId.isEmpty, let index = profileIndex[key] {
                 rows[index].haystack += " " + hay
+                if let profileName,
+                   rows[index].name == botId {
+                    rows[index].name = profileName
+                }
+                if rows[index].agent == nil {
+                    rows[index].agent =
+                        roomNonEmpty(input.agent)
+                }
                 continue
             }
             if !botId.isEmpty {
@@ -1880,6 +1896,144 @@ enum RoomLogic {
         return message.deliveries.contains {
             $0.memberRef == memberRef
                 && deliveryKind($0.state) == .uncertain
+        }
+    }
+
+    /// Identity of one blocked-delivery row: profile/room
+    /// scope + member + the blocked seq. When the blocker
+    /// moves N→M the key changes and the row state resets —
+    /// the old preview/busy must never ride onto M.
+    static func blockedRowKey(scope: String, memberRef: String,
+                              blockedSeq: Int) -> String {
+        scope + "|" + memberRef + "|" + String(blockedSeq)
+    }
+
+    /// Blocked-row UI state machine (deterministic):
+    /// retargeting to a new key resets everything, late
+    /// load/resolve completions for an old key are
+    /// rejected, disappearance clears loading (a cancelled
+    /// fetch must not wedge the row), and resolve stays
+    /// busy until the server acknowledgement lands —
+    /// failure recovers the buttons with the preview kept.
+    struct BlockedRowState: Equatable {
+        var key: String = ""
+        var expanded = false
+        var loading = false
+        var preview: String?
+        var note: String?
+        var busy = false
+
+        mutating func retarget(key: String) {
+            if key != self.key {
+                self = BlockedRowState(key: key)
+            }
+        }
+
+        mutating func disappear() {
+            loading = false
+        }
+
+        mutating func toggleExpanded() -> Bool {
+            expanded.toggle()
+            return expanded
+        }
+
+        mutating func beginLoad() -> Bool {
+            guard expanded, preview == nil, !loading
+            else { return false }
+            loading = true
+            note = nil
+            return true
+        }
+
+        mutating func finishLoad(key: String,
+                                 preview: String?) -> Bool {
+            guard key == self.key else { return false }
+            loading = false
+            if let preview {
+                self.preview = preview
+            } else {
+                note = "投递状态已变化，正在刷新"
+            }
+            return true
+        }
+
+        mutating func failLoad(key: String) -> Bool {
+            guard key == self.key else { return false }
+            loading = false
+            expanded = false
+            note = "读取失败，请重新展开"
+            return true
+        }
+
+        mutating func beginResolve() -> Bool {
+            guard !busy, preview != nil else { return false }
+            busy = true
+            note = nil
+            return true
+        }
+
+        mutating func finishResolve(key: String,
+                                    action: String,
+                                    success: Bool) -> Bool {
+            guard key == self.key else { return false }
+            busy = false
+            note = success
+                ? (action == "retry"
+                   ? "已提交重试，队列将继续"
+                   : "已跳过，队列将继续")
+                : "处理失败，请重试"
+            return true
+        }
+    }
+
+    /// A create-harness setup_error preserved by the
+    /// parent members surface: the member already exists,
+    /// only the role brief failed. Retry goes through
+    /// /members/brief for that exact member — never a
+    /// second create. One client_msg_id per retry intent,
+    /// reused across failed attempts.
+    struct BriefRetryState: Equatable {
+        var memberRef: String
+        var memberName: String
+        var prompt: String
+        var clientMsgId: String
+        var error: String
+        var busy = false
+
+        static func make(memberRef: String?,
+                         memberName: String,
+                         prompt: String?,
+                         setupError: String?,
+                         clientMsgId: String)
+            -> BriefRetryState? {
+            guard let ref = roomNonEmpty(memberRef),
+                  let prompt = roomNonEmpty(prompt),
+                  let error = roomNonEmpty(setupError)
+            else { return nil }
+            return BriefRetryState(
+                memberRef: ref, memberName: memberName,
+                prompt: prompt, clientMsgId: clientMsgId,
+                error: error)
+        }
+
+        mutating func beginRetry() -> Bool {
+            guard !busy else { return false }
+            busy = true
+            return true
+        }
+
+        /// Returns true when the notice may be cleared
+        /// (brief queued); failure keeps the state with
+        /// the fresh error for another retry.
+        mutating func finishRetry(success: Bool,
+                                  error: String?) -> Bool {
+            busy = false
+            if success { return true }
+            if let error = roomNonEmpty(error) {
+                self.error = error
+            }
+            return false
         }
     }
 

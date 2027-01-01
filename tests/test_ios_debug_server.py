@@ -166,6 +166,8 @@ class DebugServerTest(unittest.TestCase):
              str(IOS / "AgentsLogic.swift"),
              str(IOS / "ShareGuestLogic.swift"),
              str(IOS / "TranscriptCacheLogic.swift"),
+             str(IOS / "SlackLogic.swift"),
+             str(IOS / "HarnessRestartLogic.swift"),
              str(CASES), "-o", "/tmp/debug_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

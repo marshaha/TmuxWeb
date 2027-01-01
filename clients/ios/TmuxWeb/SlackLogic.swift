@@ -12,24 +12,13 @@ import Foundation
 //              webhook_conflict,recent:[...],probe?,
 //              setup?:{id,phase,kind,app,team,channel,
 //                      peer,callback,error}}
-//   PUT    /api/ext-bots/{name}/slack
-//          {revision,channel_type,channel,peer,token,secret}
-//          (manual connect; credentials write-only)
 //   DELETE /api/ext-bots/{name}/slack?revision=
 //   POST   /api/ext-bots/{name}/slack/test?revision=&probe=1
-//   POST   /api/ext-bots/{name}/slack/automatic
-//          {action:start,kind,config} |
-//          {action:lookup,id,link} |
-//          {action:confirm,id,channel,peer} |
-//          {action:cancel,id}
-//          (Origin must be this server's HTTPS origin)
-//   GET    /api/ext-bots/{name}/slack/install
-//          (owner session -> Slack OAuth redirect; the
-//          callback lands on .../slack/oauth server-side)
 //
-// Credentials are never decoded: the status payload carries
-// none, and the manual/automatic inputs live only in view
-// state until the one request that sends them.
+// Option (a): setup (manual/automatic/install) is Web
+// settings only. Native never sees a credential: the
+// status payload carries none and no native surface
+// accepts one.
 
 struct SlackRecentPost: Decodable, Equatable, Hashable,
                         Identifiable {
@@ -208,28 +197,8 @@ fileprivate extension KeyedDecodingContainer {
 }
 
 enum SlackLogic {
-    /// Channel kinds the wizard offers (Web select).
-    static let channelKinds = ["private", "public"]
-
-    static func kindLabel(_ kind: String) -> String {
-        kind == "public" ? "公开频道" : "私密频道（推荐）"
-    }
-
-    /// Bot scopes for the kind (least privilege, Web).
-    static func scopes(kind: String) -> [String] {
-        ["chat:write",
-         kind == "public" ? "channels:history"
-                          : "groups:history"]
-    }
-
-    static func eventName(kind: String) -> String {
-        kind == "public" ? "message.channels" : "message.groups"
-    }
-
     /// HTTPS origin of the configured server, or nil when
-    /// Slack could never reach the callback (http / no
-    /// host). Automatic setup and the manual callback both
-    /// require this exact origin.
+    /// it is not an HTTPS address Slack could call back.
     static func httpsOrigin(_ baseURL: URL) -> String? {
         guard baseURL.scheme?.lowercased() == "https",
               let host = baseURL.host, !host.isEmpty
@@ -241,94 +210,15 @@ enum SlackLogic {
         return origin
     }
 
-    /// Event callback URL shown/copied in the manual wizard.
-    static func callbackURL(origin: String,
-                            botName: String) -> String {
-        origin + "/api/ext-bots/"
-            + (botName.addingPercentEncoding(
-                withAllowedCharacters: .alphanumerics)
-               ?? botName)
-            + "/slack/events"
-    }
-
-    /// Manual-create manifests (Web slackManifests): the
-    /// initial one carries no credential and no callback;
-    /// the complete one adds the event subscription.
-    static func manifestJSON(botName: String, kind: String,
-                             callback: String?,
-                             complete: Bool) -> String {
-        var root: [String: Any] = [
-            "display_information": [
-                "name": "TW Bridge " + botName],
-            "features": ["bot_user": [
-                "display_name": "tw-" + botName,
-                "always_online": false]],
-            "oauth_config": ["scopes": [
-                "bot": scopes(kind: kind)]],
-        ]
-        if complete, let callback {
-            root["settings"] = ["event_subscriptions": [
-                "request_url": callback,
-                "bot_events": [eventName(kind: kind)]]]
+    /// Verified Web settings entry for link-out setup:
+    /// the console opens settings on ?settings=1 (and
+    /// strips the parameter). Nil unless the server is on
+    /// an HTTPS origin — never carries cookies, tokens or
+    /// secret parameters.
+    static func webSettingsURL(_ baseURL: URL) -> URL? {
+        httpsOrigin(baseURL).flatMap {
+            URL(string: $0 + "/?settings=1")
         }
-        let data = (try? JSONSerialization.data(
-            withJSONObject: root,
-            options: [.prettyPrinted, .sortedKeys])) ?? Data()
-        return String(data: data, encoding: .utf8) ?? "{}"
-    }
-
-    /// Slack create-app link with the initial manifest
-    /// prefilled (no credential, no callback inside).
-    static func createAppURL(botName: String,
-                             kind: String) -> URL? {
-        let manifest = manifestJSON(
-            botName: botName, kind: kind, callback: nil,
-            complete: false)
-        var comps = URLComponents(
-            string: "https://api.slack.com/apps")
-        comps?.queryItems = [
-            URLQueryItem(name: "new_app", value: "1"),
-            URLQueryItem(name: "manifest_json",
-                         value: manifest),
-        ]
-        return comps?.url
-    }
-
-    // MARK: - field validation (server shapes)
-
-    static func isValidChannelId(_ value: String) -> Bool {
-        matches(value, pattern: "^[CG][A-Z0-9]{5,20}$")
-    }
-
-    static func isValidPeerId(_ value: String) -> Bool {
-        matches(value, pattern: "^[UW][A-Z0-9]{5,20}$")
-    }
-
-    static func isValidBotToken(_ value: String) -> Bool {
-        matches(value, pattern: "^xoxb-[\\w.-]{10,500}$")
-    }
-
-    static func isValidSigningSecret(_ value: String) -> Bool {
-        (16...128).contains(value.count)
-            && value.unicodeScalars.allSatisfy {
-                $0.value >= 33 && $0.value <= 126
-            }
-    }
-
-    /// App Configuration Access Token for background
-    /// create: never a Bot/user token (server rejects
-    /// xoxb-/xoxp-/xoxe-1- prefixes).
-    static func isValidConfigToken(_ value: String) -> Bool {
-        matches(value, pattern: "^[a-zA-Z0-9_.-]{12,1024}$")
-            && !value.hasPrefix("xoxb-")
-            && !value.hasPrefix("xoxp-")
-            && !value.hasPrefix("xoxe-1-")
-    }
-
-    private static func matches(_ value: String,
-                                pattern: String) -> Bool {
-        value.range(of: pattern,
-                    options: .regularExpression) != nil
     }
 
     // MARK: - status presentation (Web paint)
@@ -381,21 +271,22 @@ enum SlackLogic {
             hint = "正在创建应用并配置签名回调…"
         case "failed":
             hint = "请先在 Slack 应用页检查创建结果，"
-                + "以免重复创建。可取消设置，"
+                + "以免重复创建。可在 Web 设置中取消，"
                 + "再手动接入已有应用。"
         case "install":
-            hint = "已创建应用。请在 Slack 授权安装，"
-                + "完成后返回本页。"
+            hint = "已创建应用。请在 Web 设置中前往 Slack "
+                + "授权安装，完成后返回本页刷新。"
         case "exchanging":
             hint = "正在验证 Slack 授权…"
         case "channel":
             hint = "请邀请 tw-" + botName
                 + " 和目标成员加入专用频道，"
-                + "复制该成员的一条顶层消息链接。"
+                + "再在 Web 设置中粘贴该成员的"
+                + "一条顶层消息链接。"
         case "lookup":
             hint = "正在识别目标…"
         case "confirm":
-            hint = "请核对下方目标。更换链接后请重新识别。"
+            hint = "请在 Web 设置中核对目标并确认启用。"
         case "saving":
             hint = "正在验证并启用…"
         default:
@@ -418,10 +309,6 @@ enum SlackLogic {
         default:
             return nil
         }
-    }
-
-    static func canCancel(phase: String) -> Bool {
-        phase != "creating" && phase != "saving"
     }
 
     /// Confirm-target line shown before enabling forwarding.

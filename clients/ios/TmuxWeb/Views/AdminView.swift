@@ -1489,14 +1489,22 @@ struct HarnessAdminView: View {
     @State private var error: String?
     @State private var busy = false
     @State private var panes: [Pane] = []
-    @State private var batchProvider: String?
-    @State private var batchAccess = ""
-    @State private var accessByProvider: [String: String] = [:]
+    /// Host the rows/panes on screen belong to; controls
+    /// stay disabled until it matches the picked host, so
+    /// a failed load never enables the prior host's rows.
+    @State private var loadedHost: String?
+    /// Permission choices keyed by exact host/provider/
+    /// pane id+pid (HarnessRestartLogic.choiceKey) — a
+    /// choice never survives a host switch, a pane
+    /// identity change, or an implicit pane fallback.
+    @State private var accessChoices: [String: String] = [:]
     @State private var paneByProvider: [String: String] = [:]
-    @State private var singleTarget: (provider: String,
-                                     paneId: String,
-                                     access: String)?
+    @State private var singleTarget:
+        HarnessRestartLogic.Choice?
+    @State private var batchTarget:
+        HarnessRestartLogic.Batch?
     @State private var loadGeneration = 0
+    @State private var actionGeneration = 0
     @State private var notice: String?
 
     /// Web harness-maintenance resumable set.
@@ -1505,6 +1513,29 @@ struct HarnessAdminView: View {
 
     private func batchPanes(_ provider: String) -> [Pane] {
         panes.filter { ($0.provider ?? "") == provider }
+    }
+
+    private func identity(_ pane: Pane)
+        -> HarnessRestartLogic.PaneIdentity {
+        HarnessRestartLogic.PaneIdentity(
+            id: pane.id, pid: pane.panePid ?? "",
+            provider: pane.provider ?? "")
+    }
+
+    private var identities: [HarnessRestartLogic.PaneIdentity] {
+        panes.map(identity)
+    }
+
+    /// Drop every choice/confirmation tied to the old
+    /// host or pane identities, and invalidate in-flight
+    /// action writes.
+    private func clearChoices() {
+        accessChoices = [:]
+        paneByProvider = [:]
+        singleTarget = nil
+        batchTarget = nil
+        actionGeneration += 1
+        busy = false
     }
 
     var body: some View {
@@ -1526,9 +1557,16 @@ struct HarnessAdminView: View {
                         }
                     }
                     .disabled(busy)
-                    .onChange(of: host) {
-                        // Programmatic fix-up inside load()
-                        // (busy) must not re-enter load.
+                    .onChange(of: host) { _, newHost in
+                        // Host identity changed: prior rows
+                        // and choices are not this host's.
+                        if loadedHost != newHost {
+                            rows = []
+                            panes = []
+                            loadedHost = nil
+                            notice = nil
+                            clearChoices()
+                        }
                         if !busy { Task { await load() } }
                     }
                 }
@@ -1562,6 +1600,7 @@ struct HarnessAdminView: View {
                     // restart permission mode, resume the
                     // same conversation(s) (0.237).
                     if Self.resumable.contains(row.name.lowercased()),
+                       loadedHost == host,
                        !batchPanes(row.name.lowercased()).isEmpty {
                         harnessRestartControls(
                             provider: row.name.lowercased())
@@ -1578,24 +1617,19 @@ struct HarnessAdminView: View {
             await load()
         }
         .confirmationDialog(
-            "在 \(host) 重启 \(batchProvider.map { batchPanes($0).count } ?? 0) 个 \(batchProvider ?? "") 会话并接回原对话？"
-                + Self.accessWarning(batchAccess)
-                + "终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。",
+            batchConfirmTitle,
             isPresented: Binding(
-                get: { batchProvider != nil },
-                set: { if !$0 { batchProvider = nil } }),
+                get: { batchTarget != nil },
+                set: { if !$0 { batchTarget = nil } }),
             titleVisibility: .visible) {
-            Button("全部重启续聊", role: .destructive) {
-                if let provider = batchProvider {
-                    let access = batchAccess
-                    Task {
-                        await restartBatch(provider,
-                                           access: access)
-                    }
+            if let batch = batchTarget,
+               batch.host == host {
+                Button("全部重启续聊", role: .destructive) {
+                    batchTarget = nil
+                    Task { await restartBatch(batch) }
                 }
-                batchProvider = nil
             }
-            Button("取消", role: .cancel) { batchProvider = nil }
+            Button("取消", role: .cancel) { batchTarget = nil }
         }
         .confirmationDialog(
             singleConfirmTitle,
@@ -1603,11 +1637,13 @@ struct HarnessAdminView: View {
                 get: { singleTarget != nil },
                 set: { if !$0 { singleTarget = nil } }),
             titleVisibility: .visible) {
-            Button("重启续聊", role: .destructive) {
-                if let target = singleTarget {
+            if let target = singleTarget,
+               HarnessRestartLogic.isCurrent(
+                target, host: host, panes: identities) {
+                Button("重启续聊", role: .destructive) {
+                    singleTarget = nil
                     Task { await restartSingle(target) }
                 }
-                singleTarget = nil
             }
             Button("取消", role: .cancel) {
                 singleTarget = nil
@@ -1622,13 +1658,20 @@ struct HarnessAdminView: View {
             : access == "normal" ? "启动时不附加 YOLO 参数。" : ""
     }
 
-    private static func fullAccess(_ access: String) -> Bool? {
-        access == "yolo" ? true
-            : access == "normal" ? false : nil
+    private var batchConfirmTitle: String {
+        guard let batch = batchTarget else { return "" }
+        return "在 \(batch.host) 重启 \(batch.targets.count) 个 "
+            + "\(batch.provider) 会话并接回原对话？"
+            + Self.accessWarning(batch.access)
+            + "终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。"
     }
 
     private var singleConfirmTitle: String {
         guard let target = singleTarget else { return "" }
+        guard HarnessRestartLogic.isCurrent(
+            target, host: host, panes: identities) else {
+            return "会话已变化，请重新选择。"
+        }
         let pane = panes.first { $0.id == target.paneId }
         let label = pane.map(paneLabel) ?? target.paneId
         return "重启 " + label + " 并接回原对话？"
@@ -1645,19 +1688,26 @@ struct HarnessAdminView: View {
     private func harnessRestartControls(provider: String)
         -> some View {
         let candidates = batchPanes(provider)
-        let access = Binding(
-            get: { accessByProvider[provider] ?? "" },
-            set: { accessByProvider[provider] = $0 })
+        let selectedPane = candidates.first {
+            $0.id == (paneByProvider[provider] ?? "")
+        } ?? candidates.first
         let selected = Binding(
+            get: { selectedPane?.id ?? "" },
+            set: { paneByProvider[provider] = $0 })
+        let access = Binding(
             get: {
-                let current = paneByProvider[provider] ?? ""
-                return candidates.contains { $0.id == current }
-                    ? current : (candidates.first?.id ?? "")
+                HarnessRestartLogic.access(
+                    choices: accessChoices, host: host,
+                    provider: provider,
+                    pane: selectedPane.map(identity))
             },
-            set: {
-                paneByProvider[provider] = $0
-                // A mode choice belongs to this selection.
-                accessByProvider[provider] = ""
+            set: { value in
+                guard let pane = selectedPane else { return }
+                let key = HarnessRestartLogic.choiceKey(
+                    host: host, provider: provider,
+                    paneId: pane.id,
+                    panePid: pane.panePid ?? "")
+                accessChoices[key] = value
             })
         VStack(alignment: .leading, spacing: 6) {
             Picker("对话", selection: selected) {
@@ -1676,19 +1726,23 @@ struct HarnessAdminView: View {
             .disabled(busy)
             HStack(spacing: 8) {
                 Button {
-                    singleTarget = (
-                        provider: provider,
-                        paneId: selected.wrappedValue,
+                    guard let pane = selectedPane else { return }
+                    singleTarget = HarnessRestartLogic.Choice(
+                        host: host, provider: provider,
+                        paneId: pane.id,
+                        panePid: pane.panePid ?? "",
                         access: access.wrappedValue)
                 } label: {
                     Label("重启续聊",
                           systemImage: "arrow.counterclockwise")
                         .font(.caption)
                 }
-                .disabled(busy || selected.wrappedValue.isEmpty)
+                .disabled(busy || selectedPane == nil)
                 Button {
-                    batchAccess = access.wrappedValue
-                    batchProvider = provider
+                    batchTarget = HarnessRestartLogic.batch(
+                        host: host, provider: provider,
+                        access: access.wrappedValue,
+                        panes: identities)
                 } label: {
                     Label("全部重启续聊（\(candidates.count) 个会话）",
                           systemImage: "arrow.counterclockwise")
@@ -1700,88 +1754,138 @@ struct HarnessAdminView: View {
     }
 
     private func restartSingle(
-        _ target: (provider: String, paneId: String,
-                   access: String)
+        _ target: HarnessRestartLogic.Choice
     ) async {
+        guard HarnessRestartLogic.isCurrent(
+            target, host: host, panes: identities)
+        else { return }
         busy = true
-        let requestedHost = host
+        actionGeneration += 1
+        let generation = actionGeneration
+        func current() -> Bool {
+            generation == actionGeneration
+                && target.host == host
+        }
         do {
             let result = try await api.restartResume(
                 paneId: target.paneId,
-                fullAccess: Self.fullAccess(target.access))
-            guard requestedHost == host else { busy = false; return }
+                fullAccess: HarnessRestartLogic.fullAccess(
+                    target.access))
+            guard current() else { return }
             notice = "已接回会话 "
                 + (result.sessionId ?? target.paneId)
                 + ((result.roomWarning ?? "").isEmpty
                    ? "" : " · " + (result.roomWarning ?? ""))
             error = nil
         } catch {
-            if requestedHost == host {
-                self.error = error.localizedDescription
-            }
+            guard current() else { return }
+            self.error = error.localizedDescription
         }
+        guard current() else { return }
         busy = false
-        if requestedHost == host { await load() }
+        await load()
     }
 
     private func load() async {
         loadGeneration += 1
         let generation = loadGeneration
         busy = true
+        func current(_ requested: String) -> Bool {
+            generation == loadGeneration && requested == host
+        }
         // Host list for the picker: tmux hosts only (chat
         // account rows have no harness to manage), same
         // filter as the new-session host picker.
-        if let hosts = try? await api.hosts(refresh: false) {
-            hostOptions = hosts.filter {
-                !$0.isMuseChatHost
-                    && !$0.isWorkBuddyAccountHost
-                    && $0.id != "dsh-gateway"
-            }
-            if fixedHost == nil,
-               !hostOptions.contains(where: { $0.id == host }),
-               let first = hostOptions.first(where: {
-                   $0.id == "localhost"
-               }) ?? hostOptions.first {
-                host = first.id
-            }
-            panes = hosts.first(where: { $0.id == host })?.panes ?? []
+        let hosts: [Host]
+        do {
+            hosts = try await api.hosts(refresh: false)
+        } catch {
+            guard generation == loadGeneration else { return }
+            // Load failure: prior host rows must not stay
+            // enabled under this host.
+            rows = []
+            panes = []
+            loadedHost = nil
+            clearChoices()
+            self.error = error.localizedDescription
+            busy = false
+            return
+        }
+        guard generation == loadGeneration else { return }
+        hostOptions = hosts.filter {
+            !$0.isMuseChatHost
+                && !$0.isWorkBuddyAccountHost
+                && $0.id != "dsh-gateway"
+        }
+        if fixedHost == nil,
+           !hostOptions.contains(where: { $0.id == host }),
+           let first = hostOptions.first(where: {
+               $0.id == "localhost"
+           }) ?? hostOptions.first {
+            // Programmatic fix-up: identity changed, so
+            // choices/rows from the old host are void.
+            host = first.id
+            rows = []
+            panes = []
+            loadedHost = nil
+            clearChoices()
+            busy = true
         }
         let requestedHost = host
+        let freshPanes =
+            hosts.first(where: { $0.id == requestedHost })?
+                .panes ?? []
+        if HarnessRestartLogic.identitiesChanged(
+            old: identities, new: freshPanes.map(identity)) {
+            clearChoices()
+            busy = true
+        }
+        panes = freshPanes
         do {
-            let fresh = try await api.harnesses(host: host)
-            guard generation == loadGeneration,
-                  requestedHost == host else { return }
+            let fresh = try await api.harnesses(
+                host: requestedHost)
+            guard current(requestedHost) else { return }
             rows = fresh
+            loadedHost = requestedHost
             error = nil
         } catch {
-            guard generation == loadGeneration,
-                  requestedHost == host else { return }
+            guard current(requestedHost) else { return }
+            rows = []
+            loadedHost = nil
             self.error = error.localizedDescription
         }
-        busy = false
+        if generation == loadGeneration { busy = false }
     }
 
-    private func restartBatch(_ provider: String,
-                              access: String = "") async {
+    private func restartBatch(
+        _ batch: HarnessRestartLogic.Batch
+    ) async {
+        guard batch.host == host, !batch.targets.isEmpty
+        else { return }
         busy = true
-        // Web payload: local pane id (host prefix stripped),
-        // provider, pane_pid as string.
-        let targets = batchPanes(provider).map { pane in
-            (pane: pane.id.split(separator: "~").last.map(String.init)
-                ?? pane.id,
-             provider: provider,
-             pid: pane.panePid ?? "")
+        actionGeneration += 1
+        let generation = actionGeneration
+        func current() -> Bool {
+            generation == actionGeneration
+                && batch.host == host
         }
         do {
             let result = try await api.harnessRestartBatch(
-                host: host, panes: targets,
-                fullAccess: Self.fullAccess(access))
-            notice = "已提交批量重启：\(result.total ?? targets.count) 个会话，后台逐个接回"
+                host: batch.host,
+                panes: batch.targets.map {
+                    (pane: $0.pane, provider: $0.provider,
+                     pid: $0.pid)
+                },
+                fullAccess: HarnessRestartLogic.fullAccess(
+                    batch.access))
+            guard current() else { return }
+            notice = "已提交批量重启：\(result.total ?? batch.targets.count) 个会话，后台逐个接回"
             error = nil
         } catch {
+            guard current() else { return }
             self.error = error.localizedDescription
         }
-        busy = false
+        if current() { busy = false }
     }
 }
 

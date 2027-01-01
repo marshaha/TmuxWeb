@@ -391,10 +391,10 @@ struct RoomChatView: View {
                             membersBriefRef = ref
                             showMembers = true
                         },
-                        onResolveSeq: { seq, ref, action in
-                            resolveDelivery(seq: seq,
-                                            memberRef: ref,
-                                            action: action)
+                        onResolveSeq: { seq, queued, ref, action in
+                            await resolveDelivery(
+                                seq: seq, queuedSeq: queued,
+                                memberRef: ref, action: action)
                         },
                         onTranslate: { translateMessage($0) })
                         .equatable()
@@ -716,38 +716,43 @@ struct RoomChatView: View {
     private func resolveDelivery(message: RoomMessage,
                                  memberRef: String,
                                  action: String) {
-        resolveDelivery(seq: message.seq,
-                        memberRef: memberRef, action: action)
+        Task {
+            _ = await resolveDelivery(seq: message.seq,
+                                      memberRef: memberRef,
+                                      action: action)
+        }
     }
 
     /// Resolve one delivery by seq (the blocked-by row
     /// resolves the OLD uncertain seq, not the queued
-    /// message that surfaced it).
+    /// message that surfaced it). Awaits the server
+    /// acknowledgement and reports it, so the row only
+    /// claims success after the server does and recovers
+    /// its buttons on failure. Both the old seq and the
+    /// queued row that surfaced it are re-read.
     private func resolveDelivery(seq: Int,
+                                 queuedSeq: Int? = nil,
                                  memberRef: String,
-                                 action: String) {
+                                 action: String) async -> Bool {
         let scope = scopeKey
-        Task {
-            do {
-                try await api.resolveRoomDelivery(
-                    id: room.id, seq: seq,
-                    memberRef: memberRef, action: action)
-                guard scope == scopeKey else { return }
-                error = nil
-                // Re-read the row by seq so its delivery
-                // state settles in place; the cursor is
-                // not dragged back. The queued rows behind
-                // it refresh through the unsettled poll.
-                if let page = try? await api.roomMessagesBySeqs(
-                    id: room.id, seqs: [seq]),
-                   scope == scopeKey {
-                    apply(page, advance: false)
-                }
-            } catch {
-                guard scope == scopeKey else { return }
-                self.error = "投递处理失败："
-                    + error.localizedDescription
+        do {
+            try await api.resolveRoomDelivery(
+                id: room.id, seq: seq,
+                memberRef: memberRef, action: action)
+            guard scope == scopeKey else { return false }
+            error = nil
+            let seqs = Array(Set([seq, queuedSeq].compactMap { $0 }))
+            if let page = try? await api.roomMessagesBySeqs(
+                id: room.id, seqs: seqs),
+               scope == scopeKey {
+                apply(page, advance: false)
             }
+            return true
+        } catch {
+            guard scope == scopeKey else { return false }
+            self.error = "投递处理失败："
+                + error.localizedDescription
+            return false
         }
     }
 
@@ -1431,7 +1436,7 @@ private struct RoomRowsView: View, Equatable {
     var onOpenMemberChat: (String) -> Void
     var onAuthorize: (String) -> Void
     var onAssignBrief: (String) -> Void
-    var onResolveSeq: (Int, String, String) -> Void
+    var onResolveSeq: (Int, Int, String, String) async -> Bool
     var onTranslate: (RoomMessage) -> Void
 
     var body: some View {
@@ -1505,7 +1510,7 @@ private struct RoomMessageRow: View, Equatable {
     var onOpenMemberChat: (String) -> Void
     var onAuthorize: (String) -> Void
     var onAssignBrief: (String) -> Void
-    var onResolveSeq: (Int, String, String) -> Void
+    var onResolveSeq: (Int, Int, String, String) async -> Bool
     var onTranslate: () -> Void
 
     private var isOwn: Bool {
@@ -1716,9 +1721,14 @@ private struct RoomMessageRow: View, Equatable {
                 memberLabel: memberLabel(delivery.memberRef),
                 blockedSeq: blocked,
                 onResolve: { action in
-                    onResolveSeq(blocked, delivery.memberRef,
-                                 action)
+                    await onResolveSeq(blocked, message.seq,
+                                       delivery.memberRef,
+                                       action)
                 })
+            .id(RoomLogic.blockedRowKey(
+                scope: scopeKey,
+                memberRef: delivery.memberRef,
+                blockedSeq: blocked))
         } else {
             blockerDetail(delivery)
         }
@@ -2489,23 +2499,24 @@ private struct RoomBlockedDeliveryRow: View {
     let memberRef: String
     let memberLabel: String
     let blockedSeq: Int
-    var onResolve: (String) -> Void
+    var onResolve: (String) async -> Bool
 
-    @State private var expanded = false
-    @State private var loading = false
-    @State private var preview: String?
-    @State private var note: String?
-    @State private var busy = false
+    @State private var row = RoomLogic.BlockedRowState()
     @State private var generation = 0
+
+    private var rowKey: String {
+        RoomLogic.blockedRowKey(scope: scopeKey,
+                                memberRef: memberRef,
+                                blockedSeq: blockedSeq)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Button {
-                expanded.toggle()
-                if expanded { loadPreview() }
+                if row.toggleExpanded() { loadPreview() }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: expanded
+                    Image(systemName: row.expanded
                           ? "chevron.down" : "chevron.right")
                         .font(.caption2)
                     Text(memberLabel + " · 等待核对第 "
@@ -2517,11 +2528,11 @@ private struct RoomBlockedDeliveryRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(
                 memberLabel + "等待核对第\(blockedSeq)条投递")
-            if expanded {
-                if loading {
+            if row.expanded {
+                if row.loading {
                     Text("正在读取…").font(.caption2)
                         .foregroundStyle(.secondary)
-                } else if let preview {
+                } else if let preview = row.preview {
                     Text(preview).font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
@@ -2531,68 +2542,80 @@ private struct RoomBlockedDeliveryRow: View {
                     HStack(spacing: 8) {
                         Button("重试此条") { resolve("retry") }
                             .font(.caption2)
-                            .disabled(busy)
+                            .disabled(row.busy)
                         Button("跳过此条") { resolve("skip") }
                             .font(.caption2)
-                            .disabled(busy)
+                            .disabled(row.busy)
                     }
                 }
-                if let note {
+                if let note = row.note {
                     Text(note).font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
         }
-        .onDisappear { generation += 1 }
+        .onAppear { row.retarget(key: rowKey) }
+        .onChange(of: rowKey) { _, key in
+            // Blocker moved N→M under the same member:
+            // drop the old preview/busy, reject late work.
+            generation += 1
+            row.retarget(key: key)
+        }
+        .onDisappear {
+            generation += 1
+            row.disappear()
+        }
     }
 
     private func loadPreview() {
-        guard preview == nil, !loading else { return }
-        loading = true
-        note = nil
+        row.retarget(key: rowKey)
+        guard row.beginLoad() else { return }
         generation += 1
         let gen = generation
-        let scope = scopeKey
+        let key = rowKey
         let seq = blockedSeq
         let ref = memberRef
         Task {
-            defer { if gen == generation { loading = false } }
             do {
                 let page = try await api.roomMessagesBySeqs(
                     id: roomId, seqs: [seq])
-                guard gen == generation, scope == scopeKey
+                guard gen == generation, key == rowKey
                 else { return }
                 let old = page.messages.first { $0.seq == seq }
                 guard RoomLogic.blockedStillUncertain(
                     old, memberRef: ref), let old else {
-                    note = "投递状态已变化，正在刷新"
+                    _ = row.finishLoad(key: key, preview: nil)
                     return
                 }
                 let time = RoomLogic.relativeLabel(
                     old.createdAt,
                     now: Date().timeIntervalSince1970)
-                preview = [time,
-                           RoomLogic.blockedPreview(old.body)]
-                    .compactMap { $0 }
-                    .joined(separator: " · ")
+                _ = row.finishLoad(
+                    key: key,
+                    preview: [time,
+                              RoomLogic.blockedPreview(old.body)]
+                        .compactMap { $0 }
+                        .joined(separator: " · "))
             } catch {
-                guard gen == generation, scope == scopeKey
+                guard gen == generation, key == rowKey
                 else { return }
-                note = "读取失败，请重新展开"
-                expanded = false
+                _ = row.failLoad(key: key)
             }
         }
     }
 
     private func resolve(_ action: String) {
-        guard !busy else { return }
-        busy = true
-        onResolve(action)
-        note = action == "retry"
-            ? "已提交重试，队列将继续" : "已跳过，队列将继续"
-        // The parent re-reads the old seq and the unsettled
-        // poll clears this row; keep buttons disabled so a
-        // double tap cannot resolve twice.
+        row.retarget(key: rowKey)
+        guard row.beginResolve() else { return }
+        let key = rowKey
+        Task {
+            // Success is claimed only after the server
+            // acknowledgement; failure recovers the
+            // buttons with the preview kept.
+            let ok = await onResolve(action)
+            _ = row.finishResolve(key: key, action: action,
+                                  success: ok)
+        }
     }
 }
 
@@ -2775,6 +2798,10 @@ struct RoomMembersView: View {
     @State private var busyRefs: Set<String> = []
     @State private var showAdd = false
     @State private var showCreateHarness = false
+    /// setup_error from a just-created harness, preserved
+    /// here after the create sheet dismisses (even when
+    /// the roster reload failed) with a brief retry.
+    @State private var briefRetry: RoomLogic.BriefRetryState?
     @State private var removing: RoomMember?
     @State private var grants: [RoomGrant] = []
     @State private var grantsError: String?
@@ -2867,6 +2894,24 @@ struct RoomMembersView: View {
                     if let error {
                         Section { Text(error).foregroundStyle(.red) }
                     }
+                    if let retry = briefRetry {
+                        Section("角色未发送") {
+                            Text(retry.memberName
+                                 + " 已加入聊天室，但角色提示词发送失败："
+                                 + retry.error)
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                            Button(retry.busy ? "重试中…"
+                                   : "重试发送角色") {
+                                retryBrief()
+                            }
+                            .disabled(retry.busy)
+                            Button("忽略", role: .cancel) {
+                                briefRetry = nil
+                            }
+                            .disabled(retry.busy)
+                        }
+                    }
                 }
                 .onAppear {
                     if let focusRef {
@@ -2893,7 +2938,11 @@ struct RoomMembersView: View {
                 .presentationDetents([.large])
             }
             .sheet(isPresented: $showCreateHarness) {
-                RoomCreateHarnessView(api: api, room: room) { fresh in
+                RoomCreateHarnessView(
+                    api: api, room: room,
+                    onSetupError: { state in
+                        briefRetry = state
+                    }) { fresh in
                     adopt(fresh)
                 }
                 .presentationDetents([.large])
@@ -3332,6 +3381,41 @@ struct RoomMembersView: View {
         return parts.joined(separator: " · ")
     }
 
+    /// Retry the preserved role brief for the existing
+    /// member via /members/brief — never a second create.
+    private func retryBrief() {
+        guard var state = briefRetry, state.beginRetry()
+        else { return }
+        briefRetry = state
+        let scope = scopeKey
+        Task {
+            do {
+                _ = try await api.assignRoomBrief(
+                    id: room.id, memberRef: state.memberRef,
+                    prompt: state.prompt,
+                    clientMsgId: state.clientMsgId)
+                guard scope == scopeKey,
+                      briefRetry?.clientMsgId
+                        == state.clientMsgId else { return }
+                if state.finishRetry(success: true,
+                                     error: nil) {
+                    briefRetry = nil
+                    notice = state.memberName
+                        + " · 角色已排队，可在消息中查看投递状态"
+                    error = nil
+                }
+            } catch {
+                guard scope == scopeKey,
+                      briefRetry?.clientMsgId
+                        == state.clientMsgId else { return }
+                _ = state.finishRetry(
+                    success: false,
+                    error: error.localizedDescription)
+                briefRetry = state
+            }
+        }
+    }
+
     private func adopt(_ fresh: [RoomMember]) {
         let roster = RoomLogic.roster(fresh)
         if roster != members { members = roster }
@@ -3687,6 +3771,10 @@ struct RoomAddMemberView: View {
 struct RoomCreateHarnessView: View {
     let api: APIClient
     let room: Room
+    /// setup_error handoff: the parent preserves the
+    /// notice + brief retry after this sheet dismisses.
+    var onSetupError: (RoomLogic.BriefRetryState) -> Void
+        = { _ in }
     var onRosterChange: ([RoomMember]) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -3959,10 +4047,30 @@ struct RoomCreateHarnessView: View {
                     + RoomLogic.setupStatus(
                         setup: result.setup,
                         setupError: result.setupError)
+                // Preserve setup_error in the parent with a
+                // brief retry for the existing member —
+                // independent of the roster reload below,
+                // which may fail. No second create.
+                let retry = RoomLogic.BriefRetryState.make(
+                    memberRef: result.member?.memberRef,
+                    memberName: result.member?.displayName
+                        ?? name,
+                    prompt: rolePrompt,
+                    setupError: result.setupError,
+                    clientMsgId: UUID().uuidString)
+                if let retry { onSetupError(retry) }
                 if let detail = try? await api.roomDetail(
                     id: room.id), scope == scopeKey {
                     onRosterChange(
                         RoomLogic.roster(detail.members))
+                }
+                if result.setupError != nil, retry == nil {
+                    // No member/prompt to retry against:
+                    // keep the sheet open so the notice is
+                    // not dismissed into the void.
+                    error = "角色未发送："
+                        + (result.setupError ?? "")
+                    return
                 }
                 dismiss()
             } catch {

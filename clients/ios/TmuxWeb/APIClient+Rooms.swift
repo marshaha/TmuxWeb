@@ -249,7 +249,10 @@ extension APIClient {
     /// Join a pane, or a Bot profile (target pane carries
     /// bot_chat; expectedBotId pins the profile so a pane
     /// reused by another Bot 409s instead of misjoining).
-    /// fullAccess/childOnce only ride a Bot join (the
+    /// An ordinary pane sends expected_bot_id="" exactly
+    /// like Web, so a plain→Bot rebind between listing and
+    /// joining also 409s instead of silently joining the
+    /// Bot. fullAccess/childOnce only ride a Bot join (the
     /// server 422s them for a plain pane); rolePrompt is
     /// the join-time brief + roster setup turn.
     @discardableResult
@@ -259,9 +262,11 @@ extension APIClient {
                        childOnce: Bool = false,
                        rolePrompt: String? = nil)
         async throws -> RoomJoinResponse {
-        var body: [String: Any] = ["target": target]
+        var body: [String: Any] = [
+            "target": target,
+            "expected_bot_id": expectedBotId ?? "",
+        ]
         if let expectedBotId, !expectedBotId.isEmpty {
-            body["expected_bot_id"] = expectedBotId
             body["full_access"] = fullAccess
             if childOnce { body["child_once"] = true }
         }

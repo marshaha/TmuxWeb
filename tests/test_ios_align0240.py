@@ -3,7 +3,7 @@
 Pins the API paths/fields and UI wiring for blocked
 deliveries, role briefs + Bot-dedicated chats, child-node
 harness creation + YOLO, harness restart permission modes,
-and the Slack Bridge wizard. Behaviour cases live in
+and the Slack Bridge link-out. Behaviour cases live in
 clients/ios/Tests/main.swift (align0240: markers) and run
 where a Swift toolchain exists.
 """
@@ -105,28 +105,33 @@ class ChildHarnessYoloTest(unittest.TestCase):
 
 
 class SlackBridgeTest(unittest.TestCase):
-    def test_api_paths_and_origin(self):
+    def test_link_out_only(self):
+        # Option (a): setup in Web settings only. No native
+        # credential entry, no WKWebView cookie injection,
+        # no manual Origin, no automatic/manual routes.
         api = read("APIClient+Slack.swift")
         for marker in ('"/api/ext-bots/', '/slack"',
-                       '"/automatic"', '"/test"',
-                       '"probe"', '"revision"',
-                       '"channel_type"', '"config"',
-                       '"link"', '"confirm"', '"cancel"',
-                       '"Origin"', "httpsOrigin",
-                       "slackInstallURL"):
+                       '"/test"', '"probe"', '"revision"'):
             self.assertIn(marker, api, marker)
-
-    def test_wizard_wiring(self):
+        for banned in ('"/automatic"', '"Origin"',
+                       "func connectSlack", "slackInstallURL",
+                       "startSlackSetup"):
+            self.assertNotIn(banned, api, banned)
         view = read("Views/SlackBridgeView.swift")
-        for marker in ("后台创建 Slack Bridge",
-                       "前往 Slack 授权", "识别频道和成员",
-                       "确认并启用转发", "手动创建应用",
-                       "复制初始 Manifest", "复制完整 Manifest",
-                       "验证并保存", "检查回调", "发送测试",
-                       "断开 Slack", "clearSecrets()",
-                       "SlackInstallWebView",
-                       "nonPersistent()"):
+        for marker in ("打开 Web 设置 ↗", "webSettingsURL",
+                       "发送测试", "断开 Slack",
+                       "插件与 Bot → 外部机器人"):
             self.assertIn(marker, view, marker)
+        for banned in ("SecureField", "WKWebView",
+                       "SlackInstallWebView", "configToken",
+                       "botToken", "signingSecret",
+                       "后台创建 Slack Bridge", "验证并保存"):
+            self.assertNotIn(banned, view, banned)
+        logic = read("SlackLogic.swift")
+        self.assertIn("webSettingsURL", logic)
+        for banned in ("manifestJSON", "isValidConfigToken",
+                       "createAppURL", "callbackURL"):
+            self.assertNotIn(banned, logic, banned)
         detail = read("Views/ExtBotDetailView.swift")
         self.assertIn("SlackBridgeView", detail)
         self.assertIn("Slack 通信", detail)
@@ -146,12 +151,56 @@ class SlackBridgeTest(unittest.TestCase):
             self.assertNotIn(banned, status.lower(), banned)
 
 
+class Review229Test(unittest.TestCase):
+    def test_blocked_row_identity_and_ack(self):
+        logic = read("RoomLogic.swift")
+        for marker in ("blockedRowKey", "BlockedRowState",
+                       "finishResolve", "BriefRetryState"):
+            self.assertIn(marker, logic, marker)
+        view = read("Views/RoomView.swift")
+        for marker in ("blockedRowKey(", "row.retarget",
+                       "await onResolveSeq(blocked",
+                       "queuedSeq", "briefRetry",
+                       "onSetupError", "retryBrief()",
+                       "assignRoomBrief"):
+            self.assertIn(marker, view, marker)
+
+    def test_expected_bot_id_and_candidate_name(self):
+        api = read("APIClient+Rooms.swift")
+        self.assertIn('"expected_bot_id": expectedBotId ?? ""',
+                      api)
+        logic = read("RoomLogic.swift")
+        self.assertIn("rows[index].name = profileName", logic)
+
+    def test_harness_choice_binding(self):
+        logic = read("HarnessRestartLogic.swift")
+        for marker in ("choiceKey", "identitiesChanged",
+                       "isCurrent", "fullAccess"):
+            self.assertIn(marker, logic, marker)
+        admin = read("Views/AdminView.swift")
+        for marker in ("accessChoices", "loadedHost",
+                       "clearChoices()", "batchTarget",
+                       "HarnessRestartLogic.isCurrent"):
+            self.assertIn(marker, admin, marker)
+        self.assertNotIn("accessByProvider", admin)
+
+    def test_compile_lists_in_sync(self):
+        for path in (".github/workflows/ios.yml",
+                     "tests/test_ios_focus_logic.py",
+                     "tests/test_ios_debug_server.py"):
+            text = (ROOT / path).read_text()
+            self.assertIn("SlackLogic.swift", text, path)
+            self.assertIn("HarnessRestartLogic.swift",
+                          text, path)
+
+
 class BehaviourCasesTest(unittest.TestCase):
     def test_swift_cases_present(self):
         cases = (ROOT / "clients/ios/Tests/main.swift").read_text()
         self.assertGreaterEqual(cases.count("align0240:"), 30)
         focus = (ROOT / "tests/test_ios_focus_logic.py").read_text()
         self.assertIn("SlackLogic.swift", focus)
+        self.assertGreaterEqual(cases.count("review229:"), 20)
 
 
 if __name__ == "__main__":
