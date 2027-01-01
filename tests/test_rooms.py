@@ -238,6 +238,68 @@ class RoomStoreTests(unittest.TestCase):
         self.assertIn("mentions=[sender_ref]", text)
         self.assertNotRegex(text, r"twroom_[0-9a-f]{64}")  # no secret in envelope
 
+    def test_wake_context_is_member_scoped_and_never_replays_old_tasks(self):
+        rid = self.make_room([PEER, THIRD])
+        def post(text, targets=(), actor=rooms.HUMAN):
+            return self.store.send(rid, actor, text, mentions=targets)["message"]["seq"]
+        def accept(*seqs, actor=PEER):
+            with self.store._lock, self.store._db:
+                self.store._db.executemany(
+                    "UPDATE room_deliveries SET state='submitted' WHERE room_id=? AND seq=? AND member_ref=?",
+                    [(rid, seq, actor["member_ref"]) for seq in seqs])
+            return self.store.read(rid, actor, seqs=list(seqs), start=True)
+        post("first note")
+        first = post("first task", ["%5"])
+        self.assertNotIn("context", self.store.read(rid, PEER, seqs=[first]))
+        initial = accept(first)
+        self.assertEqual([r["body"] for r in initial["context"]["items"]], ["first note"])
+        post("my own response", actor=PEER)
+        old = post("never execute", ["%5"])
+        self.store.resolve_delivery(rid, rooms.HUMAN, old, "%5", "skip")
+        post("colleague", actor=THIRD)
+        one = post("one", ["%5", "%6"])
+        post("between tasks")
+        two = post("two", ["%5"])
+        post("future")
+        data = accept(one, two)
+        self.assertEqual([r["seq"] for r in data["messages"]], [one, two])
+        self.assertEqual(data["context"]["after_seq"], first)
+        self.assertEqual([r["body"] for r in data["context"]["items"]], ["colleague", "between tasks"])
+        self.assertEqual(accept(one, two)["context"], data["context"])
+        self.assertIn("first note", [r["body"] for r in accept(one, actor=THIRD)["context"]["items"]])
+        next_seq = post("next", ["%5"])
+        self.assertEqual([r["body"] for r in accept(next_seq)["context"]["items"]], ["future"])
+
+    def test_context_window_and_queue_head(self):
+        rid = self.make_room()
+        for i in range(50):
+            self.store.send(rid, rooms.HUMAN, str(i))
+        def wake(text):
+            return self.store.send(rid, rooms.HUMAN, text, mentions=["%5"])["message"]["seq"]
+        def mark(seq, state):
+            with self.store._db:
+                self.store._db.execute("UPDATE room_deliveries SET state=? WHERE room_id=? AND seq=?",
+                                       (state, rid, seq))
+        first = wake("task")
+        mark(first, "submitted")
+        data = self.store.read(rid, PEER, seqs=[first], start=True)["context"]
+        self.assertEqual([i["body"] for i in data["items"]], [str(i) for i in range(38,50)])
+        self.assertTrue(data["truncated"])
+        self.store.send(rid, rooms.HUMAN, "文"*20000)
+        head = wake("unconfirmed")
+        mark(head, "uncertain")
+        tail = wake("later")
+        def delivery():
+            return self.store.read(rid, rooms.HUMAN, seqs=[tail])["messages"][0]["deliveries"][0]
+        self.assertEqual(delivery()["blocked_by_seq"], head)
+        self.store.resolve_delivery(rid, rooms.HUMAN, head, "%5", "skip")
+        self.assertNotIn("blocked_by_seq", delivery())
+        mark(tail, "submitted")
+        data = self.store.read(rid, PEER, seqs=[tail], start=True)["context"]
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(data["items"][0]["body"], "文"*rooms.CONTEXT_CHARS)
+        self.assertTrue(data["items"][0]["truncated"])
+
     def test_documented_pointer_and_tool_arguments(self):
         from pathlib import Path
         import re

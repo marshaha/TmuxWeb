@@ -505,7 +505,49 @@
     if (reason.includes('changed')) return '会话已变更，请核对成员';
     return reason ? '暂未送达，请检查成员 Chat' : '';
   }
-  function deliveryDetails(message, note) {
+  function blockedDelivery(row, prior) {
+    const ref = row.member_ref, seq = row.blocked_by_seq, room = open;
+    const key = JSON.stringify([ref, seq]);
+    const retained = prior.get(key);
+    if (retained) return retained;
+    const details = element('details', null, 'room-queue-head');
+    details.dataset.head = key;
+    details.append(element('summary', memberLabel(ref) + ' · 等待核对第 ' + seq + ' 条投递'));
+    const content = element('div', null, 'room-blocker');
+    details.append(content);
+    details.ontoggle = async () => {
+      if (!details.open || content.childElementCount || open !== room) return;
+      content.textContent = '正在读取…';
+      try {
+        const cached = room.messages.find(m => m.seq === seq);
+        const old = cached || (await api(roomPath('/messages', room) + '?seqs=' + seq))
+          .messages.find(m => m.seq === seq);
+        if (open !== room || !details.isConnected) return;
+        if (!old?.deliveries?.some(d => d.member_ref === ref && d.state === 'uncertain')) {
+          content.textContent = '投递状态已变化，正在刷新';
+          await pullMessages();
+          return;
+        }
+        const preview = Array.from(old.body || '').slice(0, 160).join('');
+        content.replaceChildren(element('span', timeLabel(old.created_at) + ' · ' + preview +
+          (preview.length < (old.body || '').length ? '…' : '')));
+        content.append(element('span', '未收到才重试。已收到或不再需要时可跳过。'));
+        for (const [label, action] of [['重试此条','retry'], ['跳过此条','skip']]) {
+          content.append(button(label, async () => {
+            if (open !== room || !details.isConnected) return;
+            const actions = content.querySelectorAll('button');
+            actions.forEach(item => item.disabled = true);
+            try { await resolveDelivery(old, ref, action); }
+            finally { actions.forEach(item => item.disabled = false); }
+          }));
+        }
+      } catch {
+        if (open === room) content.textContent = '读取失败，请重新展开';
+      }
+    };
+    return details;
+  }
+  function deliveryDetails(message, note, prior) {
     if (message.kind === 'system' || !humanIsOwner()) return;
     const rows = message.deliveries || [];
     if (!rows.length && message.wake === false) note.append(element('small','仅记录 · 未唤醒'));
@@ -514,9 +556,16 @@
       const member = open.members.find(m => m.member_ref === ref);
       const reason = explain(row);
       const waiting = row.state === 'pending';
+      if (waiting && Number.isSafeInteger(row.blocked_by_seq) && row.blocked_by_seq > 0) {
+        note.append(blockedDelivery(row, prior));
+        continue;
+      }
       if (!reason || !(waiting || row.state === 'failed')) continue;
       const line = element('div', null, 'room-blocker');
-      const detail = [memberLabel(ref), reason];
+      const firstKimi = waiting && member?.provider === 'kimi' &&
+        row.error?.includes('waiting for native conversation id');
+      const detail = [memberLabel(ref), firstKimi
+        ? '等待 Kimi 会话。若是新 Chat，请先发一条消息，队列会自动重试。' : reason];
       if (member?.has_read_grant === false && !row.error?.includes('room read grant')) detail.push('需授权读取');
       line.append(element('span',detail.join(' · ')));
       if (member?.kind === 'pane') {
@@ -645,7 +694,8 @@
       const marks = mentionHits(message.body, mentionCandidates()).length;
       const actions = (message.deliveries || []).filter(d =>
         ['uncertain', 'failed'].includes(DELIVERY_KIND(d?.state))).length * 3;
-      const estimate = 16 + (formatted(message.body) ? 41 : 0) + (message.attachments || []).length * 9 + marks + actions + (message.deliveries || []).length * 5;
+      const extra = (message.deliveries || []).filter(d => d.blocked_by_seq).length * 6;
+      const estimate = 16 + extra + (formatted(message.body) ? 41 : 0) + (message.attachments || []).length * 9 + marks + actions + (message.deliveries || []).length * 5;
       if (renderable.length && estimate > nodeBudget) break;
       nodeBudget -= estimate;
       renderable.unshift(message);
@@ -688,11 +738,12 @@
         appendFiles(bodyEl, message.attachments);
       }
       const note = row.querySelector('.room-message-note');
+      const prior = new Map([...note.querySelectorAll('details[data-head]')].map(d => [d.dataset.head,d]));
       note.replaceChildren();
       if (message.reply_to != null)
         note.append(element('small', '回复 #' + message.reply_to));
       const delivery = deliverySummary(message);
-      deliveryDetails(message, note);
+      deliveryDetails(message, note, prior);
       if (delivery)
         note.append(element('small', delivery.label, 'room-delivery-status'));
       if (humanIsOwner() && message.seq != null)

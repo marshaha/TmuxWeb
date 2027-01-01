@@ -290,7 +290,9 @@ def main():
                                        "client_msg_id": body.get("client_msg_id")}
                             if body.get("mentions") == ["all"]:
                                 message["deliveries"] = [{"member_ref": pane["id"], "state": "pending",
-                                                       "error": "waiting for native conversation id"}]
+                                                       "error": "waiting for native conversation id"},
+                                                         {"member_ref": "%9", "state": "pending",
+                                                          "blocked_by_seq": 2}]
                             state["messages"][room_id].append(message)
                             room["last_message_at"] = 1700002000
                             return r.fulfill(json={"message": message})
@@ -453,10 +455,17 @@ def main():
                     expect(page.locator(".room-message").last).to_contain_text("全体看一下")
                     sent = [b for p, b in writes if p == "/api/rooms/r1/messages"]
                     assert sent[-1]["mentions"] == ["all"], sent
-                    blocker = page.locator(".room-message.mine .room-blocker")
+                    blocker = page.locator(".room-message.mine .room-message-note > .room-blocker")
                     expect(blocker).to_contain_text("正在连接成员会话，自动重试中")
                     expect(blocker).to_contain_text("需授权读取")
                     expect(blocker.get_by_text("重新检查")).to_be_visible()
+                    head = page.locator(".room-message.mine .room-queue-head")
+                    expect(head).to_contain_text("等待核对第 2 条投递")
+                    head.locator("summary").click()
+                    expect(head).to_contain_text("先看 @我 这版方案")
+                    expect(head.get_by_text("跳过此条")).to_be_visible()
+                    assert head.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+                    head.locator("summary").click()
                     # Exact tokens: @%40 wakes %40 only, never %4.
                     page.locator("#room-input").fill("@%40 看一下")
                     expect(page.locator("#room-composer-hint")).to_contain_text(
@@ -486,8 +495,8 @@ def main():
                         assert polls and all(after >= 1 for after in polls), polls
 
                     # Owner resolves uncertain/failed deliveries inline.
-                    page.locator(".room-message").nth(1).get_by_role(
-                        "button", name="重试投递给 %9").click()
+                    head.locator("summary").click()
+                    head.get_by_text("重试此条").click()
                     expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(
                         "已提交 1/3")
                     expect(page.locator('.room-message[data-key="seq:2"] .room-delivery-status')).to_contain_text(

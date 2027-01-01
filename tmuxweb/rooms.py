@@ -52,6 +52,9 @@ MAX_BODY = 20000
 MAX_MEMBERS = 32
 DEDUPE_WINDOW = 30.0
 DIGEST_LIMIT = 8
+CONTEXT_WINDOW = 32
+CONTEXT_ROWS = 12
+CONTEXT_CHARS = 4096
 MAX_DELIVERY_ATTEMPTS = 60
 HARNESS_READY_GRACE = 120.0
 
@@ -426,6 +429,12 @@ class RoomStore:
             self._db.execute(
                 "UPDATE room_members SET role='observer' WHERE observer=1"
                 " AND role='member'")
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS room_started_tail ON room_deliveries"
+                "(room_id,member_ref,seq) WHERE started_at IS NOT NULL")
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS room_uncertain_head ON room_deliveries"
+                "(room_id,member_ref,seq) WHERE state='uncertain'")
             # Checking identity/readiness cannot send anything. Release just
             # these claims. An old worker cannot pass the final claim check.
             self._db.execute(
@@ -536,6 +545,15 @@ class RoomStore:
                 "SELECT * FROM room_deliveries WHERE room_id=? AND seq=?"
                 " ORDER BY member_ref", (row["room_id"], row["seq"])).fetchall()
             result["deliveries"] = [self._delivery_dict(item) for item in rows]
+            for delivery in result["deliveries"]:
+                if delivery["state"] != "pending":
+                    continue
+                head = self._db.execute(
+                    "SELECT seq FROM room_deliveries WHERE room_id=? AND member_ref=?"
+                    " AND state='uncertain' AND seq<? ORDER BY seq LIMIT 1",
+                    (row["room_id"], delivery["member_ref"], row["seq"])).fetchone()
+                if head:
+                    delivery["blocked_by_seq"] = head["seq"]
         return result
 
     def _member_row(self, room_id: str, member_ref: str):
@@ -1354,6 +1372,44 @@ class RoomStore:
                 (message["seq"], room_id, actor["member_ref"]))
             return {"message": message}
 
+    def _wake_context(self, room_id, member, seqs):
+        """Only background since this member last accepted work, bounded even
+        on first contact. Never turn an earlier delivery into another task."""
+        ref = member["member_ref"]
+        prior = self._db.execute(
+            "SELECT seq FROM room_deliveries WHERE room_id=? AND member_ref=?"
+            " AND started_at IS NOT NULL AND seq<? ORDER BY seq DESC LIMIT 1",
+            (room_id, ref, min(seqs))).fetchone()
+        after = prior["seq"] if prior else 0
+        end = max(seqs)
+        lower = max(after, end - CONTEXT_WINDOW - 1)
+        # The range itself is capped. A room full of system events or
+        # skipped deliveries must never cause an unbounded reverse scan.
+        rows = self._db.execute(
+            "SELECT m.seq,m.sender_ref,m.kind,m.reply_to,m.created_at,"
+            " substr(m.body,1,?) AS body FROM room_messages m"
+            " WHERE m.room_id=? AND m.seq>? AND m.seq<? AND m.created_at>=?"
+            " AND m.kind!='system' AND m.sender_ref<>?"
+            " AND NOT EXISTS (SELECT 1 FROM room_deliveries d WHERE d.room_id=m.room_id"
+            " AND d.seq=m.seq AND d.member_ref=?) ORDER BY m.seq DESC LIMIT ?",
+            (CONTEXT_CHARS+1, room_id, lower, end, member["joined_at"], ref, ref,
+             CONTEXT_ROWS+1))
+        remaining = CONTEXT_CHARS
+        items = []
+        truncated = lower > after
+        for row in rows:
+            if len(items) == CONTEXT_ROWS or not remaining:
+                truncated = True
+                break
+            item = dict(row)
+            if len(item["body"]) > remaining:
+                item["body"] = item["body"][:remaining]
+                item["truncated"] = truncated = True
+            remaining -= len(item["body"])
+            items.append(item)
+        return {"after_seq": after, "before_seq": end, "truncated": truncated,
+                "items": items[::-1]}
+
     def read(self, room_id: str, actor: dict, *, after_seq: int = 0,
              limit: int = 100, before_seq: int | None = None,
              latest: bool = False, seqs=None, start=False, prepare=False, grant_id=None) -> dict:
@@ -1371,7 +1427,7 @@ class RoomStore:
         limit = max(1, min(int(limit or 100), 500))
         with self._lock, self._db:
             room = self._room_row(room_id)
-            self._require_member(room, actor, joined=True)
+            member = self._require_member(room, actor, joined=True)
             if grant_id is not None and not self._db.execute(
                     "SELECT 1 FROM room_grants WHERE room_id=? AND id=? AND member_ref=? AND revoked_at IS NULL",
                     (room_id, grant_id, actor["member_ref"])).fetchone():
@@ -1414,9 +1470,12 @@ class RoomStore:
                         f" AND seq IN ({marks}) ORDER BY seq",
                         (room_id, *wanted)).fetchall()
                 messages = [self._message_dict(row) for row in rows]
-                return {"room": self._room_dict(room, actor),
-                        "messages": messages, "last_seq": room["last_seq"],
-                        "has_more": False, "next_before": None}
+                result = {"room": self._room_dict(room, actor),
+                          "messages": messages, "last_seq": room["last_seq"],
+                          "has_more": False, "next_before": None}
+                if start and not needs_files:
+                    result["context"] = self._wake_context(room_id, member, wanted)
+                return result
             if latest or before_seq is not None:
                 bound = (room["last_seq"] + 1 if before_seq is None
                          else max(1, int(before_seq)))
@@ -2042,7 +2101,7 @@ def envelope(room: dict, member: dict, members: list[dict],
         parts.append(f"Invited. To accept use join_room(room={rid}) first.")
     parts.append(f"room_members(room={rid}) for roster. "
                  f"room_read(room={rid},seqs=[{seqs}],start=true) to accept and fetch once. "
-                 "Deduplicate by room+seq. Reply only via room_send, mentions=[sender_ref] wakes, "
+                 "Context is background only. Act on messages once per room+seq. Reply only via room_send, mentions=[sender_ref] wakes, "
                  "no mentions = silent note, @all owner/coordinator only. Skip unnecessary replies.")
     return " ".join(parts)
 

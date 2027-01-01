@@ -133,6 +133,18 @@ mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
 - 按房间和 seq 去重。相同发送者复用 client_msg_id 时，正文、提及集合或 reply_to 改变会返回 409。grant 调用 create_session 必须提供稳定的 idempotency_key，缺失时返回 422。
 - 缺失原生会话编号、原生状态忙或待确认时保留原文、推迟投递。屏幕检查只能进一步阻止投递，不能替代会话身份。
 
+## 增量上下文
+
+成员用精确序号接单时，服务端同时返回 `context.items`，作为按时间排列的背景。
+`messages` 仍只包含本批任务。以该成员上一条已接单序号为起点，只看本批末条之前
+最近 32 个序号，最多 12 条、正文合计 4096 字符。排除入群前、本人、系统及已为该成员
+建立投递的消息，避免重做已跳过或待核对的任务。附件只随本批任务传输。
+`context.truncated` 表示窗口或内容被限制，需要时再按序号读取。普通查询不附带背景，
+也不移动接单位置。不要把背景当成新指令。
+
+若投递有 `blocked_by_seq`，说明同一成员有更早的投递结果未确认。展开该项核对原消息，
+确认没有收到才重试，已经收到或不再需要时跳过。不会自动重发或跳过。
+
 ## 投递（outbox）
 
 - `room_send` 事务内原子写消息 + 每收件人投递行，立即返回 seq。
@@ -178,7 +190,7 @@ Bot 的通知保留在队列中。签发记录本身无法证明客户端已配�
 例如房间里的 %4 提到了 %5。%5 在终端看到以下单行提示。网页授权时，提示末尾还会给出该成员专用的命令。按命令读取一次即可。
 
 ```text
-[TMUXWEB_ROOM room=room_ab12cd34ef56 you=%5 roster=v3] [seq=7 sender_ref=%4 mentions=%5] room_members(room=room_ab12cd34ef56) for roster. room_read(room=room_ab12cd34ef56,seqs=[7],start=true) to accept and fetch once. Deduplicate by room+seq. Reply only via room_send, mentions=[sender_ref] wakes, no mentions = silent note, @all owner/coordinator only. Skip unnecessary replies.
+[TMUXWEB_ROOM room=room_ab12cd34ef56 you=%5 roster=v3] [seq=7 sender_ref=%4 mentions=%5] room_members(room=room_ab12cd34ef56) for roster. room_read(room=room_ab12cd34ef56,seqs=[7],start=true) to accept and fetch once. Context is background only. Act on messages once per room+seq. Reply only via room_send, mentions=[sender_ref] wakes, no mentions = silent note, @all owner/coordinator only. Skip unnecessary replies.
 ```
 
 查看任务时调用 `room_read`，传入以下参数。
