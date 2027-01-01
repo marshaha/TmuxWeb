@@ -355,7 +355,7 @@ class Mailbox:
         return bot
 
     # ---- requests
-    def add(self, bot, text, *, caller="", sender="", needs_reply=True, chat_id="", request_id="", grant_id="", slack_test=""):
+    def add(self, bot, text, *, caller="", sender="", needs_reply=True, chat_id="", request_id="", grant_id="", slack_test="", slack_probe=False):
         """Store a request. When the bot is woken by mail, its notice is queued in the same transaction."""
         ident = secrets.token_hex(8)
         now = time.time()
@@ -373,7 +373,7 @@ class Mailbox:
             if self.link_offer and not slack_test:
                 self.link_offer(ident, bot, chat_id)
             if self.slack_offer:
-                self.slack_offer(ident, bot, chat_id)
+                self.slack_offer(ident, bot, chat_id, probe=slack_probe)
             if slack_test and not self.db.execute(
                     "SELECT 1 FROM ext_slack_posts WHERE id=? AND revision=?", (ident, slack_test)).fetchone():
                 raise Stale(ident)

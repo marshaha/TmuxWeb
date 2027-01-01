@@ -154,3 +154,66 @@ class DotSlackTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         rows = self.bot.get("/bot/dot/api/inbox", headers=self.auth).json()["requests"]
         self.assertEqual([r["text"] for r in rows], ["original"])
+
+    def test_wizard_callback_bound_to_config_and_webhook_conflict(self):
+        self.register("hook", webhook_url="https://example.test/webhook")
+        path = "/api/ext-bots/hook/slack"
+        self.assertTrue(self.owner.get(path).json()["webhook_conflict"])
+        with patch.object(bot_slack, "call", side_effect=AssertionError("no Slack call")):
+            self.assertEqual(self.owner.put(path, json=self.settings).status_code, 409)
+        body = dict(type="url_verification", challenge="sample")
+        self.assertEqual(self.event(body, secret="wrong").status_code, 403)
+        self.assertFalse(self.owner.get(self.path).json()["callback_at"])
+        self.event(body).raise_for_status()
+        self.assertGreater(self.owner.get(self.path).json()["callback_at"], 0)
+        invalid = dict(self.settings, revision=self.rev, channel_type="both")
+        self.assertEqual(self.owner.put(self.path,json=invalid).status_code,422)
+        saved = self.owner.put(self.path,json=dict(invalid, channel_type="public")).json()
+        self.assertGreater(saved["authorized_at"], 0)
+        self.assertEqual(saved["channel_type"],"public")
+        self.assertFalse(saved["callback_at"])
+        self.assertIsNone(saved["probe"])
+        self.assertNotIn(self.settings["secret"], str(saved))
+
+    def test_wizard_synthetic_probe_isolated_from_normal_answers(self):
+        url = self.path+"/test?probe=1&revision="+self.rev
+        ident = self.owner.post(url,json={"caller":"%4", "text":"untrusted"}).json()["id"]
+        self.wait_for("posted")
+        self.assertNotIn("untrusted",self.sent[0]["text"])
+        self.assertIn("connection test",self.sent[0]["text"])
+        self.owner.post(self.path+"/test?revision="+self.rev).raise_for_status()
+        self.wait_for("posted", 2)
+        self.callback(thread_ts="1234.2")
+        for bad in (dict(ts="1234.1"), dict(user="UBRIDGE"), dict(channel="COTHER"),
+                    dict(team="TOTHER"),dict(thread_ts="1234.7"),dict(ts=None)):
+            self.callback(**bad)
+        probe = self.owner.get(self.path).json()["probe"]
+        self.assertEqual(probe["id"],ident)
+        self.assertFalse(probe["matched_at"])
+        self.callback()
+        answered = self.owner.get(self.path).json()["probe"]["matched_at"]
+        self.assertGreater(answered, 0)
+        self.callback(text="duplicate")
+        self.assertEqual(self.owner.get(self.path).json()["probe"]["matched_at"],answered)
+        self.assertEqual(self.tmux.sent, [])
+
+    def test_wizard_failure_and_retry_never_feed_inbox(self):
+        url = self.path+"/test?probe=1&revision="+self.rev
+        self.error = bot_slack.SlackError("not_in_channel")
+        first = self.owner.post(url).json()["id"]
+        self.wait_for("failed")
+        self.error = None
+        second = self.owner.post(url).json()["id"]
+        self.assertNotEqual(first, second)
+        for _ in range(80):
+            row = self.owner.get(self.path).json()["probe"]
+            if row["state"] == "posted":
+                break
+            time.sleep(.02)
+        self.assertEqual(row["state"], "posted")
+        self.assertEqual(row["id"], second)
+        self.callback(thread_ts="1234.1")
+        self.assertFalse(self.owner.get(self.path).json()["probe"]["matched_at"])
+        self.owner.delete(self.path+"?revision="+self.rev).raise_for_status()
+        self.assertFalse(self.bot.get("/bot/dot/api/inbox", headers=self.auth).json()["requests"])
+        self.assertEqual(self.tmux.sent, [])

@@ -93,6 +93,18 @@ class Slack:
         self.flushing = asyncio.Lock()
         with self.lock:
             self.db.executescript(SCHEMA)
+            # Additive migration. Existing encrypted bindings and threads stay live.
+            for table, columns in (
+                ("ext_slack", {"authorized_at":"REAL DEFAULT 0", "callback_at":"REAL DEFAULT 0",
+                               "channel_type":"TEXT DEFAULT ''"}),
+                ("ext_slack_posts", {"probe":"INTEGER DEFAULT 0", "matched_at":"REAL DEFAULT 0"}),
+            ):
+                existing = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                for key, kind in columns.items():
+                    if key not in existing:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {key} {kind}")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS ext_slack_probe ON ext_slack_posts(bot,revision)
+                               WHERE probe=1""")
             mailbox.slack_offer = self.offer
 
     def get(self, name):
@@ -108,16 +120,20 @@ class Slack:
 
     def view(self, name):
         with self.lock:
-            cfg = self.db.execute("SELECT team,channel,peer,revision FROM ext_slack WHERE bot=?", (name,)).fetchone()
+            cfg = self.db.execute("SELECT team,channel,peer,revision,authorized_at,callback_at,channel_type FROM ext_slack WHERE bot=?", (name,)).fetchone()
             if not cfg:
                 return {"enabled": False}
             rows = self.db.execute("""SELECT p.id,p.state,p.error,r.created,r.answered,r.handoff
                 FROM ext_slack_posts p JOIN ext_requests r ON r.id=p.id
                 WHERE p.bot=? AND p.revision=? ORDER BY p.rowid DESC LIMIT 5""",
                 (name, cfg["revision"])).fetchall()
-            return dict(cfg, enabled=True, recent=[dict(r) for r in rows])
+            probe = self.db.execute("""SELECT id,state,error,matched_at FROM ext_slack_posts
+                WHERE bot=? AND revision=? AND probe=1 ORDER BY rowid DESC LIMIT 1""",
+                (name, cfg["revision"])).fetchone()
+            return dict(cfg, enabled=True, recent=[dict(r) for r in rows],
+                        probe=dict(probe) if probe else None)
 
-    def configure(self, bot, revision, new=None):
+    def configure(self, bot, revision, new=None, channel_type=""):
         name = bot["name"]
         with self.lock, self.db:
             current = self.db.execute("SELECT created, webhook_url FROM ext_bots WHERE name=?", (name,)).fetchone()
@@ -128,15 +144,20 @@ class Slack:
             if new and current["webhook_url"]:
                 raise HTTPException(409, "已有 Webhook，不能同时启用 Slack")
             if saved:
+                # Synthetic tests never become jobs for the real bot on disconnect.
+                self.db.execute("""UPDATE ext_requests SET archived=? WHERE bot=? AND answered=0 AND
+                    id IN (SELECT id FROM ext_slack_posts WHERE bot=? AND revision=? AND probe=1)""",
+                    (time.time(), name, name, revision))
                 # Invalidate old thread claims before the next binding becomes visible.
                 self.db.execute("""UPDATE ext_requests SET claimed=0,claim_until=0,claim_token='',
                     handoff='fallback' WHERE bot=? AND answered=0 AND handoff='slack'""", (name,))
                 self.db.execute("DELETE FROM ext_slack WHERE bot=?", (name,))
             if new:
-                self.db.execute("INSERT INTO ext_slack VALUES (?,?,?,?,?,?,?)",
-                                (name, secrets.token_hex(12), *new))
+                self.db.execute("""INSERT INTO ext_slack
+                    (bot,revision,credentials,team,channel,peer,own,authorized_at,channel_type)
+                    VALUES (?,?,?,?,?,?,?,?,?)""", (name, secrets.token_hex(12), *new, time.time(), channel_type))
 
-    def offer(self, ident, name, chat_id):
+    def offer(self, ident, name, chat_id, *, probe=False):
         """Reserve before any poll can see the message, inside Mailbox.add."""
         if chat_id:
             return
@@ -148,13 +169,13 @@ class Slack:
             claim_token=?,notify_due=0 WHERE id=? AND claimed=0 AND link_sid='' AND chat_id=''""",
             (now, now + bot_mailbox.KEEP, secrets.token_hex(16), ident))
         if taken.rowcount:
-            self.db.execute("INSERT INTO ext_slack_posts(id,bot,revision,state,due) VALUES(?,?,?,'queued',?)",
-                            (ident, name, cfg[0], now))
+            self.db.execute("INSERT INTO ext_slack_posts(id,bot,revision,state,due,probe) VALUES(?,?,?,'queued',?,?)",
+                            (ident, name, cfg[0], now, int(probe)))
 
     def next_post(self):
         with self.lock, self.db:
             now = time.time()
-            row = self.db.execute("""SELECT p.id,p.state,p.tries,r.sender,r.text,b.*
+            row = self.db.execute("""SELECT p.id,p.state,p.tries,p.probe,r.sender,r.text,b.*
                 FROM ext_slack_posts p JOIN ext_slack b ON b.bot=p.bot AND b.revision=p.revision
                 JOIN ext_requests r ON r.id=p.id WHERE p.due>0 AND p.due<=?
                 AND r.handoff='slack' AND r.archived=0 AND r.answered=0 ORDER BY p.due LIMIT 1""",
@@ -170,6 +191,11 @@ class Slack:
             if retry and row["tries"] < 3:
                 self.db.execute("""UPDATE ext_slack_posts SET state='queued',due=?,error=? WHERE id=?""",
                                 (time.time()+max(1, retry), error, ident))
+                return
+            if row["probe"] and not thread:
+                self.db.execute("UPDATE ext_requests SET archived=? WHERE id=?", (time.time(), ident))
+                self.db.execute("UPDATE ext_slack_posts SET state='failed',due=0,error=? WHERE id=?",
+                                (error, ident))
                 return
             # A lost response may already have triggered work. Never repost or
             # open the legacy inbox automatically in that case.
@@ -234,13 +260,18 @@ class Slack:
 
         @app.get(path)
         def settings(name: str, request: Request):
-            owner(request, name)
-            return self.view(name)
+            bot = owner(request, name)
+            return dict(self.view(name), webhook_conflict=bool(bot["webhook_url"]))
 
         @app.put(path)
         async def connect(name: str, request: Request):
             bot = owner(request, name)
+            if bot["webhook_url"]:
+                raise HTTPException(409, "已有 Webhook，不能同时启用 Slack")
             data = decode(await body(request))
+            channel_type = data.pop("channel_type", "")
+            if channel_type not in ("", "private", "public"):
+                raise HTTPException(422, "请选择私密或公开频道")
             if set(data) != {"token", "secret", "channel", "peer", "revision"} or not all(
                     isinstance(v, str) for v in data.values()):
                 raise HTTPException(422, "请提供完整的 Slack 配置")
@@ -258,7 +289,7 @@ class Slack:
             if not auth.get("team_id") or not auth.get("user_id") or auth["user_id"] == peer:
                 raise HTTPException(422, "请选择同一工作区内的另一个成员或 Bot")
             encrypted = self.cipher.encrypt(json.dumps(dict(token=token, secret=secret)).encode()).decode()
-            self.configure(bot, data["revision"], (encrypted, auth["team_id"], channel, peer, auth["user_id"]))
+            self.configure(bot, data["revision"], (encrypted, auth["team_id"], channel, peer, auth["user_id"]), channel_type)
             signal(name)
             return self.view(name)
 
@@ -269,12 +300,12 @@ class Slack:
             return self.view(name)
 
         @app.post(path + "/test")
-        async def test(name: str, request: Request, revision: str):
+        async def test(name: str, request: Request, revision: str, probe: bool = False):
             owner(request, name)
             try:
                 ident = await asyncio.to_thread(self.box.add, name,
                     "TmuxWeb connection test. Please reply in this thread with OK.",
-                    slack_test=revision or "-")
+                    slack_test=revision or "-", slack_probe=probe)
             except bot_mailbox.Stale:
                 raise HTTPException(409, "请重新打开 Slack 设置") from None
             spawn(self.flush(signal))
@@ -298,13 +329,17 @@ class Slack:
                 raise HTTPException(403, "Invalid Slack signature")
             data = decode(raw)
             if data.get("type") == "url_verification" and isinstance(data.get("challenge"), str):
+                with self.lock, self.db:
+                    self.db.execute("UPDATE ext_slack SET callback_at=? WHERE bot=? AND revision=?",
+                                    (time.time(), name, cfg["revision"]))
                 return {"challenge": data["challenge"]}
             e = data.get("event")
             if (data.get("type") != "event_callback" or data.get("team_id") != cfg["team"]
                     or not isinstance(e, dict) or e.get("type") != "message"
                     or e.get("channel") != cfg["channel"] or e.get("user") != cfg["peer"]
                     or e.get("subtype") not in (None, "bot_message")
-                    or not isinstance(e.get("thread_ts"), str) or e["thread_ts"] == e.get("ts")
+                    or not isinstance(e.get("thread_ts"), str) or not isinstance(e.get("ts"), str)
+                    or not re.fullmatch(r"[0-9]+\.[0-9]+", e["ts"]) or e["thread_ts"] == e["ts"]
                     or not isinstance(e.get("text"), str) or not e["text"].strip()
                     or len(e["text"]) > 100_000 or "\x00" in e["text"]):
                 return {"ok": True}
@@ -319,6 +354,10 @@ class Slack:
             if row:
                 try:
                     await reply(name, row["id"], e["text"], token=row["claim_token"])
+                    with self.lock, self.db:
+                        self.db.execute("""UPDATE ext_slack_posts SET matched_at=?
+                            WHERE id=? AND revision=? AND probe=1 AND matched_at=0""",
+                            (time.time(), row["id"], cfg["revision"]))
                 except (KeyError, bot_mailbox.Stale, ValueError):
                     pass  # Removed, released or already answered since the lookup.
             return {"ok": True}

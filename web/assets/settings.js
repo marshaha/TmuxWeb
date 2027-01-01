@@ -324,7 +324,22 @@
   .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
     background:var(--card);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
   .ts-slack{min-width:0;overflow-wrap:anywhere}
-  .ts-slack input{min-width:0;box-sizing:border-box}
+  .ts-slack :is(input,select){min-width:0;box-sizing:border-box}
+  .ts-slack details{border-bottom:1px solid var(--line);padding:4px 0}
+  .ts-slack details[open]{padding-bottom:12px}
+  .ts-slack summary{min-height:42px;padding:11px 0;box-sizing:border-box;cursor:pointer;font-size:14px;font-weight:600}
+  .ts-slack .ts-select{min-height:38px;width:100%}
+  .ts-slack .ts-btn{display:inline-flex;justify-content:center;align-items:center;text-decoration:none;max-width:100%;
+    height:auto;min-height:38px;padding:8px 12px;box-sizing:border-box;white-space:normal;line-height:1.35}
+  .ts-slack [hidden]{display:none}
+  .ts-slack .ts-btns{margin:8px 0}
+  .ts-slack .ts-state{margin-bottom:8px}
+  .ts-slack-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(120px,100%),1fr));gap:6px}
+  .ts-slack-checks span{background:var(--surface);padding:8px 10px;border-radius:10px;font-size:12px;color:var(--muted)}
+  .ts-slack-checks b{display:block;color:var(--ink);margin-top:3px}
+  .ts-slack-checks b.ok{color:var(--green)}
+  .ts-slack .ts-field input:user-invalid{border-color:var(--danger)}
+  @media(pointer:coarse){.ts-slack .ts-btn,.ts-slack summary,.ts-slack select{min-height:44px}}
   .ts-relay{flex:1 1 100%;min-width:0;font-size:12px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
   .ts-relay fieldset{border:0;min-inline-size:0;padding:6px 0;margin:0}
   .ts-relay legend{padding:0;font-weight:600}
@@ -1963,39 +1978,141 @@
     view.hidden = false;
   }
 
+  // No credential, form value, display alias or page query can enter a manifest.
+  function slackManifests(name, kind, callback) {
+    const privateRoom = kind !== 'public';
+    const initial = {
+      display_information:{name:'TW Bridge '+name},
+      features:{bot_user:{display_name:'tw-'+name,always_online:false}},
+      oauth_config:{scopes:{bot:['chat:write', privateRoom ? 'groups:history' : 'channels:history']}}
+    };
+    const event = privateRoom ? 'message.groups' : 'message.channels';
+    const complete = {...initial,settings:{event_subscriptions:{request_url:callback,bot_events:[event]}}};
+    return {event, initial, complete, create:'https://api.slack.com/apps?new_app=1&manifest_json='+
+      encodeURIComponent(JSON.stringify(initial))};
+  }
+
   function openSlack(button) {
     const name = activeBot, main = button.closest('[data-bot-main]');
     const path = '/api/ext-bots/'+encodeURIComponent(name)+'/slack';
+    const callback = location.protocol === 'https:' ? location.origin+path+'/events' : '';
     const panel = document.createElement('div');
     panel.className = 'ts-slack';
     panel.innerHTML = `
-      <p class="ts-hint">主聊的新消息会发到指定频道。仅接收指定成员在线程内的答复。分聊和文件保留原通路。</p>
-      <label class="ts-field" for="ts-slack-channel">Slack 频道 ID
-        <input id="ts-slack-channel" autocomplete="off" spellcheck="false" placeholder="C…" maxlength="21"></label>
-      <label class="ts-field" for="ts-slack-peer">对方 Slack 成员 ID（人或 Bot）
-        <input id="ts-slack-peer" autocomplete="off" spellcheck="false" placeholder="U…" maxlength="21"></label>
-      <label class="ts-field" for="ts-slack-token">桥接应用 Bot Token
-        <input type="password" id="ts-slack-token" autocomplete="new-password" placeholder="xoxb-…" maxlength="505"></label>
-      <label class="ts-field" for="ts-slack-secret">Signing Secret
-        <input type="password" id="ts-slack-secret" autocomplete="new-password" maxlength="128"></label>
-      <p class="ts-hint">将桥接应用和对方加入频道，给应用 chat:write 权限。保存后在 Slack 订阅 message.channels 或私密频道的 message.groups。</p>
-      <label class="ts-field" for="ts-slack-url">Events API 回调地址
-        <input id="ts-slack-url" readonly></label>
-      <div class="ts-btns">
-        <button type="button" class="ts-btn primary" data-action="save">验证并保存</button>
-        <button type="button" class="ts-btn" data-action="test" hidden>发送测试</button>
-        <button type="button" class="ts-btn" data-action="refresh">刷新状态</button>
-        <button type="button" class="ts-btn" data-action="remove" hidden>断开</button>
+      <p class="ts-hint">每个机器人使用独立的 Slack 应用。选专用频道，频道成员可见主聊新消息。分聊和文件保持原通路。</p>
+      <div class="ts-slack-checks" role="group" aria-label="连接进度">
+        <span>Slack 授权<b data-auth></b></span><span>回调验证<b data-callback></b></span>
+        <span>测试发布<b data-post></b></span><span>原线程答复<b data-reply></b></span>
       </div>
       <p class="ts-state" role="status"></p>
-      <div class="ts-hint" data-recent></div>`;
-    const field = key => panel.querySelector('#ts-slack-'+key);
-    const status = panel.querySelector('[role=status]');
-    const actions = panel.querySelectorAll('button');
+      <button type="button" class="ts-btn" data-action="refresh">刷新状态</button>
+      <div data-steps hidden>
+        <details data-create>
+          <summary>1　创建并安装应用</summary>
+          <label class="ts-field" for="ts-slack-kind">频道类型
+            <select class="ts-select" id="ts-slack-kind">
+              <option value="private">私密频道（推荐）</option><option value="public">公开频道</option>
+            </select>
+          </label>
+          <p class="ts-hint" data-scopes></p>
+          <div class="ts-btns">
+            <a data-create-link class="ts-btn primary" target="_blank" rel="noopener noreferrer">创建 Slack Bridge ↗</a>
+            <button type="button" class="ts-btn" data-copy-slack="initial">复制初始 Manifest</button>
+          </div>
+          <p class="ts-hint">在 Slack 选择工作区，检查权限并创建。若未预填，选 From a manifest 并粘贴初始配置。点 Install to Workspace，完成授权后邀请桥接应用和目标成员加入频道。</p>
+          <button type="button" class="ts-btn" data-next>已安装，填写连接</button>
+        </details>
+        <details data-connect>
+          <summary>2　填写连接</summary>
+          <label class="ts-field" for="ts-slack-channel">频道 ID · 频道详情底部
+            <input id="ts-slack-channel" autocomplete="off" spellcheck="false" placeholder="C… 或 G…" maxlength="21" required pattern="[CG][A-Z0-9]{5,20}"></label>
+          <p class="ts-hint">在目标成员或 Bot 的 Slack 资料中选「复制成员 ID」。桥接应用自己的用户 ID、App ID（A…）、Bot ID（B…）和 TmuxWeb 编号（#…）均不可用。</p>
+          <label class="ts-field" for="ts-slack-peer">目标成员 ID
+            <input id="ts-slack-peer" autocomplete="off" spellcheck="false" placeholder="U… 或 W…" maxlength="21" required pattern="[UW][A-Z0-9]{5,20}"></label>
+          <label class="ts-field" for="ts-slack-token">Bot Token · OAuth &amp; Permissions
+            <input type="password" id="ts-slack-token" autocomplete="new-password" placeholder="xoxb-…" required minlength="15" maxlength="505"></label>
+          <label class="ts-field" for="ts-slack-secret">Signing Secret · Basic Information
+            <input type="password" id="ts-slack-secret" autocomplete="new-password" required minlength="16" maxlength="128"></label>
+          <p class="ts-hint">保存后新主聊会转到此频道。只验证令牌身份，签名密钥在下一步验证。</p>
+          <button type="button" class="ts-btn primary" data-action="save">验证并保存</button>
+        </details>
+        <details data-events>
+          <summary>3　验证回调</summary>
+          <p class="ts-hint">先保存密钥。在 Slack 的 Event Subscriptions 开启事件，粘贴回调地址，等待 Verified。订阅下方 Bot 事件并保存。也可以在 App Manifest 中粘贴完整配置。授权变更后按提示重新安装。</p>
+          <label class="ts-field" for="ts-slack-url">Request URL<input id="ts-slack-url" readonly></label>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn" data-copy-slack="url">复制回调</button>
+            <button type="button" class="ts-btn" data-copy-slack="event"></button>
+            <button type="button" class="ts-btn" data-copy-slack="complete">复制完整 Manifest</button>
+          </div>
+          <p class="ts-hint">没收到验证？检查 HTTPS 公网可达性、代理和 Signing Secret，在 Slack 重试 URL 验证。</p>
+          <button type="button" class="ts-btn" data-action="refresh">检查回调</button>
+        </details>
+        <details data-test>
+          <summary>4　测试原线程回复</summary>
+          <p class="ts-hint">仅发送固定测试，不读取聊天，不关联窗格。请让目标成员在原线程回复 OK。应用间 @ 提及能否唤醒目标 Bot 尚未实测。</p>
+          <p class="ts-hint" data-probe></p>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn primary" data-action="test">发送测试</button>
+            <button type="button" class="ts-btn" data-action="refresh">查看答复</button>
+          </div>
+          <div class="ts-hint" data-recent></div>
+        </details>
+        <button type="button" class="ts-btn" data-action="remove" hidden>断开 Slack</button>
+      </div>
+      <label class="ts-field" hidden for="ts-slack-manual">无法自动复制，请手动复制
+        <textarea id="ts-slack-manual" readonly rows="5"></textarea>
+      </label>`;
+    const find = selector => panel.querySelector(selector);
+    const field = key => find('#ts-slack-'+key);
+    const status = find('[role=status]');
+    const steps = find('[data-steps]');
+    const warn = '此机器人已配置通用 Webhook，无法同时启用 Slack。原设置保持不变。';
+    let revision = '', busy = false, loaded = false, manifests;
     const clear = () => { field('token').value = field('secret').value = ''; };
-    let revision = '', busy = false;
-    field('url').value = location.origin+path+'/events';
+    const openStep = key => {
+      for (const step of steps.querySelectorAll('details')) step.open = step.hasAttribute('data-'+key);
+    };
+    const build = () => {
+      manifests = slackManifests(name, field('kind').value, callback);
+      find('[data-scopes]').textContent = '只申请 '+manifests.initial.oauth_config.scopes.bot.join('、')+
+        '。更改选择仅更新清单，已安装应用需在 Slack 同步修改。';
+      find('[data-create-link]').href = manifests.create;
+      find('[data-copy-slack=event]').textContent = '复制 '+manifests.event;
+      field('url').value = callback;
+      field('manual').parentElement.hidden = true;
+    };
+    field('kind').onchange = build;
     field('url').onclick = () => field('url').select();
+    find('[data-next]').onclick = () => {
+      openStep('connect');
+      field('channel').focus();
+    };
+    for (const b of panel.querySelectorAll('[data-copy-slack]')) b.onclick = async () => {
+      const copy = {initial:JSON.stringify(manifests.initial,null,2),complete:JSON.stringify(manifests.complete,null,2),
+        url:callback,event:manifests.event}[b.dataset.copySlack];
+      if (!copy || steps.hidden) return;
+      field('manual').parentElement.hidden = true;
+      try {
+        await navigator.clipboard.writeText(copy);
+        note(status,'已复制','good');
+        const label = b.textContent;
+        if (!b.dataset.copied) {
+          b.dataset.copied = 'yes';
+          b.textContent = '已复制';
+          setTimeout(() => {
+            delete b.dataset.copied;
+            if (b.textContent === '已复制') b.textContent = label;
+          }, 1400);
+        }
+      } catch {
+        field('manual').value = copy;
+        field('manual').parentElement.hidden = false;
+        field('manual').select();
+        field('manual').scrollIntoView({block:'nearest'});
+        note(status,'请手动复制下方内容');
+      }
+    };
     main.after(panel);
     navigation.push(button, name+' · Slack', () => {
       clear();
@@ -2005,53 +2122,114 @@
     });
     main.hidden = true;
     $('ts-bot-state').hidden = true;
+
+    function paint(data, action) {
+      const probe = data.probe, changed = revision !== (data.revision || '');
+      revision = data.revision || '';
+      const state = (key, ok, yes, no) => {
+        const el = find('[data-'+key+']');
+        el.textContent = ok ? yes : no;
+        el.classList.toggle('ok', !!ok);
+      };
+      state('auth',data.enabled,'已验证','待授权');
+      state('callback',data.callback_at,'已响应验证','待验证');
+      state('post',probe?.state === 'posted','已发布',
+        ({queued:'已排队',sending:'发送中',failed:'发布失败'})[probe?.state] || '待测试');
+      state('reply',probe?.matched_at,'已答复',probe?.state === 'posted'?'等待答复':'待测试');
+      if (data.webhook_conflict || bots.get(name)?.webhook_url) {
+        steps.hidden = true;
+        return note(status,warn,'bad');
+      }
+      if (!callback) {
+        steps.hidden = true;
+        return note(status,'请从 Slack 可访问的 HTTPS 地址打开 TmuxWeb。当前页面无法生成有效回调。','bad');
+      }
+      steps.hidden = false;
+      if (!loaded || changed) {
+        clear();
+        field('channel').value = field('channel').defaultValue = data.channel || '';
+        field('peer').value = data.peer || '';
+        field('kind').value = data.channel_type === 'public' ? 'public' : 'private';
+        build();
+        openStep(!data.enabled ? 'create' : data.callback_at || probe ? 'test' : 'events');
+      }
+      if (action === 'test') openStep('test');
+      if (action === 'save' || action === 'test') {
+        find('details[open]').scrollIntoView({block:'nearest'});
+      }
+      find('[data-action=remove]').hidden = !data.enabled;
+      const test = find('[data-action=test]');
+      test.textContent = probe ? '重新测试' : '发送测试';
+      test.disabled = !data.enabled || ['queued','sending'].includes(probe?.state);
+      const failures = {not_in_channel:'请邀请桥接应用加入频道',channel_not_found:'请检查频道 ID 和成员资格',
+        missing_scope:'请核对权限并重新安装应用',invalid_auth:'请更新 Bot Token',rate_limited:'Slack 限流，请稍后重试',
+        transport_uncertain:'发布结果未知，请先查看频道'};
+      const describe = code => failures[code] || code;
+      find('[data-probe]').textContent = probe ? '测试 '+probe.id+' · '+
+        (probe.matched_at ? '已收到指定成员的原线程答复' : probe.error ? describe(probe.error) :
+         probe.state==='posted' ? '尚未收到原线程答复，请检查事件订阅和目标成员 ID' : '请稍后刷新状态')
+        : data.enabled ? '仅已保存的频道会收到测试。' : '请先完成连接。';
+      find('[data-recent]').replaceChildren(...(data.recent || []).map(row => {
+        const line = document.createElement('p');
+        const text = row.answered ? (row.handoff==='failed'?'已答复，转发失败':'已答复') :
+          ({posted:'已发布',queued:'排队中',sending:'发送中',uncertain:'发送结果未知',failed:'失败',fallback:'回到信箱'})[row.state];
+        line.textContent = row.id+' · '+(text || row.state)+(row.error?' · '+describe(row.error):'');
+        return line;
+      }));
+      note(status,action==='test'?'测试已入队，请刷新状态':data.enabled?'已配置 · '+data.team+' · '+data.channel:'尚未连接 Slack');
+      loaded = true;
+    }
+
     async function handle(action) {
       if (busy) return;
-      if (action === 'test' && !confirm('向已保存的 Slack 频道发送固定测试消息？')) return;
-      if ((action === 'remove' || (action === 'save' && revision)) &&
+      const body = {revision,channel_type:field('kind').value};
+      if (action==='save') {
+        for (const key of ['channel','peer','token','secret']) {
+          const input = field(key);
+          input.value = input.value.trim();
+          if (!input.reportValidity()) return;
+          body[key] = input.value;
+        }
+      }
+      if (action==='test' && !confirm('向已保存的频道 '+field('channel').defaultValue+' 发送一条固定测试消息？')) return;
+      if ((action==='remove' || (action==='save' && revision)) &&
           !confirm('更改连接会让待答问题回到信箱。原 Slack 线程将停止接收回复。继续？')) return;
       busy = true;
-      actions.forEach(b => b.disabled = true);
+      panel.setAttribute('aria-busy','true');
+      note(status,'正在处理…');
       const query = '?revision='+encodeURIComponent(revision);
-      note(status, '正在处理…');
       try {
-        let data, test;
-        if (action === 'save') {
-          const body = {revision};
-          for (const key of ['channel','peer','token','secret']) body[key] = field(key).value.trim();
+        let data;
+        if (action==='save') {
           clear();
           data = await api(path,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-        } else if (action === 'remove') {
+        } else if (action==='remove') {
           data = await api(path+query,{method:'DELETE'});
         } else {
-          if (action === 'test') test = await api(path+'/test'+query,{method:'POST'});
+          if (action==='test') await api(path+'/test'+query+'&probe=1',{method:'POST'});
           data = await api(path,{cache:'no-store'});
         }
-        if (!panel.isConnected) return;
-        revision = data.revision || '';
-        if (action !== 'test') {
-          field('channel').value = data.channel || '';
-          field('peer').value = data.peer || '';
-        }
-        panel.querySelector('[data-action=test]').hidden = !data.enabled;
-        panel.querySelector('[data-action=remove]').hidden = !data.enabled;
-        note(status, test ? '测试已入队 · '+test.id+'，请刷新查看回复' :
-          data.enabled ? '已配置 · '+data.team+' · 密钥仅保存在服务器' : '尚未连接 Slack');
-        panel.querySelector('[data-recent]').replaceChildren(...(data.recent || []).map(row => {
-          const line = document.createElement('p');
-          const state = row.answered ? (row.handoff === 'failed' ? '已答复，转发失败' : '已答复') :
-            ({posted:'已发布',queued:'排队中',sending:'发送中',uncertain:'发送结果未知，请先核对频道',fallback:'回到信箱'})[row.state];
-          line.textContent = row.id+' · '+(state || row.state)+(row.error ? ' · '+row.error : '');
-          return line;
-        }));
+        if (panel.isConnected) paint(data,action);
       } catch (error) {
-        if (panel.isConnected) note(status,error.message,'bad');
+        if (!panel.isConnected) return;
+        const message = String(error.message || '');
+        const hint = message.includes('已有 Webhook') ? warn : message.includes('配置已变化') ?
+          '配置已变化，请刷新后重试' : action==='save' ? '验证失败，请检查工作区、频道、成员 ID 和密钥后重试' :
+          '操作失败，请检查登录和网络并刷新状态';
+        note(status,hint,'bad');
+        status.scrollIntoView({block:'nearest'});
       } finally {
         busy = false;
-        actions.forEach(b => b.disabled = false);
+        panel.removeAttribute('aria-busy');
       }
     }
-    for (const b of actions) b.onclick = () => handle(b.dataset.action);
+    for (const b of panel.querySelectorAll('[data-action]')) b.onclick = () => handle(b.dataset.action);
+    panel.onkeydown = event => {
+      if (event.key==='Enter' && !event.isComposing && event.target.matches('input:not([readonly])')) {
+        event.preventDefault();
+        handle('save');
+      }
+    };
     handle('refresh');
   }
 

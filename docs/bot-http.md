@@ -158,15 +158,38 @@
 
 ## Slack 线程通信
 
-以已有的 ext:dot 为例。在拥有该机器人的服务器上，用宿主密码登录 Web，进入「设置 → 外部机器人 → dot → Slack 通信」。每个机器人使用独立的 Slack 桥接应用，使用 HTTPS 回调地址。不要用 dot 本身的身份发送给自己。
+以已有的 `ext:dot` 为例。用宿主密码从 Slack 可访问的 **HTTPS 地址** 打开 TmuxWeb，进入「设置 → 外部机器人 → dot → Slack 通信」。回调取当前站点的源地址，不会带上页面查询参数或片段。若已有通用 Webhook，请保留现有通路或另建独立机器人，向导不会自动替换。
 
-1. 给桥接应用授予 [chat:write](https://docs.slack.dev/reference/methods/chat.postMessage/) 及接收频道消息所需的权限。公开频道选 channels:history，私密频道选 groups:history。安装到工作区，把桥接应用和 dot 加入同一专用频道。
-2. 填写频道 ID、dot 的 Slack 成员 ID（U…，不是 TmuxWeb 编号或 Slack 应用 ID）、桥接应用的 Bot Token 和 Signing Secret。保存时服务器调用 auth.test 核对工作区，密钥加密保存在本机。修改配置需要重新填写密钥。
-3. 将设置页回调地址填入 Slack 的 [Event Subscriptions](https://docs.slack.dev/apis/events-api/)，订阅 message.channels 或 message.groups。服务器会[验证签名和时间戳](https://docs.slack.dev/authentication/verifying-requests-from-slack/)。变更权限后按 Slack 提示重新安装。
-4. 点「发送测试」，让 dot 在原线程内回复，然后刷新状态，应出现「已答复」。仅显示「已发布」说明 Slack 接受了消息。请核对 dot 是否处理其他应用的提及、是否使用原线程回复、回调是否直达 TmuxWeb。测试没有关联窗格。
-5. 继续用 ask_agent 向 ext:dot 提问。每个问题开一个线程，第一条来自指定成员的有效文本答复沿原请求返回。send_agent 普通单向通知只发布。频道中的其他消息无法主动操作窗格。
+### 1. 创建 Slack Bridge
 
-只转发新建的主聊请求。频道成员能看到这些内容。原分聊、任务结果和附件沿用原通路，不会导入已有历史。已配 Webhook 的机器人不能同时使用此通道，已在线的 Muse Link 优先。出现限流时按 Retry-After 最多重试三次。超过 4000 字符（含前缀和转义）或明确拒收时回退 HTTP 信箱。结果不明时请先在 Slack 按请求号查找，确认后再手动释放。更换连接或断开会使旧线程失效，未答请求回到信箱，可能造成重复处理，请先核对。
+每个外部机器人使用一个单独的桥接应用。选频道类型后点「创建 Slack Bridge」。浏览器将不含凭证和回调的初始 JSON 编码到 Slack 的 `manifest_json` 创建链接。如果 Slack 没有预填，请点「复制初始 Manifest」，到 [Slack 应用页](https://api.slack.com/apps) 选 **Create New App → From a manifest**，粘贴后核对权限。
+
+| 频道 | Bot scopes | Subscribe to bot events |
+| --- | --- | --- |
+| 私密（推荐） | `chat:write`、`groups:history` | `message.groups` |
+| 公开 | `chat:write`、`channels:history` | `message.channels` |
+
+选择工作区、创建应用，再点 **Install to Workspace** 完成 OAuth 授权。若工作区要求管理员批准，需等待审批。把桥接应用和目标成员都加入专用频道。更换频道类型需在 Slack 同步更新清单、事件及权限，按提示重新安装。向导使用 [Slack App Manifest](https://docs.slack.dev/app-manifests/)，不会调用 [apps.manifest.create](https://docs.slack.dev/reference/methods/apps.manifest.create/) 或索取管理令牌。
+
+### 2. 在 TmuxWeb 填写连接
+
+- **频道 ID** 从频道详情底部复制，通常以 `C` 或 `G` 开头。
+- **目标成员 ID** 从 Dot 在该工作区的 Slack 资料复制，使用目标 Bot 的用户 ID（`U…` 或 `W…`）。不要填桥接应用自己的用户 ID、应用 ID（`A…`）、Bot ID（`B…`）或 TmuxWeb 的 `#583`。
+- **Bot Token** 取桥接应用的 OAuth & Permissions → Bot User OAuth Token（`xoxb-…`），**Signing Secret** 取 Basic Information → App Credentials。只填入设置页，切勿粘贴到聊天、链接或清单中。
+
+「验证并保存」调用 `auth.test` 核对令牌，密钥加密保存，修改时需重新填写。保存即启用新主聊的 Slack 路由。频道成员可阅读消息，请在完成第 4 步后再交付真实任务。
+
+### 3. 验证回调
+
+先保存密钥，服务器才能[验证请求签名](https://docs.slack.dev/authentication/verifying-requests-from-slack/)。在应用的 **Event Subscriptions** 中启用事件，粘贴「复制回调」得到的完整 URL（路径为 `/api/ext-bots/dot/slack/events`），等 Slack 显示 **Verified**。在 Subscribe to bot events 添加向导给出的事件并保存。也可以把「复制完整 Manifest」的 JSON 应用到该专用应用，确认更改后保存。不要覆盖有其他用途的清单。
+
+回到向导点「检查回调」。「已响应验证」表示本次配置收到并响应了有正确签名的 [URL 验证](https://docs.slack.dev/reference/events/url_verification/)，还需在 Slack 确认保存。未通过时检查 HTTPS、代理是否原样转发请求体及签名头、回调路径、Signing Secret，然后在 Slack 重试。旧连接未记录挑战时会显示待验证，可重新验证，无需删除原配置。
+
+### 4. 测试原线程
+
+点「发送测试」并确认。只发固定测试文本，不读聊天、不关联窗格。点击「查看答复」刷新状态。**已发布**表示 Slack 已返回该帖的频道和时间戳。**已答复**只认指定工作区、频道、目标成员和本次测试的原线程。直接在频道另发消息、旧测试回复和普通对话都不计入。**Slack Bot 间 @ 提及能否唤醒 Dot 尚未实测**。若停在已发布，请核对 Dot 是否接受其他应用消息、是否在原线程回复及事件订阅。失败时按提示修复再点「重新测试」，每次创建新线程。若结果未知，先按请求号检查频道。
+
+日常使用 `ask_agent` 向 `ext:dot` 提问，第一条有效文本答复沿原请求返回。`send_agent` 普通单向通知只发布。频道中的其他消息无法主动操作窗格。分聊、任务结果和附件沿用原通路，不导入历史。在线 Muse Link 优先。限流时按 Retry-After 最多重试三次。普通主聊消息超过 4000 字符（含前缀和转义）或明确拒收时回退 HTTP 信箱，结果未知时先核实再手动释放。更换连接或断开会让旧线程失效，普通未答请求回到信箱，请先核对以免重复处理。
 
 ## 内部 agent 怎么用
 
