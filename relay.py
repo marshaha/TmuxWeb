@@ -104,6 +104,21 @@ def classify(text: str) -> str:
     return "unknown"
 
 
+def fresh_room_composer(provider: str, command: str, screen: str) -> bool:
+    """Positive empty-input evidence for an explicit first role prompt."""
+    process = command.rsplit("/", 1)[-1].lower()
+    allowed = {"kimi": ("kimi", "kimi-code"), "codex": ("codex",),
+               "claude": ("claude",), "hermes": ("hermes",)}
+    if process not in allowed.get(provider, ()):
+        return False
+    lines = [s.strip() for s in strip_ansi(screen).splitlines() if s.strip()][-5:]
+    if provider == "kimi":
+        return any(re.fullmatch(r"│\s*>\s*│", s) and 0 < i < len(lines)-1
+                   and re.fullmatch(r"╭─+╮", lines[i-1]) and re.fullmatch(r"╰─+╯", lines[i+1])
+                   for i, s in enumerate(lines))
+    return any(re.fullmatch(r"[❯›>](?: Ask Codex to do anything)?", s) for s in lines)
+
+
 def codex_empty_composer(frame: str, pane_id: str, pid: str) -> bool:
     """Verify the focused Codex placeholder above a wrapping status footer.
 

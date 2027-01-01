@@ -1371,6 +1371,80 @@ class Room413AppTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"no delivery {states} for {member_ref}: {rows}")
 
+    def test_join_starts_empty_kimi_once_with_scoped_prompt_and_roster(self):
+        self.tmux.panes[2].update(bot_chat="kimi/first")
+        self.tmux.output = "╭────────────╮\n│ >          │\n╰────────────╯\nNever Ask\ncontext: 0%"
+        original = self.tmux.transcript
+        def fresh(pid,*a,**kw):
+            if pid == "%6":
+                raise RuntimeError("this session has no messages yet")
+            return original(pid,*a,**kw)
+        self.tmux.transcript = fresh
+        rid = self.make_room(members=["%4"])
+        path = "/api/rooms/"+rid
+        join = {"target":"%6","role_prompt":"项目统筹\n检查名册"}
+        with mock.patch.object(tmux_web.room_access,"configure") as configure:
+            result = self.client.post(path+"/members", json=join)
+            self.assertEqual(result.status_code,200,result.text)
+            seq = result.json()["setup"]["message"]["seq"]
+            duplicate = self.client.post(path+"/members",json=join)
+            self.assertTrue(duplicate.json()["setup"]["duplicate"])
+            self.assertEqual(configure.call_count,1)
+        self.assertEqual(self.wait_delivery(rid,"%6",{"submitted"})["mode"],"setup")
+        text = self.wait_sent("%6",f"seq={seq} setup")
+        self.assertIn("项目统筹\\n检查名册",text)
+        self.assertIn('"ref":"%4"',text)
+        self.assertIn('"ref":"%6"',text)
+        self.assertIn("client.py room_send", text)
+        self.assertNotIn("twroom_",text)
+        self.assertNotIn("项目统筹",self.client.get(path+"/messages?latest=1&limit=8").text)
+        self.assertEqual(sum(" setup]" in t for _,t,_ in self.tmux.sent),1)
+        grants = self.client.get(path+"/grants").json()["grants"]
+        self.assertEqual(sorted(grants[0]["ops"]), ["read","send"])
+        mid = self.client.post(path+"/messages",json={"text":"start now","mentions":["%6"]}).json()["message"]["seq"]
+        self.assertIn("native conversation",self.wait_delivery(rid,"%6",{"pending"})["error"])
+        self.tmux.transcript=original
+        self.client.post(path+f"/deliveries/{mid}/%256/resolve",json={"action":"recheck"}).raise_for_status()
+        self.assertIn("start now",self.wait_sent("%6",f"seq={mid} "))
+
+    def test_explicit_setup_can_unblock_pristine_member_without_bypassing_uncertainty(self):
+        self.tmux.panes[2].update(bot_chat="k/1")
+        self.tmux.output = "╭──────╮\n│ > abc│\n╰──────╯"
+        self.tmux.transcript = mock.Mock(side_effect=RuntimeError("this session has no messages yet"))
+        rid=self.make_room(members=["%6"])
+        path="/api/rooms/"+rid
+        payload={"member_ref":"%6","prompt":"review","client_msg_id":"one"}
+        self.assertEqual(self.client.post(path+"/members/brief",json=payload).status_code,409)
+        self.issue(rid,"%6")
+        self.client.post(path+"/messages",json={"text":"first","mentions":["%6"]}).raise_for_status()
+        self.wait_delivery(rid,"%6",{"pending"})
+        self.client.post(path+"/members/brief",json=payload).raise_for_status()
+        row=self.wait_delivery(rid,"%6",{"pending"})
+        self.assertIn("empty harness",row["error"])
+        self.assertFalse(self.tmux.sent)
+        self.assertEqual(self.client.post(path+"/members/brief",json=dict(payload,prompt="other")).status_code,409)
+        self.tmux.output="╭──────╮\n│ >    │\n╰──────╯"
+        self.client.post(path+f"/deliveries/{row['seq']}/%256/resolve",json={"action":"recheck"}).raise_for_status()
+        self.wait_sent("%6"," setup]")
+        self.assertEqual(len(self.tmux.sent),1)
+
+    def test_setup_never_bypasses_uncertain_or_replaces_grant(self):
+        rid=self.make_room(members=["%5"])
+        self.issue(rid,"%5",["read"])
+        self.wait_delivery(rid,"%5",{"submitted"})
+        self.tmux.sent.clear()
+        path="/api/rooms/"+rid
+        with mock.patch.object(self.tmux,"send",side_effect=RuntimeError("unknown")):
+            self.client.post(path+"/messages",json={"text":"first","mentions":["%5"]}).raise_for_status()
+            self.wait_delivery(rid,"%5",{"uncertain"})
+        payload={"member_ref":"%5","prompt":"review","client_msg_id":"two","authorize":True}
+        with mock.patch.object(tmux_web.room_access,"configure") as configure:
+            self.client.post(path+"/members/brief",json=payload).raise_for_status()
+            configure.assert_not_called()
+        self.assertFalse(self.app.state.rooms.pending_batches())
+        self.assertFalse(self.tmux.sent)
+        self.assertEqual(TestClient(self.app).post(path+"/members/brief",json=payload).status_code,401)
+
     def test_bot_to_bot_direct_text_context_and_correlated_receipt(self):
         self.tmux.panes[0]["bot_chat"] = "a/main"
         self.tmux.panes[1]["bot_chat"] = "b/main"

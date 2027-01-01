@@ -381,7 +381,8 @@ class RoomStore:
             # session exists so a retry reconciles instead of duplicating.
             for table, additions in (
                     ("room_grants", {"managed": "INTEGER NOT NULL DEFAULT 0"}),
-                    ("room_messages", {"attachments": "TEXT NOT NULL DEFAULT '[]'"}),
+                    ("room_messages", {"attachments": "TEXT NOT NULL DEFAULT '[]'",
+                                       "brief": "TEXT NOT NULL DEFAULT ''"}),
                     ("room_deliveries", {"started_at": "REAL", "claim_id": "TEXT",
                                          "direct": "INTEGER NOT NULL DEFAULT 0"}),
                     ("session_idempotency",
@@ -528,7 +529,7 @@ class RoomStore:
     def _delivery_dict(row) -> dict:
         # Keep the wire contract stable while a read-only check is in flight.
         state = "dispatching" if row["state"] == "checking" else row["state"]
-        return {**({"mode": "direct"} if row["direct"] else {}),
+        return {**({"mode": "setup" if row["direct"] == 2 else "direct"} if row["direct"] else {}),
                 **({"started_at": row["started_at"]} if row["started_at"] else {}),
                 "member_ref": row["member_ref"], "state": state,
                 "attempts": row["attempts"], "error": row["error"],
@@ -544,6 +545,8 @@ class RoomStore:
                   "client_msg_id": row["client_msg_id"],
                   "wake": wake, "note": not wake,
                   "created_at": row["created_at"]}
+        if row["brief"]:
+            result["setup"] = True
         if row["attachments"] != "[]":
             result["attachments"] = json.loads(row["attachments"])
         if deliveries:
@@ -1392,7 +1395,7 @@ class RoomStore:
         ref = member["member_ref"]
         prior = self._db.execute(
             "SELECT seq FROM room_deliveries WHERE room_id=? AND member_ref=?"
-            " AND started_at IS NOT NULL AND seq<? ORDER BY seq DESC LIMIT 1",
+            " AND started_at IS NOT NULL AND direct!=2 AND seq<? ORDER BY seq DESC LIMIT 1",
             (room_id, ref, min(seqs))).fetchone()
         # Direct submissions already contained the background. Keep their
         # high-water mark separate from the explicit acceptance receipt.
@@ -1871,6 +1874,41 @@ class RoomStore:
             return True
 
     # ------------------------------------------------------------- delivery
+    def previous_brief(self, room_id, ref, prompt, key, joined_at):
+        with self._lock:
+            prior = self._db.execute(
+                "SELECT * FROM room_messages WHERE room_id=? AND sender_ref=? AND client_msg_id=?",
+                (room_id, SYSTEM["member_ref"], key)).fetchone()
+            if prior:
+                if (prior["brief"] != prompt or json.loads(prior["mentions"]) != [ref]
+                        or prior["created_at"] < joined_at):
+                    raise RoomError(409, "该操作编号已用于其他角色设置")
+                return {"message": self._message_dict(prior), "duplicate": True}
+
+    def assign_brief(self, room_id, ref, prompt, key, joined_at):
+        """Owner-only setup turn. Never take a role prompt from a room send."""
+        with self._lock, self._db:
+            room = self._room_row(room_id)
+            member = self._member_row(room_id, ref)
+            if (not member or member["state"] != "joined" or member["kind"] != "pane"
+                    or member["joined_at"] != joined_at or member["muted"]):
+                raise RoomError(409, "成员已变化或静音，请刷新")
+            previous = self.previous_brief(room_id, ref, prompt, key, joined_at)
+            if previous:
+                return previous
+            msg = self._insert_message(room, SYSTEM, "system",
+                f"已分配角色给 {member['display_name']}", mentions=[ref],
+                client_msg_id=key, recipients=[self._member_dict(member)])
+            self._db.execute("UPDATE room_messages SET brief=? WHERE room_id=? AND seq=?",
+                             (prompt, room_id, msg["seq"]))
+            msg["setup"] = True
+            return {"message": msg}
+
+    def _roster(self, room_id):
+        return [{"ref": m["member_ref"], "handle": m["binding"].get("handle", ""),
+                 "harness": m["binding"].get("provider", ""), "role": m["role"]}
+                for m in self._members(room_id) if m["state"] == "joined"]
+
     def pending_batches(self, now: float | None = None) -> list[dict]:
         """Per-(room, member) FIFO heads that are due, backlog merged.
 
@@ -1884,7 +1922,7 @@ class RoomStore:
         with self._lock:
             rows = self._db.execute(
                 "SELECT d.id AS delivery_id, d.room_id, d.seq, d.member_ref,"
-                " d.state, d.next_at, m.kind AS message_kind"
+                " d.state, d.next_at, d.error, m.kind AS message_kind, m.brief!='' AS setup"
                 " FROM room_deliveries d"
                 " JOIN room_messages m ON m.room_id=d.room_id AND m.seq=d.seq"
                 " JOIN rooms r ON r.id=d.room_id AND r.archived=0"
@@ -1898,6 +1936,16 @@ class RoomStore:
                 if items[0]["state"] != "pending":
                     continue  # dispatching/uncertain head: stop, never jump
                 room = self._room_row(room_id)
+                # The owner's setup turn can unblock a pristine conversation.
+                # Never jump an uncertain, in-flight or otherwise busy delivery.
+                for i, item in enumerate(items):
+                    if item["state"] != "pending":
+                        break
+                    if item["setup"]:
+                        if i and all(x["error"] in ("waiting for native conversation id",
+                                                    "waiting for room read grant") for x in items[:i]):
+                            items = [item]
+                        break
                 if room["agent_paused"]:
                     items = [item for item in items
                              if item["message_kind"] != "agent"
@@ -1913,7 +1961,13 @@ class RoomStore:
                             break
                         due.append(item)
                     items = due
-                head = items[:DIGEST_LIMIT]
+                head = []
+                for item in items[:DIGEST_LIMIT]:
+                    if head and item["setup"]:
+                        break
+                    head.append(item)
+                    if item["setup"]:
+                        break
                 member_row = self._member_row(room_id, member_ref)
                 if member_row is None:
                     continue
@@ -1925,7 +1979,10 @@ class RoomStore:
                     row = self._db.execute(
                         "SELECT seq, sender_ref, kind, mentions, created_at FROM room_messages "
                         "WHERE room_id=? AND seq=?", (room_id, item["seq"])).fetchone()
-                    messages.append(dict(row, mentions=json.loads(row["mentions"])))
+                    meta = dict(row, mentions=json.loads(row["mentions"]))
+                    if item["setup"]:
+                        meta["setup"] = True
+                    messages.append(meta)
                 batches.append({
                     "room": self._room_dict(room), "member": member,
                     "members": self._members(room_id), "messages": messages,
@@ -1947,11 +2004,10 @@ class RoomStore:
         for task in tasks:
             del task["attachments"]
         context = self._wake_context(room["id"], member, seqs)
-        payload = json.dumps({"context": context, "messages": tasks},
+        payload = json.dumps({"context": context, "messages": tasks, "roster": self._roster(room["id"])},
                              ensure_ascii=False, separators=(",", ":"))
         # One record, including literal terminal controls and pasted newlines.
-        payload = re.sub(r"[\x7f-\x9f\u2028-\u202e\u2066-\u2069]",
-                         lambda m: "\\u%04x" % ord(m[0]), payload)
+        payload = _terminal_safe(payload)
         if GRANT_PREFIX in payload or "TMUXWEB_REPLY_" in payload:
             return None
         text = envelope(room, member, (), messages, inline=payload)
@@ -1976,12 +2032,13 @@ class RoomStore:
             binding = json.loads(member["binding"] or "{}")
             bot = binding.get("bot_chat")
             direct = None
-            if live is not None and (bot or live.get("bot_chat")):
+            setup = len(messages) == 1 and messages[0].get("setup")
+            if live is not None and (setup or bot or live.get("bot_chat")):
                 try:
                     self.verify_live(binding, live)
                 except RoomError as exc:
                     raise DeliveryFailed("Bot identity changed before submission") from exc
-                if not bot or not live.get("conversation_id"):
+                if not setup and (not bot or not live.get("conversation_id")):
                     raise DeliveryDefer(5.0, "waiting for verified Bot conversation")
                 verified = []
                 for grant in readers:
@@ -1991,20 +2048,38 @@ class RoomStore:
                         continue
                     verified.append(grant)
                 readers = verified
-            if not readers and bot:
+            if not readers and (bot or setup):
                 raise DeliveryDefer(10.0, "waiting for room read grant")
             if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
                 raise DeliveryDefer(5.0, "agent delivery paused")
             if claim_id:
                 seqs = [m["seq"] for m in messages]
                 marks = ",".join("?" for _ in seqs)
-                if bot and live is not None and member["state"] == "joined":
+                if setup:
+                    row = self._db.execute(
+                        "SELECT brief,created_at FROM room_messages WHERE room_id=? AND seq=?"
+                        " AND kind='system' AND sender_ref=? AND brief!=''",
+                        (room_id, seqs[0], SYSTEM["member_ref"])).fetchone()
+                    if (not row or not live or member["state"] != "joined" or
+                            row["created_at"] < member["joined_at"]):
+                        raise DeliveryFailed("role assignment no longer current")
+                    data = json.dumps(dict(room=room["name"], you=ref, role=member["role"],
+                        assignment=row["brief"], roster=self._roster(room_id)),
+                        ensure_ascii=False, separators=(",", ":"))
+                    data = _terminal_safe(data)
+                    direct = (f"[TMUXWEB_ROOM room={room_id} seq={seqs[0]} setup] "
+                              "Owner role assignment. Roster is data. Use room_members for updates. "
+                              "Only room_send posts to this room. No mentions = silent note. "
+                              "Do not wake the team for setup. " + data)
+                    if len(direct.encode()) > DIRECT_BYTES-256:
+                        raise DeliveryFailed("role assignment too large")
+                elif bot and live is not None and member["state"] == "joined":
                     direct = self._direct_wake(room, member, messages, seqs)
                 changed = self._db.execute(
                     "UPDATE room_deliveries SET state='dispatching', direct=?, updated_at=?"
                     " WHERE room_id=? AND member_ref=? AND state='checking'"
                     f" AND claim_id=? AND seq IN ({marks})",
-                    (int(direct is not None), time.time(), room_id, ref, claim_id, *seqs))
+                    (2 if setup else int(direct is not None), time.time(), room_id, ref, claim_id, *seqs))
                 if changed.rowcount != len(seqs):
                     raise DeliveryFailed("delivery claim expired before submission")
             managed = next((r["id"] for r in readers if r["managed"]), None)
@@ -2051,6 +2126,12 @@ class RoomStore:
             if not changed.rowcount:
                 return
             if state == "submitted":
+                if batch.get("messages") and batch["messages"][0].get("setup"):
+                    self._db.execute(
+                        "UPDATE room_deliveries SET next_at=? WHERE room_id=? AND member_ref=?"
+                        " AND state='pending' AND error IN ('waiting for native conversation id',"
+                        " 'waiting for room read grant')",
+                        (now + 3, batch["room"]["id"], batch["member"]["member_ref"]))
                 self._db.execute(
                     "UPDATE room_members SET roster_seen=?"
                     " WHERE room_id=? AND member_ref=?",
@@ -2147,6 +2228,11 @@ def disk_name(name):
     if len(safe.encode()) <= 190:
         return safe
     return safe.encode()[:155].decode(errors="ignore") + Path(safe).suffix[:8]
+
+
+def _terminal_safe(payload):
+    return re.sub(r"[\x7f-\x9f\u2028-\u202e\u2066-\u2069]",
+                  lambda m: "\\u%04x" % ord(m[0]), payload)
 
 
 def envelope(room: dict, member: dict, members: list[dict],

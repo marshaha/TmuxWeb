@@ -14,6 +14,7 @@ REST-backed counterpart is chatroom_rest.py.
 """
 from pathlib import Path
 import sys
+import re
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -568,6 +569,8 @@ def main():
                     expect(page.locator("#room-harness-agent")).to_be_enabled()
                     page.locator("#room-harness-agent").select_option("claude")
                     page.locator("#room-harness-role").select_option("coordinator")
+                    page.locator("#room-join-preset").select_option("开发工程师")
+                    page.locator("#room-join-prompt").fill("实现和检查")
                     page.locator("#room-harness-submit").click()
                     expect(page.locator("#room-members-status")).to_contain_text(
                         "新建失败")
@@ -575,6 +578,14 @@ def main():
                     expect(page.locator("#room-members")).to_contain_text("claude 新成员")
                     harness = [b for p, b in writes if p == "/api/rooms/r1/create-harness"]
                     assert len(harness) == 2, harness
+                    assert harness[0]["role_prompt"] == "实现和检查"
+                    row42 = page.locator('.room-member[data-ref="%42"]')
+                    row42.locator(".room-member-brief").click()
+                    page.locator("#room-member-preset").select_option("评审员")
+                    expect(page.locator("#room-member-prompt")).to_have_value(re.compile("检查方案"))
+                    for item in page.locator("#room-role-editor button, #room-role-editor textarea").all():
+                        assert item.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                    page.locator("#room-role-editor").get_by_text("取消").click()
                     assert harness[0]["agent"] == "claude", harness
                     assert harness[0]["role"] == "coordinator", harness
                     assert harness[0]["idempotency_key"], harness

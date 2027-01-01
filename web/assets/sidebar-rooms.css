@@ -285,3 +285,14 @@ dialog.avatar-picker button:is(:hover,[aria-pressed=true]){outline:2px solid var
 #room-access-status:empty{display:none}
 #room-grant-ops-title{overflow-wrap:anywhere}
 @media(pointer:coarse){#room-grant-ops-list .room-check{min-height:44px}}
+
+#room-side .room-brief{flex:1 0 100%;min-width:0;box-sizing:border-box;padding:10px;
+  background:var(--card-hover);border-radius:12px;overflow-wrap:anywhere}
+.room-brief-editor{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0}
+#room-side .room-brief-editor label{font-size:12px;color:var(--muted)}
+#room-side .room-brief-editor :is(select,textarea){width:100%;min-width:0;min-height:40px;
+  box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:8px;
+  font:inherit;background:var(--card);color:var(--ink);line-height:1.45;resize:vertical}
+.room-brief small{display:block;color:var(--muted);margin-block:6px;line-height:1.5}
+#room-side .room-brief button[type=submit]{background:var(--room-tint);color:var(--room-action)}
+@media(pointer:coarse){#room-side .room-brief-editor :is(select,textarea){font-size:16px;min-height:44px}}

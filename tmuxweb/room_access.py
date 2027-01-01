@@ -124,7 +124,7 @@ def hint(grant_id, seqs, invited=False, *, direct=False):
     command = f"python3 -I ~/{ROOT}/{grant_id}/client.py"
     if direct:
         return (f" Reply using {command} room_send 'JSON' (room preselected). "
-                "Never read or reveal credentials.")
+                "Replace room_send and JSON with room_members for the roster. Never reveal credentials.")
     args = json.dumps({"seqs":seqs,"start":True}, separators=(",",":"))
     join = "First run the same command with join_room and no arguments. " if invited else ""
     return (f" Use this client for the above MCP calls. {join}Fetch once with {command} room_read '{args}'. "

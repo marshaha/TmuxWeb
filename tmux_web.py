@@ -2357,6 +2357,17 @@ class RoomMemberRequest(RoomRequest):
     role: Literal["coordinator", "member", "observer"] | None = None
 
 
+class RoomJoinRequest(RoomMemberRequest):
+    role_prompt: str = Field(default="", max_length=800)
+
+
+class RoomBriefRequest(RoomRequest):
+    member_ref: str = Field(min_length=1, max_length=160)
+    prompt: str = Field(min_length=1, max_length=800)
+    client_msg_id: str = Field(min_length=1, max_length=96)
+    authorize: bool = Field(default=False, strict=True)
+
+
 class RoomAvatarRequest(RoomRequest):
     avatar: str = Field(max_length=20)
     member_ref: str = Field(default="", max_length=256)
@@ -2388,6 +2399,7 @@ class RoomResolveRequest(RoomRequest):
 
 
 class RoomHarnessRequest(RoomRequest):
+    role_prompt: str = Field(default="", max_length=800)
     # Human-owner REST only.  Coordinators use create_session (grant
     # header) + room_invite; there is no room_create_harness MCP tool.
     agent: str = Field(default="", max_length=32)
@@ -14768,18 +14780,26 @@ def create_app(
         # one is recorded on first verified dispatch (TOFU) so later
         # same-pane session switches are caught.
         bound_conversation = str(binding.get("conversation_id") or "")
+        setup = len(messages) == 1 and messages[0].get("setup")
+        first_turn = False
         try:
             transcript = await read_pane_transcript(
                 ref, pane, 1, True, target=(transport, actual))
         except Exception as exc:
             # Both local TmuxError and SSH RuntimeError use the exact empty
             # session sentinel. Distinguish first-run setup from binding drift.
-            if not bound_conversation and str(exc) == "this session has no messages yet":
+            if bound_conversation or str(exc) != "this session has no messages yet":
+                raise room_mod.DeliveryDefer(
+                    5.0, "cannot verify bound conversation identity "
+                    f"({type(exc).__name__})") from exc
+            # Only an owner-authored setup event may initialize a fresh
+            # harness. An ordinary mention must still have a native ID.
+            if not (setup and live_pid and bound_pid and binding.get("session")
+                    and provider == bound_provider and pane.get("command")):
                 raise room_mod.DeliveryDefer(5.0, "waiting for native conversation id") from exc
-            raise room_mod.DeliveryDefer(
-                5.0, "cannot verify bound conversation identity "
-                f"({type(exc).__name__})") from exc
-        if not transcript or not str(transcript.get("session_id") or "").strip():
+            transcript = {}
+            first_turn = True
+        if not first_turn and (not transcript or not str(transcript.get("session_id") or "").strip()):
             raise room_mod.DeliveryDefer(5.0, "waiting for native conversation id")
         if pane.get("turn_status") == agent_status.BUSY:
             raise room_mod.DeliveryDefer(5.0, "native turn is busy")
@@ -14800,7 +14820,7 @@ def create_app(
                     "(same pane, different session)")
         # Older SSH memberships predate Bot metadata in the pane list.
         # Pin it alongside the verified native ID before checking read access.
-        if not bound_conversation or (pane.get("bot_chat") and not binding.get("bot_chat")):
+        if not first_turn and (not bound_conversation or (pane.get("bot_chat") and not binding.get("bot_chat"))):
             recorded = await room_op(
                 room_store.bind_conversation, room["id"], ref,
                 live_conversation, pane.get("bot_chat") or "")
@@ -14848,6 +14868,9 @@ def create_app(
         if prompt:
             raise room_mod.DeliveryDefer(
                 5.0, "pane has a pending permission/form prompt")
+        if first_turn:
+            if not relay.fresh_room_composer(provider, pane["command"], screen):
+                raise room_mod.DeliveryDefer(5.0, "waiting for an empty harness input")
         # State may have changed during network and transcript reads.
         live = dict(pane_pid=live_pid, session=pane.get("session"), machine=live_machine,
                     bot_chat=pane.get("bot_chat"), provider=provider,
@@ -14979,12 +15002,13 @@ def create_app(
 
     @app.post("/api/rooms/{room_id}/members")
     async def add_room_member_route(request: Request, room_id: str,
-                                    payload: RoomMemberRequest):
+                                    payload: RoomJoinRequest):
         require_room_owner(request)
         target = await room_descriptor(payload.target, with_conversation=True)
         result = await room_op(room_store.add_member, room_id,
                                dict(room_mod.HUMAN), target, state="joined",
                                role=payload.role)
+        await onboard_joined_member(request, room_id, result, payload.role_prompt)
         room_dispatcher.notify()
         return room_public(result)
 
@@ -15168,6 +15192,46 @@ def create_app(
         room_dispatcher.notify()
         return room_public(result)
 
+    async def onboard_joined_member(request, room_id, result, prompt):
+        if not prompt.strip():
+            return
+        member = result["member"]
+        key = hashlib.sha256(f"{member['member_ref']}:{member['joined_at']}".encode()).hexdigest()
+        try:
+            result["setup"] = await assign_room_brief(request, room_id, RoomBriefRequest(
+                member_ref=member["member_ref"], prompt=prompt, authorize=True,
+                client_msg_id="join-" + key))
+        except HTTPException as exc:
+            # Membership already exists. Do not prompt a second creation.
+            result["setup_error"] = str(exc.detail)
+
+    @app.post("/api/rooms/{room_id}/members/brief")
+    async def assign_room_brief(request: Request, room_id: str, payload: RoomBriefRequest):
+        require_room_owner(request)
+        ref = payload.member_ref
+        prompt = payload.prompt.strip()
+        if not prompt or room_mod.GRANT_PREFIX in prompt or "TMUXWEB_REPLY_" in prompt:
+            raise HTTPException(422, "请填写角色提示词，不要包含授权或回执标记")
+        member = await room_op(room_store.find_member, room_id, ref)
+        if (not member or member["member_ref"] != ref or member["kind"] != "pane"
+                or member["state"] != "joined" or member["muted"]):
+            raise HTTPException(409, "请选择已加入且未静音的成员")
+        previous = await room_op(room_store.previous_brief, room_id, ref, prompt,
+                                 payload.client_msg_id, member["joined_at"])
+        if previous:
+            return previous
+        grants = await room_op(room_store.list_grants, room_id, active_only=True)
+        existing = [g for g in grants["grants"] if g["member_ref"] == ref]
+        if not existing and payload.authorize:
+            ops = ["read"] if member["role"] == "observer" else ["read", "send"]
+            await manage_room_access(request, room_id, RoomAccessRequest(member_ref=ref, ops=ops))
+        elif not any("read" in g["ops"] for g in existing):
+            raise HTTPException(409, "请先授权读取，已有权限不会被自动替换")
+        result = await room_op(room_store.assign_brief, room_id, ref, prompt,
+                               payload.client_msg_id, member["joined_at"])
+        room_dispatcher.notify()
+        return result
+
     @app.post("/api/rooms/{room_id}/grants")
     async def issue_room_grant_route(request: Request, room_id: str,
                                      payload: RoomGrantRequest):
@@ -15217,6 +15281,7 @@ def create_app(
                                         payload: RoomHarnessRequest):
         require_room_owner(request)
         result = await room_create_harness(room_id, payload.model_dump())
+        await onboard_joined_member(request, room_id, result, payload.role_prompt)
         room_dispatcher.notify()
         return result
 

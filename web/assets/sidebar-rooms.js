@@ -239,22 +239,28 @@
               </div>
             </div>
             <p id="room-access-status" role="status"></p>
+            <h4>加入时分配角色</h4>
+            <div class="room-brief" id="room-join-brief">
+              <label class="room-check"><input id="room-auto-brief" type="checkbox" checked>加入时发送提示词和名册</label>
+              <div id="room-default-editor"></div>
+              <small>首次加入自动授权读取和发言，观察员只读。保留已有授权。</small>
+            </div>
             <h4>添加成员</h4>
             <input type="search" id="room-candidate-search" placeholder="搜索窗格 / Bot Chat"
               aria-label="搜索可添加的成员" autocomplete="off">
             <div id="room-candidates"></div>
-            <h4>新建 harness 并加入</h4>
+            <h4>新建角色</h4>
             <form id="room-harness-form">
               <label>主机<select id="room-harness-host"></select></label>
               <label>Harness<select id="room-harness-agent"></select></label>
               <label>名称（可选）<input id="room-harness-name" maxlength="80" autocomplete="off"></label>
               <label>工作目录（可选）<input id="room-harness-path" autocomplete="off" spellcheck="false"></label>
               <label>绑定 Bot（可选）<select id="room-harness-bot"><option value="">不绑定</option></select></label>
-              <label>角色<select id="room-harness-role">
-                <option value="member">member</option>
-                <option value="coordinator">coordinator</option>
-                <option value="observer">observer</option></select></label>
-              <button type="submit" id="room-harness-submit">新建并加入</button>
+              <label>房间权限<select id="room-harness-role">
+                <option value="member">成员</option>
+                <option value="coordinator">协调员</option>
+                <option value="observer">观察员</option></select></label>
+              <button type="submit" id="room-harness-submit">创建角色并加入</button>
             </form>
             <p id="room-members-status" role="status"></p>
           </section>
@@ -495,6 +501,7 @@
   }
   function explain(row) {
     const reason = row.error || '';
+    if (reason.includes('empty harness input')) return '等待成员输入框清空';
     if (reason.includes('busy retry exhausted')) return '等待超时，请检查后重试';
     if (reason.includes('waiting for room read grant')) return '等待聊天室读取授权';
     if (reason.includes('waiting for native conversation id')) return '正在连接成员会话，自动重试中';
@@ -548,7 +555,7 @@
     return details;
   }
   function deliveryDetails(message, note, prior) {
-    if (message.kind === 'system' || !humanIsOwner()) return;
+    if (!humanIsOwner() || (message.kind === 'system' && !message.setup)) return;
     const rows = message.deliveries || [];
     if (!rows.length && message.wake === false) note.append(element('small','仅记录 · 未唤醒'));
     for (const row of rows) {
@@ -562,13 +569,15 @@
       }
       if (!reason || !(waiting || row.state === 'failed')) continue;
       const line = element('div', null, 'room-blocker');
-      const firstKimi = waiting && member?.provider === 'kimi' &&
+      const firstKimi = member?.provider === 'kimi' &&
         row.error?.includes('waiting for native conversation id');
       const detail = [memberLabel(ref), firstKimi
-        ? '等待 Kimi 会话。若是新 Chat，请先发一条消息，队列会自动重试。' : reason];
+        ? '等待 Kimi 首次对话，可直接分配角色启动。' : reason];
       if (member?.has_read_grant === false && !row.error?.includes('room read grant')) detail.push('需授权读取');
       line.append(element('span',detail.join(' · ')));
       if (member?.kind === 'pane') {
+        if (!message.setup && row.error?.includes('waiting for native conversation id') && capabilities().human_owner)
+          line.append(button('分配角色', () => { setSide('members'); editBrief(member); }));
         line.append(button('打开 Chat', () => memberChat(ref)));
         if (member.has_read_grant === false)
           line.append(button('去授权', () => { setSide('members');
@@ -952,6 +961,7 @@
             role.append(new Option({member:'成员', coordinator:'协调员', observer:'观察员'}[value], value));
           role.onchange = () => setMemberRole(row._member, role.value);
           row.append(labels, button('打开 Chat', () => memberChat(row._member.member_ref), null, 'room-open-chat'), role,
+            button('分配角色', () => editBrief(row._member), null, 'room-member-brief'),
             button('授权', () => grantAccess(row._member), null, 'room-member-grant'),
             button('权限', () => selectGrantTarget(row._member), null, 'room-member-access'),
             button('移除', () => removeMember(row._member), null, 'room-member-remove'));
@@ -969,6 +979,8 @@
           String(member.kind || '').toLowerCase()) ||
           member.member_ref === 'human:owner';
         row.querySelector('.room-open-chat').hidden = isHuman;
+        row.querySelector('.room-member-brief').hidden = isHuman || !caps.human_owner ||
+          member.state !== 'joined';
         const remove = row.querySelector('.room-member-remove');
         remove.setAttribute('aria-label', '移除成员 ' + (member.display_name || member.member_ref));
         remove.hidden = member.role === 'owner' || isHuman || !caps.can_invite;
@@ -1063,6 +1075,9 @@
       harnessIntent: null, timer: 0, detailAt: 0, pulling: false,
       opener: document.activeElement};
     open = instance;
+    el('room-default-editor').replaceChildren(briefEditor('join'));
+    el('room-auto-brief').checked = true;
+    el('room-default-editor').hidden = false;
     el('room-translate').disabled = false;
     mountFiles();
     msgSignature = memberSignature = candidateSignature = '';
@@ -1346,17 +1361,97 @@
     renderCandidates();
     if (!side.hidden && side.dataset.view === 'members') syncHarnessHosts();
   });
+  const briefs = {
+    '协作成员': '先在群里简要说明自己的能力和可以承担的工作，等待明确分工。',
+    '项目统筹': '阅读成员名册，梳理团队能力和当前目标，提出分工建议并发到群里。',
+    '开发工程师': '负责技术方案、实现和验证。在群里同步进展、结果与阻塞。',
+    '评审员': '检查方案和交付物，在群里给出风险、复现步骤和优先级。'
+  };
+  function briefEditor(scope, role) {
+    const box = element('div', null, 'room-brief-editor');
+    const preset = element('select'), prompt = element('textarea');
+    preset.id = 'room-' + scope + '-preset';
+    prompt.id = 'room-' + scope + '-prompt';
+    const label = element('label', '角色模板'), title = element('label', '角色提示词');
+    label.htmlFor = preset.id;
+    title.htmlFor = prompt.id;
+    for (const key of Object.keys(briefs)) preset.append(new Option(key, key));
+    if (role === 'coordinator') preset.value = '项目统筹';
+    prompt.rows = 3;
+    prompt.maxLength = 800;
+    prompt.required = true;
+    preset.onchange = () => { prompt.value = briefs[preset.value]; };
+    preset.onchange();
+    if (role === 'observer') prompt.value = '仅阅读群内进展，在本会话整理摘要，不在群里发言。';
+    box.append(label, preset, title, prompt);
+    return box;
+  }
+  el('room-auto-brief').onchange = event => {
+    el('room-default-editor').hidden = !event.target.checked;
+  };
+  function joinPrompt(role) {
+    if (!el('room-auto-brief').checked) return {};
+    const value = el('room-join-prompt').value.trim();
+    if (!value) throw new Error('请填写角色提示词或取消自动发送');
+    return {role_prompt: role === 'observer' ? '仅观察，不在群里发言。' + value.slice(0,780) : value};
+  }
+  function joinedStatus(data) {
+    if (data.setup_error) return '，角色未发送，请在成员行重试：' + data.setup_error;
+    return data.setup ? '，角色已排队' : '';
+  }
+  function editBrief(member) {
+    const room = open;
+    const row = [...el('room-members').children].find(r => r.dataset.ref === member.member_ref);
+    if (!room || !row) return;
+    el('room-role-editor')?.remove();
+    const form = element('form', null, 'room-brief');
+    form.id = 'room-role-editor';
+    const note = element('small', '附带当前名册。首次授权读取和发言，观察员只读。');
+    note.setAttribute('role', 'status');
+    const editor = briefEditor('member', member.role);
+    const submit = element('button', '发送角色和名册');
+    submit.type = 'submit';
+    const actions = element('div', null, 'room-form-actions');
+    actions.append(button('取消', () => form.remove()), submit);
+    form.append(editor, note, actions);
+    row.append(form);
+    const input = editor.querySelector('textarea');
+    let intent;
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const prompt = input.value.trim();
+      if (!prompt || open !== room || !form.isConnected || submit.disabled) return;
+      if (intent?.prompt !== prompt) intent = {prompt, client_msg_id: newId()};
+      submit.disabled = true;
+      note.textContent = '正在分配…';
+      try {
+        await api(roomPath('/members/brief', room), {...intent, member_ref: member.member_ref, authorize:true});
+        if (open !== room || !form.isConnected) return;
+        note.textContent = '已排队，可在消息中查看投递状态。';
+        submit.textContent = '已排队';
+        loadDetail().catch(() => {});
+        loadGrants();
+        pullMessages();
+      } catch (error) {
+        note.textContent = error.message;
+        submit.disabled = false;
+      }
+    };
+    input.focus();
+    form.scrollIntoView({block:'nearest'});
+  }
   async function addMember(row) {
     const room = open;
     if (!room) return;
     const note = el('room-members-status');
     note.textContent = '正在添加 ' + row.name + '…';
     try {
-      await api(roomPath('/members', room), {target: row.target});
+      const data = await api(roomPath('/members', room), {target: row.target, ...joinPrompt()});
       if (open !== room) return;
       await loadDetail();
       if (open !== room) return;
-      note.textContent = '已添加 ' + row.name;
+      if (data.setup) loadGrants();
+      note.textContent = '已添加 ' + row.name + joinedStatus(data);
       pullMessages();
     } catch (error) {
       if (open === room) note.textContent = '添加失败：' + error.message;
@@ -1584,7 +1679,7 @@
     submit.disabled = true;
     note.textContent = '正在新建 harness…';
     try {
-      const fields = {agent,
+      const fields = {agent, ...joinPrompt(el('room-harness-role').value),
         host: el('room-harness-host').value || 'localhost',
         role: el('room-harness-role').value || 'member'};
       const name = el('room-harness-name').value.trim();
@@ -1598,14 +1693,15 @@
       const fingerprint = JSON.stringify(fields);
       if (room.harnessIntent?.fingerprint !== fingerprint)
         room.harnessIntent = {fingerprint, key: 'web-' + newId()};
-      await api(roomPath('/create-harness', room),
+      const data = await api(roomPath('/create-harness', room),
         {...fields, idempotency_key: room.harnessIntent.key});
       room.harnessIntent = null;
       if (open !== room) return;
       el('room-harness-name').value = el('room-harness-path').value = '';
       await loadDetail();
       if (open !== room) return;
-      note.textContent = 'harness 已新建并加入聊天室';
+      if (data.setup) loadGrants();
+      note.textContent = 'harness 已新建并加入聊天室' + joinedStatus(data);
       pullMessages();
     } catch (error) {
       if (open === room) note.textContent = '新建失败：' + error.message;

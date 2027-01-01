@@ -235,7 +235,29 @@ def main():
                 page.locator("#room-candidate-search").fill("claude")
                 candidate = page.locator(".room-candidate",has_text="Claude")
                 expect(candidate).to_have_count(1)
-                candidate.click()
+                if width == 1440:
+                    # Opt out to exercise manual grants below.
+                    page.locator("#room-auto-brief").uncheck()
+                with page.expect_response("**/members") as join:
+                    candidate.click()
+                joined = join.value.json()
+                if width != 1440:
+                    assert "setup" in joined, joined
+                    expect(control).to_have_text("已授权")
+                    # All widths share this fixture. Verify the role arrived, then
+                    # retire its managed grant before testing the next width.
+                    seq = joined["setup"]["message"]["seq"]
+                    deadline = time.monotonic()+8
+                    while time.monotonic() < deadline:
+                        if any(p == "%5" and f"seq={seq} setup]" in t for p,t,_ in tmux.sent):
+                            break
+                        time.sleep(.05)
+                    assert any(p == "%5" and f"seq={seq} setup]" in t for p,t,_ in tmux.sent)
+                    control.click()
+                    page.locator(".room-grant .room-member-remove").click()
+                    expect(control).to_have_text("授权")
+                else:
+                    assert "setup" not in joined
                 expect(row).to_be_visible()
                 expect(candidate).to_have_count(0)
                 expect(page.locator("#room-member-count")).to_have_text("（4）")
