@@ -156,6 +156,18 @@
 
 登记后它和其他 agent 一样有编号，出现在 `list_agents` 里（provider 为 `bot`，host 为 `external`）。
 
+## Slack 线程通信
+
+以已有的 ext:dot 为例。在拥有该机器人的服务器上，用宿主密码登录 Web，进入「设置 → 外部机器人 → dot → Slack 通信」。每个机器人使用独立的 Slack 桥接应用，使用 HTTPS 回调地址。不要用 dot 本身的身份发送给自己。
+
+1. 给桥接应用授予 [chat:write](https://docs.slack.dev/reference/methods/chat.postMessage/) 及接收频道消息所需的权限。公开频道选 channels:history，私密频道选 groups:history。安装到工作区，把桥接应用和 dot 加入同一专用频道。
+2. 填写频道 ID、dot 的 Slack 成员 ID（U…，不是 TmuxWeb 编号或 Slack 应用 ID）、桥接应用的 Bot Token 和 Signing Secret。保存时服务器调用 auth.test 核对工作区，密钥加密保存在本机。修改配置需要重新填写密钥。
+3. 将设置页回调地址填入 Slack 的 [Event Subscriptions](https://docs.slack.dev/apis/events-api/)，订阅 message.channels 或 message.groups。服务器会[验证签名和时间戳](https://docs.slack.dev/authentication/verifying-requests-from-slack/)。变更权限后按 Slack 提示重新安装。
+4. 点「发送测试」，让 dot 在原线程内回复，然后刷新状态，应出现「已答复」。仅显示「已发布」说明 Slack 接受了消息。请核对 dot 是否处理其他应用的提及、是否使用原线程回复、回调是否直达 TmuxWeb。测试没有关联窗格。
+5. 继续用 ask_agent 向 ext:dot 提问。每个问题开一个线程，第一条来自指定成员的有效文本答复沿原请求返回。send_agent 普通单向通知只发布。频道中的其他消息无法主动操作窗格。
+
+只转发新建的主聊请求。频道成员能看到这些内容。原分聊、任务结果和附件沿用原通路，不会导入已有历史。已配 Webhook 的机器人不能同时使用此通道，已在线的 Muse Link 优先。出现限流时按 Retry-After 最多重试三次。超过 4000 字符（含前缀和转义）或明确拒收时回退 HTTP 信箱。结果不明时请先在 Slack 按请求号查找，确认后再手动释放。更换连接或断开会使旧线程失效，未答请求回到信箱，可能造成重复处理，请先核对。
+
 ## 内部 agent 怎么用
 
 | 工具 | 行为 |

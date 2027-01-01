@@ -31,6 +31,7 @@ def main():
                  dict(kind="public",url="https://example.test")]
 
     links={}
+    slack={}
     def route(r):
         url = urlsplit(r.request.url)
         if url.path in ("/home", "/hosts", "/shares") or url.path.startswith("/assets/"):
@@ -50,6 +51,17 @@ def main():
             if "before" in q:
                 return r.fulfill(json={"items":[dict(job,key="job:old",status="running",stale=True)]})
             return r.fulfill(json={"items":[job],"more":True})
+        if url.path.endswith("/slack"):
+            if r.request.method=="PUT":
+                data=r.request.post_data_json
+                assert data["token"]=="xoxb-test-token" and data["secret"]=="dummy-secret"
+                slack.update(enabled=True,revision="rev",channel=data["channel"],peer=data["peer"],team="T123")
+            elif r.request.method=="DELETE":
+                slack.clear()
+            return r.fulfill(json=slack)
+        if url.path.endswith("/slack/test"):
+            assert url.query=="revision=rev"
+            return r.fulfill(json={"id":"1234"})
         if url.path=="/api/muse/links":
             assert r.request.headers["x-tmuxweb-muse"]=="chat"
             return r.fulfill(json=dict(items=list(links.values()),bots=[dict(name="muse-mars")]))
@@ -303,6 +315,26 @@ def main():
             expect(page.locator("#ts-bot-directory")).to_be_hidden()
             page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {configurable:true,
                 value:{writeText: async text=>{ window.copied=text }}})""")
+            page.locator("[data-open-slack]").click()
+            slack_panel = page.locator(".ts-slack")
+            expect(slack_panel).to_contain_text("尚未连接")
+            for field, val in dict(channel="C1234567", peer="UDOT123", token="xoxb-test-token", secret="dummy-secret").items():
+                page.locator("#ts-slack-"+field).fill(val)
+            slack_panel.locator("[data-action=save]").click()
+            expect(slack_panel).to_contain_text("已配置")
+            expect(page.locator("#ts-slack-token")).to_have_value("")
+            expect(page.locator("#ts-slack-secret")).to_have_value("")
+            assert page.locator("#ts-slack-url").input_value().endswith("/slack/events")
+            page.once("dialog",lambda d:d.accept())
+            slack_panel.locator("[data-action=test]").click()
+            expect(slack_panel).to_contain_text("测试已入队")
+            fit_buttons(dialog)
+            contained()
+            page.once("dialog",lambda d:d.accept())
+            slack_panel.locator("[data-action=remove]").click()
+            expect(slack_panel).to_contain_text("尚未连接")
+            back.click()
+            expect(slack_panel).to_have_count(0)
             activity_open = page.locator("#ts-open-bot-activity")
             activity_open.click()
             panel = page.locator(".ts-activity")

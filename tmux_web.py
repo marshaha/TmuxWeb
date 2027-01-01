@@ -83,7 +83,7 @@ from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware
                                 install_logging as install_request_id_logging,
                                 request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
-from tmuxweb import bot_activity, bot_mailbox, bot_relay
+from tmuxweb import bot_activity, bot_mailbox, bot_relay, bot_slack
 from tmuxweb import rooms as room_mod, chunk_uploads, room_access
 import agent_prompts
 import terminal_selection
@@ -3206,6 +3206,7 @@ def create_app(
     # Production reuses the persisted host credential key. Injected stores may only supply a session secret.
     import_cipher = getattr(remote_hosts, "fernet", None) or Fernet(base64.urlsafe_b64encode(
         hmac.digest(secret.encode(), b"tmuxweb-imported-chat-storage", "sha256")))
+    slack = bot_slack.Slack(mailbox, import_cipher)
     # Same rule as rooms/extensions: an app built with an explicit
     # password (the tests) must not adopt the deployment's home.db --
     # a room test creating project "tmuxweb" there polluted the shared
@@ -13759,6 +13760,8 @@ def create_app(
             mailbox_waiters[ident] = waiter
         signal_mailbox(name)
         bot = await asyncio.to_thread(mailbox.get, name)
+        if bot and not chat_id and slack.get(name):
+            mailbox_spawn(slack.flush(signal_mailbox))
         if bot and bot["notify_email"]:
             # The notice was stored with the request; sending it is not this caller's wait.
             mailbox_spawn(mailbox_flush())
@@ -13839,6 +13842,7 @@ def create_app(
         """Notices left over from a restart, and retries, go out from here."""
         while True:
             try:
+                await slack.flush(signal_mailbox)
                 await mailbox_flush()
             except Exception:                              # noqa: BLE001
                 LOGGER.exception("bot mailbox: sending notices failed")
@@ -13868,6 +13872,8 @@ def create_app(
                 how = "failed"
         await asyncio.to_thread(mailbox.handed, ident, how)
         return False, how
+
+    slack.install(app, owner_session, mailbox_reply, mailbox_spawn, signal_mailbox)
 
     def external_peers():
         bots = mailbox.listing()

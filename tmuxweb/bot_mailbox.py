@@ -235,6 +235,7 @@ class Mailbox:
     def __init__(self, connection, lock):
         self.db, self.lock = connection, lock
         self.link_offer = None
+        self.slack_offer = None
         with lock:
             connection.executescript(SCHEMA)
             for table, columns in ADDED.items():
@@ -354,7 +355,7 @@ class Mailbox:
         return bot
 
     # ---- requests
-    def add(self, bot, text, *, caller="", sender="", needs_reply=True, chat_id="", request_id="", grant_id=""):
+    def add(self, bot, text, *, caller="", sender="", needs_reply=True, chat_id="", request_id="", grant_id="", slack_test=""):
         """Store a request. When the bot is woken by mail, its notice is queued in the same transaction."""
         ident = secrets.token_hex(8)
         now = time.time()
@@ -369,8 +370,13 @@ class Mailbox:
                 "chat_id, request_id, notification_id, notify_due) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (ident, bot, caller, sender, text, int(needs_reply), now, chat_id, request_id,
                  secrets.token_hex(8) if mailed else "", now if mailed else 0))
-            if self.link_offer:
+            if self.link_offer and not slack_test:
                 self.link_offer(ident, bot, chat_id)
+            if self.slack_offer:
+                self.slack_offer(ident, bot, chat_id)
+            if slack_test and not self.db.execute(
+                    "SELECT 1 FROM ext_slack_posts WHERE id=? AND revision=?", (ident, slack_test)).fetchone():
+                raise Stale(ident)
         return ident
 
     def archive_notices(self, bot, chat_id, ids):
@@ -401,7 +407,7 @@ class Mailbox:
         now = time.time()
         with self.lock:
             rows = self.db.execute("""SELECT * FROM ext_requests
-                WHERE bot=? AND chat_id=? AND answered=0 AND archived=0 AND link_sid='' AND (needs_reply=1 OR (delivered=0 AND claimed=0))
+                WHERE bot=? AND chat_id=? AND answered=0 AND archived=0 AND link_sid='' AND handoff NOT IN ('slack','slack_sent') AND (needs_reply=1 OR (delivered=0 AND claimed=0))
                 ORDER BY rowid LIMIT 20""", (bot, chat_id)).fetchall()
             self.db.executemany("UPDATE ext_requests SET delivered=? WHERE id=? AND delivered=0",
                                 [(now, row["id"]) for row in rows])
@@ -489,7 +495,8 @@ class Mailbox:
             row = self.db.execute("SELECT answered FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
             if row is None:
                 raise KeyError(ident)
-            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='', claim_hash='' WHERE id=? AND answered=0 AND claimed>0 AND link_sid=''",
+            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='', claim_hash='', "
+                                   "handoff=CASE WHEN handoff='slack' THEN 'fallback' ELSE handoff END WHERE id=? AND answered=0 AND claimed>0 AND link_sid='' AND handoff!='slack_sent'",
                                    (ident,)).rowcount
             self.db.commit()
         return bool(done)
@@ -521,6 +528,8 @@ class Mailbox:
                 if row["reply"] == text:
                     return dict(row, duplicate=True)
                 raise ValueError("这条请求已经答复过")
+            if row["handoff"] == "slack_sent" or (row["handoff"] == "slack" and not token):
+                raise Stale(ident)
             if row["link_sid"] and not token:
                 raise Stale(ident)
             if token is not None and (token != row["claim_token"] or

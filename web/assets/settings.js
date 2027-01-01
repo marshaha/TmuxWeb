@@ -323,6 +323,8 @@
   @media(max-width:600px){.ts-notice-fields input.ts-bot-mail{min-height:40px;font-size:16px}}
   .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
     background:var(--card);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
+  .ts-slack{min-width:0;overflow-wrap:anywhere}
+  .ts-slack input{min-width:0;box-sizing:border-box}
   .ts-relay{flex:1 1 100%;min-width:0;font-size:12px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
   .ts-relay fieldset{border:0;min-inline-size:0;padding:6px 0;margin:0}
   .ts-relay legend{padding:0;font-weight:600}
@@ -1936,7 +1938,7 @@
         </span><span class="ts-go" aria-hidden="true"></span>
       </button>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
     filterBots();
-    if (activeBot && bots.has(activeBot) && !$('ts-bot-detail').querySelector('.ts-relay:not([hidden])')) {
+    if (activeBot && bots.has(activeBot) && !$('ts-bot-detail').querySelector('.ts-relay:not([hidden]),.ts-slack')) {
       renderBotDetail(bots.get(activeBot));
     }
   }
@@ -1959,6 +1961,98 @@
     });
     directory.hidden = true;
     view.hidden = false;
+  }
+
+  function openSlack(button) {
+    const name = activeBot, main = button.closest('[data-bot-main]');
+    const path = '/api/ext-bots/'+encodeURIComponent(name)+'/slack';
+    const panel = document.createElement('div');
+    panel.className = 'ts-slack';
+    panel.innerHTML = `
+      <p class="ts-hint">主聊的新消息会发到指定频道。仅接收指定成员在线程内的答复。分聊和文件保留原通路。</p>
+      <label class="ts-field" for="ts-slack-channel">Slack 频道 ID
+        <input id="ts-slack-channel" autocomplete="off" spellcheck="false" placeholder="C…" maxlength="21"></label>
+      <label class="ts-field" for="ts-slack-peer">对方 Slack 成员 ID（人或 Bot）
+        <input id="ts-slack-peer" autocomplete="off" spellcheck="false" placeholder="U…" maxlength="21"></label>
+      <label class="ts-field" for="ts-slack-token">桥接应用 Bot Token
+        <input type="password" id="ts-slack-token" autocomplete="new-password" placeholder="xoxb-…" maxlength="505"></label>
+      <label class="ts-field" for="ts-slack-secret">Signing Secret
+        <input type="password" id="ts-slack-secret" autocomplete="new-password" maxlength="128"></label>
+      <p class="ts-hint">将桥接应用和对方加入频道，给应用 chat:write 权限。保存后在 Slack 订阅 message.channels 或私密频道的 message.groups。</p>
+      <label class="ts-field" for="ts-slack-url">Events API 回调地址
+        <input id="ts-slack-url" readonly></label>
+      <div class="ts-btns">
+        <button type="button" class="ts-btn primary" data-action="save">验证并保存</button>
+        <button type="button" class="ts-btn" data-action="test" hidden>发送测试</button>
+        <button type="button" class="ts-btn" data-action="refresh">刷新状态</button>
+        <button type="button" class="ts-btn" data-action="remove" hidden>断开</button>
+      </div>
+      <p class="ts-state" role="status"></p>
+      <div class="ts-hint" data-recent></div>`;
+    const field = key => panel.querySelector('#ts-slack-'+key);
+    const status = panel.querySelector('[role=status]');
+    const actions = panel.querySelectorAll('button');
+    const clear = () => { field('token').value = field('secret').value = ''; };
+    let revision = '', busy = false;
+    field('url').value = location.origin+path+'/events';
+    field('url').onclick = () => field('url').select();
+    main.after(panel);
+    navigation.push(button, name+' · Slack', () => {
+      clear();
+      panel.remove();
+      main.hidden = false;
+      $('ts-bot-state').hidden = false;
+    });
+    main.hidden = true;
+    $('ts-bot-state').hidden = true;
+    async function handle(action) {
+      if (busy) return;
+      if (action === 'test' && !confirm('向已保存的 Slack 频道发送固定测试消息？')) return;
+      if ((action === 'remove' || (action === 'save' && revision)) &&
+          !confirm('更改连接会让待答问题回到信箱。原 Slack 线程将停止接收回复。继续？')) return;
+      busy = true;
+      actions.forEach(b => b.disabled = true);
+      const query = '?revision='+encodeURIComponent(revision);
+      note(status, '正在处理…');
+      try {
+        let data, test;
+        if (action === 'save') {
+          const body = {revision};
+          for (const key of ['channel','peer','token','secret']) body[key] = field(key).value.trim();
+          clear();
+          data = await api(path,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        } else if (action === 'remove') {
+          data = await api(path+query,{method:'DELETE'});
+        } else {
+          if (action === 'test') test = await api(path+'/test'+query,{method:'POST'});
+          data = await api(path,{cache:'no-store'});
+        }
+        if (!panel.isConnected) return;
+        revision = data.revision || '';
+        if (action !== 'test') {
+          field('channel').value = data.channel || '';
+          field('peer').value = data.peer || '';
+        }
+        panel.querySelector('[data-action=test]').hidden = !data.enabled;
+        panel.querySelector('[data-action=remove]').hidden = !data.enabled;
+        note(status, test ? '测试已入队 · '+test.id+'，请刷新查看回复' :
+          data.enabled ? '已配置 · '+data.team+' · 密钥仅保存在服务器' : '尚未连接 Slack');
+        panel.querySelector('[data-recent]').replaceChildren(...(data.recent || []).map(row => {
+          const line = document.createElement('p');
+          const state = row.answered ? (row.handoff === 'failed' ? '已答复，转发失败' : '已答复') :
+            ({posted:'已发布',queued:'排队中',sending:'发送中',uncertain:'发送结果未知，请先核对频道',fallback:'回到信箱'})[row.state];
+          line.textContent = row.id+' · '+(state || row.state)+(row.error ? ' · '+row.error : '');
+          return line;
+        }));
+      } catch (error) {
+        if (panel.isConnected) note(status,error.message,'bad');
+      } finally {
+        busy = false;
+        actions.forEach(b => b.disabled = false);
+      }
+    }
+    for (const b of actions) b.onclick = () => handle(b.dataset.action);
+    handle('refresh');
   }
 
   function openBotRelay(button) {
@@ -2031,6 +2125,7 @@
           <button type="button" class="ts-btn" data-bot-rotate="${esc(bot.name)}" data-revision="${esc(bot.revision || '')}" data-number="${esc(bot.number)}">重置密钥</button>
           <span role="status" hidden></span>
         </div>
+        <button class="ts-row ts-link" type="button" data-open-slack>Slack 通信<span class="ts-go" aria-hidden="true"></span></button>
         <button class="ts-row ts-link" type="button" data-open-relay>Relay 权限<span class="ts-go" aria-hidden="true"></span></button>
         </div>
         <div class="ts-relay" hidden>
@@ -2943,6 +3038,8 @@
       }
       const guide = event.target.closest('#ts-open-bot-guide');
       if (guide) return openBotGuide(guide);
+      const slack = event.target.closest('[data-open-slack]');
+      if (slack) return openSlack(slack);
       const relay = event.target.closest('[data-open-relay]');
       if (relay) return openBotRelay(relay);
       const more = event.target.closest('[data-route-more]');
