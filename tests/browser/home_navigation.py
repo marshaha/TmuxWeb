@@ -20,6 +20,7 @@ def main():
             sidebar_errors = []
             page.on("pageerror", lambda error: sidebar_errors.append(str(error)) if "projectPaneRef" in str(error) else None)
             writes = []
+            access_modes = []
             grants = {}
             attempts = []
             version_reads = []
@@ -59,13 +60,17 @@ def main():
                         inventory[-1] = {"name":"kimi","installed":True,"version":"2.8.1","upgrade":True}
                     return req.fulfill(json={"items":inventory,"job":job,"batch":batch})
                 if url.path.endswith("/restart-batch"):
+                    access_modes.append(req.request.post_data_json.get("full_access"))
                     targets = req.request.post_data_json["panes"]
                     writes.append([t["pane"] for t in targets])
                     assert len({t["provider"] for t in targets}) == 1
                     batch.update(provider=targets[0]["provider"],total=len(targets),done=len(targets),results=[
-                        {"pane":t["pane"],"status":"skipped","detail":"忙碌"} for t in targets])
+                        ({"pane":t["pane"],"status":"resumed","detail":"核对聊天室授权"}
+                         if t["pane"] == "%100" else
+                         {"pane":t["pane"],"status":"skipped","detail":"忙碌"}) for t in targets])
                     return req.fulfill(json=batch)
                 if url.path.endswith("/restart-resume"):
+                    access_modes.append(req.request.post_data_json.get("full_access"))
                     writes.append(url.path)
                     return req.fulfill(json={"session_id":"original-session"})
                 if url.path == "/api/ext-bots/dot/relay":
@@ -235,11 +240,16 @@ def main():
             picker.select_option("test-node~%99")
             restart = panel.locator('.harness-row:has(select[aria-label="codex 对话"])').get_by_role("button",name="重启续聊",exact=True)
             expect(restart).to_be_enabled()
+            permissions = panel.get_by_label("codex 重启权限")
+            expect(permissions).to_have_value("")
+            permissions.select_option("yolo")
             page.once("dialog",lambda dialog:dialog.accept())
             restart.click()
             expect(page.locator("#harness-status")).to_contain_text("original-session")
             expect(panel.get_by_role("link",name="打开原对话")).to_have_attribute("href","/?pane=test-node~%2599")
             assert writes == [{"name":"codex","version":"1.2.3"}, "/api/panes/test-node~%2599/restart-resume"]
+            assert access_modes == [True]
+            permissions.select_option("normal")
             dialogs = []
             def accept(dialog):
                 dialogs.append(dialog.message)
@@ -249,6 +259,7 @@ def main():
             assert "Test node" in dialogs[-1] and "2 个 codex" in dialogs[-1]
             expect(panel.locator("#harness-batch")).to_contain_text("已处理 2/2")
             expect(panel.locator("#harness-progress")).to_have_attribute("value","2")
+            expect(panel.locator("#harness-results")).to_contain_text("核对聊天室授权")
             everyone = panel.get_by_role("group",name="hermes 会话管理").get_by_role("button",name="全部重启续聊（1）")
             page.once("dialog",lambda dialog:dialog.dismiss())
             everyone.click()
@@ -258,6 +269,7 @@ def main():
             expect(panel.locator("#harness-batch")).to_contain_text("hermes · 已处理 1/1")
             expect(panel.locator("#harness-results")).to_contain_text("忙碌")
             assert writes[-2:]==[["%99","%100"],["%101"]]
+            assert access_modes == [True, False, None], access_modes
             for control in panel.locator("summary,select,button").all():
                 assert control.evaluate("e=>e.getBoundingClientRect().right<=innerWidth && (e.tagName==='SELECT'||e.scrollWidth<=e.clientWidth+1)")
             navigate("theme")

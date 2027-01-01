@@ -1882,6 +1882,59 @@ class RoomStore:
                 (key, fingerprint, json.dumps(result, default=str), grant_id,
                  room_id, scope, name, now, now))
 
+    def has_live_member(self, ref):
+        with self._lock:
+            return bool(self._db.execute(
+                "SELECT 1 FROM room_members m JOIN rooms r ON r.id=m.room_id "
+                "WHERE m.member_ref=? AND m.state='joined' AND r.archived=0 LIMIT 1",
+                (ref,)).fetchone())
+
+    def resume_member(self, ref, proof, live):
+        """Carry only the verified PID change across an in-place CLI restart."""
+        previous = proof.get("previous_pid")
+        current = proof.get("pane_pid")
+        if (proof.get("verified") is not True or not previous or not current or previous == current
+                or current != live.get("pane_pid") or not live.get("conversation_id")
+                or proof.get("session_id") != live["conversation_id"]
+                or not live.get("provider") or proof.get("provider") != live["provider"]):
+            return 0
+        fields = ("machine", "session", "provider", "bot_chat")
+        def matches(binding):
+            return (binding.get("pane_pid") == previous and
+                    all((binding.get(k) or "") == (live.get(k) or "") for k in fields) and
+                    all(binding.get(k) for k in ("machine", "session", "provider")))
+
+        updated = 0
+        with self._lock, self._db:
+            members = self._db.execute(
+                "SELECT m.room_id,m.binding FROM room_members m JOIN rooms r ON r.id=m.room_id "
+                "WHERE m.member_ref=? AND m.state='joined' AND r.archived=0", (ref,)).fetchall()
+            for row in members:
+                binding = json.loads(row["binding"])
+                if not matches(binding) or binding.get("conversation_id") != live["conversation_id"]:
+                    continue
+                key = (row["room_id"], ref)
+                changed = self._db.execute(
+                    "UPDATE room_members SET binding=? WHERE room_id=? AND member_ref=? "
+                    "AND state='joined' AND binding=?",
+                    (json.dumps(dict(binding, pane_pid=current)), *key, row["binding"]))
+                if not changed.rowcount:
+                    continue
+                updated += 1
+                # Initial setup grants can predate the first native turn.
+                # The member must already have pinned that conversation.
+                grants = self._db.execute(
+                    "SELECT id,binding FROM room_grants WHERE room_id=? AND member_ref=? "
+                    "AND revoked_at IS NULL", key).fetchall()
+                for grant in grants:
+                    bound = json.loads(grant["binding"])
+                    if matches(bound) and bound.get("conversation_id") in (None, "", live["conversation_id"]):
+                        self._db.execute(
+                            "UPDATE room_grants SET binding=? WHERE id=? AND revoked_at IS NULL",
+                            (json.dumps(dict(bound, pane_pid=current, conversation_id=live["conversation_id"])),
+                             grant["id"]))
+        return updated
+
     def bind_conversation(self, room_id: str, member_ref: str,
                           conversation_id: str, bot_chat: str = "") -> bool:
         """Record the harness conversation identity on first verified

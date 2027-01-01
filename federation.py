@@ -751,13 +751,20 @@ class FedClient:
         return self._get("/api/fed/harnesses?refresh=" + str(int(refresh)), timeout=45)
 
     def harness_restart_batch(self, payload):
-        return self._post_once("/api/fed/harnesses/restart-batch", json.dumps(payload).encode(), 20)
+        # Explicit access changes use a distinct route. Older children
+        # would otherwise ignore unknown JSON fields and still restart.
+        path = "/api/fed/harnesses/restart-batch"
+        if payload.get("full_access") is not None:
+            path += "/access"
+        return self._post_once(path, json.dumps(payload).encode(), 20)
 
     def harness_upgrade(self, payload):
         return self._post_once("/api/fed/harnesses", json.dumps(payload).encode(), 20)
 
-    def restart_resume(self, pane):
+    def restart_resume(self, pane, *, full_access=None):
         path = "/api/fed/panes/" + urllib.parse.quote(pane, safe="") + "/restart-resume"
+        if full_access is not None:
+            return self._post_once(path + "/access", json.dumps({"full_access": full_access}).encode(), 100)
         return self._post_once(path, b"{}", 100)
 
     def _post_once(self, path, body, timeout):

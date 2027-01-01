@@ -180,7 +180,7 @@ def default_idle_check(transport, pane_id, pane, provider, data):
 
 
 def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, expected_pid="",
-                       verify_timeout=VERIFY_TIMEOUT_SECONDS,
+                       full_access=None, verify_timeout=VERIFY_TIMEOUT_SECONDS,
                        verify_poll=VERIFY_POLL_SECONDS, sleep=time.sleep):
     """The full flow. Raises RestartResumeError on any refusal or failed
     verification; transport errors (TmuxError/RuntimeError/OSError) pass
@@ -263,18 +263,25 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     if state != "idle":
         raise RestartResumeError(
             "the agent is %s; restart-and-resume only runs while it is idle" % state)
-    flags = ["--yolo"] if (provider=="hermes" and info.get("hermes_owner")
-                            and info.get("argv")==["hermes","--yolo"]) else []
-    command = [provider, *flags, *providers.get(provider).resume_argv(session_id)]
+    if full_access is None:
+        full_access = bool(provider == "hermes" and info.get("hermes_owner")
+                           and info.get("argv") == ["hermes", "--yolo"])
+    # The lightweight SSH sleep/snapshot bundle imports this module for
+    # identity checks only. Launch policy stays on the controller.
+    from tmuxweb import agent_catalog
+    command = agent_catalog.command_for(provider, full_access=full_access)
+    command.extend(providers.get(provider).resume_argv(session_id))
     pane = dict(pane, pane_pid=old_pid)
     if info.get("hermes_owner") and transport.restart_info(pane_id, pane=pane) != info:
         raise RestartResumeError("Hermes 前台进程或会话已变化，已保留进程")
     transport.restart_resume(pane_id, command, pane=pane)
     new_hermes_transcript = None
+    resumed_pid = ""
 
     def _info():
-        nonlocal new_hermes_transcript
+        nonlocal new_hermes_transcript, resumed_pid
         current = transport.restart_info(pane_id, pane=pane)
+        resumed_pid = str(current.get("pane_pid") or "")
         if not current.get("argv") or current.get("provider") != provider:
             return {}
         if info.get("hermes_owner"):
@@ -307,4 +314,5 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
             "restarted, but the resume did not verify: %s" % detail)
     return {"status": "resumed", "pane": pane_id, "provider": provider,
             "session_id": session_id, "command": command, "verified": True,
+            "full_access": full_access, "previous_pid": old_pid, "pane_pid": resumed_pid,
             "detail": detail}

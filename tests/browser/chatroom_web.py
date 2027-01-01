@@ -148,11 +148,12 @@ def main():
                                       dict(pane, id="%62", number=62, title="分析乙", bot_chat="analyst/b")],
                             "chat_sessions": [
                                 {"id": "muse:chat1", "title": "Muse 对话候选"},
-                                {"id": "dsh:chat1", "title": "DSH 对话候选"}]}]})
+                                {"id": "dsh:chat1", "title": "DSH 对话候选"}]},
+                            {"id":"child-a", "kind":"fed", "name":"Node A", "panes":[]}]})
                     if path == "/api/ext-bots":
                         return r.fulfill(json={"bots": [{"name": "muse",
                                                          "display_name": "外部 Muse"}]})
-                    if path == "/api/hosts/localhost/agents":
+                    if path in ("/api/hosts/localhost/agents", "/api/hosts/child-a/agents"):
                         return r.fulfill(json={
                             "agents": [{"name": "codex", "label": "Codex"},
                                        {"name": "claude", "label": "Claude"}],
@@ -563,6 +564,12 @@ def main():
                     # typed. First attempt fails uncertain; the retry
                     # reuses the same idempotency key per intent.
                     expect(page.locator("#room-harness-agent option")).to_have_count(2)
+                    full = page.locator("#room-full-access")
+                    expect(full).to_be_checked()
+                    full.uncheck()
+                    expect(full).not_to_be_checked()
+                    full.check()
+                    assert full.evaluate("e=>e.parentElement.scrollWidth<=e.parentElement.clientWidth+1")
                     expect(page.locator("#room-harness-bot option")).to_have_count(2)
                     for query in ("分析", "分析乙", "#62"):
                         page.locator("#room-candidate-search").fill(query)
@@ -577,17 +584,29 @@ def main():
                         {detail:{host:'localhost'}}))""")
                     expect(page.locator("#room-harness-bot option")).to_have_count(1)
                     expect(page.locator("#room-harness-agent")).to_be_enabled()
+                    page.locator("#room-harness-host").select_option("child-a")
                     page.locator("#room-harness-agent").select_option("claude")
                     page.locator("#room-harness-role").select_option("coordinator")
                     page.locator("#room-join-preset").select_option("开发工程师")
                     page.locator("#room-join-prompt").fill("实现和检查")
+                    prompts = []
+                    def approve(dialog):
+                        prompts.append(dialog.message)
+                        dialog.accept()
+                    page.once("dialog", lambda dialog: dialog.dismiss())
+                    page.locator("#room-harness-submit").click()
+                    assert not [p for p, _ in writes if p.endswith("/create-harness")]
+                    page.once("dialog", approve)
                     page.locator("#room-harness-submit").click()
                     expect(page.locator("#room-members-status")).to_contain_text(
                         "新建失败")
+                    page.once("dialog", approve)
                     page.locator("#room-harness-submit").click()
+                    assert len(prompts) == 2 and all("Node A" in q and "YOLO" in q for q in prompts)
                     expect(page.locator("#room-members")).to_contain_text("claude 新成员")
                     harness = [b for p, b in writes if p == "/api/rooms/r1/create-harness"]
                     assert len(harness) == 2, harness
+                    assert all(h["full_access"] is True and h["child_once"] and h["host"]=="child-a" for h in harness)
                     assert harness[0]["role_prompt"] == "实现和检查"
                     row42 = page.locator('.room-member[data-ref="%42"]')
                     row42.locator(".room-member-brief").click()

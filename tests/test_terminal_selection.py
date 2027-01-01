@@ -219,6 +219,15 @@ class CommandTests(unittest.TestCase):
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_foreground_gate_skips_unrelated_parsers_and_preserves_questions(self):
+        with patch.object(nav.kimi_screen, "possible", wraps=nav.kimi_screen.possible) as detect:
+            self.assertFalse(nav.possible("ordinary output", "codex"))
+            self.assertTrue(nav.possible("tab to add notes … esc to interrupt", "codex"))
+            self.assertTrue(nav.possible("↑/↓ select · Enter confirm ╚", "hermes"))
+            detect.assert_not_called()
+            self.assertTrue(nav.possible("Cache expired Compact and continue Continue as-is"))
+            detect.assert_called_once()
+
     def test_kimi_question_and_multi_preserve_identity_and_confirmed_checks(self):
         for checks in (None, [False, True, False, False]):
             for i in range(4):

@@ -245,6 +245,8 @@
               <div id="room-default-editor"></div>
               <small>首次加入自动授权读取和发言，观察员只读。保留已有授权。</small>
             </div>
+            <label class="room-check" for="room-full-access"><input id="room-full-access" type="checkbox" checked>新会话默认完整授权（YOLO）</label>
+            <small>工具可直接执行命令。仅影响新建的会话，已有对话权限不变。</small>
             <h4><label for="room-candidate-search">添加成员</label></h4>
             <small id="room-bot-note">Bot 使用本房间专属 Chat，共用配置和记忆。普通窗格沿用当前对话。</small>
             <input type="search" id="room-candidate-search" placeholder="搜索窗格或 Bot"
@@ -1097,6 +1099,7 @@
     el('room-mention-candidates').hidden = true;
     el('room-candidates').replaceChildren();
     el('room-candidate-search').value = '';
+    el('room-full-access').checked = true;
     el('room-members-status').textContent = '';
     el('room-settings-status').textContent = '';
     setSide(null);
@@ -1328,7 +1331,7 @@
           profiles.get(key).hay += ' ' + hay;
           continue;
         }
-        const row = {target: pane.id, botId, name: botName || name, sub, harness, hay};
+        const row = {target: pane.id, botId, host: host.id || 'localhost', agent: pane.provider || pane.agent || pane.command, name: botName || name, sub, harness, hay};
         if (botId) profiles.set(key, row);
         rows.push(row);
       }
@@ -1448,14 +1451,27 @@
     input.focus();
     form.scrollIntoView({block:'nearest'});
   }
+  // Only the human owner can approve a child for this one launch.
+  // Never expand the room's persistent coordinator permissions.
+  function launchOptions(room, host, agent) {
+    const node = window.TmuxSidebar?.hosts?.find(h => h.id === host);
+    const limits = room.room.settings?.harness_limits?.hosts || ['localhost'];
+    const once = node?.kind === 'fed' && !limits.includes(host) && !limits.includes(node.name);
+    const full = el('room-full-access').checked && ['claude','codex','hermes','kimi'].includes(agent);
+    if (once && !confirm('仅本次允许在子节点 ' + (node.name || host) +
+        ' 创建会话' + (full ? '（YOLO 完整授权）' : '') + '？聊天室的主机授权列表保持不变。')) return null;
+    return {full_access: full, ...(once ? {child_once:true} : {})};
+  }
   async function addMember(row) {
     const room = open;
     if (!room || room.adding) return;
+    const options = row.botId ? launchOptions(room, row.host, row.agent) : {};
+    if (!options) return;
     room.adding = true;
     const note = el('room-members-status');
     note.textContent = '正在添加 ' + row.name + '…';
     try {
-      const data = await api(roomPath('/members', room), {target: row.target, expected_bot_id: row.botId, ...joinPrompt()});
+      const data = await api(roomPath('/members', room), {target: row.target, expected_bot_id: row.botId, ...options, ...joinPrompt()});
       if (open !== room) return;
       await loadDetail();
       if (open !== room) return;
@@ -1695,12 +1711,14 @@
     const room = open;
     const agent = el('room-harness-agent').value;
     if (!room || !agent) return;
+    const host = el('room-harness-host').value || 'localhost';
+    const options = launchOptions(room, host, agent);
+    if (!options) return;
     const submit = el('room-harness-submit'), note = el('room-members-status');
     submit.disabled = true;
     note.textContent = '正在新建 harness…';
     try {
-      const fields = {agent, ...joinPrompt(el('room-harness-role').value),
-        host: el('room-harness-host').value || 'localhost',
+      const fields = {agent, host, ...options, ...joinPrompt(el('room-harness-role').value),
         role: el('room-harness-role').value || 'member'};
       const name = el('room-harness-name').value.trim();
       const path = el('room-harness-path').value.trim();

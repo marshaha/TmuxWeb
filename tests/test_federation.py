@@ -668,6 +668,20 @@ class RouteChoiceTests(unittest.TestCase):
 
 
 class TransportWriteTests(unittest.TestCase):
+    def test_explicit_restart_modes_use_versioned_route_without_legacy_retry(self):
+        client = federation.FedTransport(self.node()).client
+        calls = []
+        client._post_once = lambda path, body, timeout: calls.append((path, json.loads(body)))
+        client.restart_resume("%4", full_access=True)
+        client.restart_resume("%4", full_access=False)
+        client.restart_resume("%4")
+        client.harness_restart_batch({"panes":[], "full_access":True})
+        self.assertEqual(calls, [
+            ("/api/fed/panes/%254/restart-resume/access", {"full_access":True}),
+            ("/api/fed/panes/%254/restart-resume/access", {"full_access":False}),
+            ("/api/fed/panes/%254/restart-resume", {}),
+            ("/api/fed/harnesses/restart-batch/access", {"panes":[], "full_access":True})])
+
     """父节点这边：路径要还原成对端的编号，调用要落到 /api/fed/... 上。"""
 
     def node(self):
@@ -716,6 +730,19 @@ class EndpointTests(unittest.TestCase):
     def setUp(self):
         self.client, self.store, self.grants = make_client()
         self.client.post("/login", data={"password": "unit-test-admin-password"}, follow_redirects=False)
+
+    def test_child_exposes_plain_harness_pid_only_for_host_management(self):
+        backend = FakeTmux()
+        backend.panes[0].update(pane_pid="9876")
+        store, grants = memory_stores()
+        client = TestClient(federation_app(backend, store, grants))
+        client.post("/login", data={"password":"unit-test-admin-password"})
+        client.post("/api/fed/policy", json={"admin":True}).raise_for_status()
+        for scopes, panes, pid in ((["view"], "all", None), (["view","admin"], ["%4"], None),
+                                   (["view","admin"], "all", "9876")):
+            token = grants.issue("test", scopes, panes, 600)["token"]
+            rows = client.get("/api/fed/panes", headers={"Authorization":"Bearer "+token}).json()["panes"]
+            self.assertEqual(next(p for p in rows if p["id"] == "%4").get("pane_pid"), pid)
 
     def test_a_fed_token_can_read_panes_and_nothing_else(self):
         issued = self.client.post("/api/fed/tokens", json={"label": "robo", "scopes": ["view"]}).json()

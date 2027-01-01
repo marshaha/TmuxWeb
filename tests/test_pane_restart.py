@@ -159,6 +159,25 @@ class OrchestrationTests(unittest.TestCase):
         return pane_restart.restart_and_resume(
             transport, "%0", self.pane, "claude", **kwargs)
 
+    def test_explicit_access_changes_only_launch_flags_and_keeps_native_session(self):
+        for name, flags, resume in [
+                ("codex", ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox"], "resume"),
+                ("claude", ["--dangerously-skip-permissions"], "--resume"),
+                ("kimi", ["--auto"], "--session"),
+                ("hermes", ["--yolo"], "--resume")]:
+            for full in (False, True):
+                with self.subTest(name=name, full=full):
+                    sid = "abc12345"
+                    fake = FakeTransport({"session_id":sid}, info={
+                        "provider":name, "session_id":sid, "pane_pid":"100", "argv":[name]})
+                    result = pane_restart.restart_and_resume(
+                        fake, "%0", dict(self.pane, command=name), name,
+                        idle_check=lambda *args: "idle", full_access=full, verify_timeout=1, verify_poll=0)
+                    self.assertEqual(fake.respawned, [[name, *(flags if full else []), resume, sid]])
+                    self.assertEqual(result["full_access"], full)
+                    self.assertEqual((result["previous_pid"], result["pane_pid"]), ("100", "200"))
+                    self.assertTrue(result["verified"])
+
     def test_happy_path_resumes_and_verifies(self):
         transport = FakeTransport(
             {"provider": "claude", "session_id": "abc12345",

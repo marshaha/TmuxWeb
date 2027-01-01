@@ -56,6 +56,29 @@ class RoomStoreTests(unittest.TestCase):
             self.store.set_role(room_id, OWNER, ref, role)
         return room_id
 
+    def test_verified_restart_moves_only_matching_member_and_active_grants(self):
+        peer = pane("%5", "#2", "claude", machine="localhost", bot_chat="team/one")
+        rid = self.make_room(members=[peer])
+        token = self.store.issue_grant(rid, "%5", ["read"])["grant"]["token"]
+        revoked = self.store.issue_grant(rid, "%5", ["read"])["grant"]
+        self.store.revoke_grant(rid, revoked["grant_id"])
+        proof = dict(verified=True, previous_pid="500", pane_pid="501",
+                     session_id="abc12345", provider="claude")
+        live = dict(peer["binding"], pane_pid="501", conversation_id="abc12345")
+        self.assertTrue(self.store.has_live_member("%5"))
+        self.assertEqual(self.store.resume_member("%5", proof, live), 0)
+        self.store.bind_conversation(rid, "%5", "abc12345", "team/one")
+        for key in ("machine", "bot_chat", "provider", "conversation_id", "pane_pid", "session"):
+            self.assertEqual(self.store.resume_member("%5", proof, dict(live, **{key:"wrong"})), 0)
+        self.assertEqual(self.store.resume_member("%5", dict(proof, verified=False), live), 0)
+        self.assertEqual(self.store.lookup_grant(token)["binding"]["pane_pid"], "500")
+        self.assertEqual(self.store.resume_member("%5", proof, live), 1)
+        self.assertEqual(self.store.resume_member("%5", proof, live), 0)
+        self.assertEqual(self.store.lookup_grant(token)["binding"]["pane_pid"], "501")
+        self.assertEqual(self.store.lookup_grant(token)["ops"], ["read"])
+        with self.assertRaises(rooms.RoomError):
+            self.store.lookup_grant(revoked["token"])
+
     def test_create_invite_join_send_idempotent_and_note(self):
         made = self.store.create_room(OWNER, "brainstorm", "topic", [PEER])
         room = made["room"]
@@ -1482,6 +1505,66 @@ class Room413AppTests(unittest.TestCase):
         self.assertFalse(any(p in ("%6", "%7") for p, _, _ in self.tmux.sent))
         members = self.client.get(f"/api/rooms/{rid}").json()["members"]
         self.assertFalse(any(m.get("bot_id") for m in members))
+
+    def test_room_grant_survives_verified_restart_for_same_session(self):
+        rid = self.make_room(members=["%5"])
+        token = self.issue(rid, "%5", ["read"])["token"]
+        self.tmux.restart_resume = mock.Mock()
+
+        def resume(*args, **kwargs):
+            self.assertIs(kwargs["full_access"], True)
+            self.tmux.panes[1]["pane_pid"] = "901"
+            return dict(status="resumed", provider="claude", session_id="native-%5",
+                        verified=True, previous_pid="222", pane_pid="901")
+
+        with mock.patch.object(tmux_web.pane_restart, "restart_and_resume", side_effect=resume):
+            result = self.client.post("/api/panes/%255/restart-resume", json={"full_access": True})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json().get("rooms_resumed"), 1, result.text)
+        self.assertEqual(self.app.state.rooms.lookup_grant(token)["binding"]["pane_pid"], "901")
+
+    def test_owner_creates_direct_child_harness_with_no_bot(self):
+        fed = tmux_web.federation
+        host = "abcde56789ff1234"
+        node = {"id":host, "enabled":True, "prefix":"child", "base_url":"http://node"}
+        rid = self.make_room(members=[])
+        path = "/api/rooms/" + rid
+        url = path + "/create-harness"
+        payload = {"agent":"codex", "host":host, "name":"project", "full_access":True,
+                   "idempotency_key":"room-child-1"}
+        pane = dict(self.tmux.panes[0], id="%89", pane_pid="890", provider="codex", session="project")
+        inventory = []
+        catalog = {"agents":[{"name":"codex"}], "launch_permissions":["codex"]}
+        def create(args, anchor):
+            self.assertFalse(anchor)
+            self.assertTrue(args["full_access"])
+            self.assertEqual(args["agent"], "codex")
+            self.assertFalse(args["bot_id"])
+            inventory.append(pane)
+            return {"session":{"session":"project"}, "panes":[pane]}
+        self.addCleanup(fed.FedTransport._panes_shared.pop, host, None)
+        with mock.patch.object(fed.FederationStore, "get_node", return_value=node), \
+             mock.patch.object(fed.FedClient, "panes", side_effect=lambda: list(inventory)), \
+             mock.patch.object(fed.FedClient, "bot_catalog", return_value=catalog), \
+             mock.patch.object(fed.FedClient, "harness_session", side_effect=create) as launch, \
+             mock.patch.object(fed.FedClient, "transcript", return_value={"session_id":"new"}):
+            self.assertEqual(fed.FedTransport(node).list_panes(), [])
+            self.assertEqual(self.client.post(url, json=payload).status_code, 403)
+            payload["child_once"] = True
+            self.assertEqual(self.client.post(url, json=dict(payload, agent="kimi")).status_code, 422)
+            self.assertEqual(self.client.post(url, json=dict(payload, path="/etc")).status_code, 403)
+            self.assertFalse(launch.called)
+            for _ in range(2):
+                response = self.client.post(url, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["member"]["member_ref"], host+"~%89")
+            self.assertEqual(launch.call_count, 1)
+            row = self.app.state.rooms.find_member(rid, host+"~%89")
+            self.assertEqual(row["binding"]["pane_pid"], "890")
+            self.assertEqual(row["binding"]["conversation_id"], "new")
+            self.assertNotIn(host, self.client.get(path).json()["room"]["settings"]["harness_limits"]["hosts"])
+            self.assertEqual(self.client.post(url, json=dict(payload, full_access=False)).status_code,409)
+            self.assertFalse(self.tmux.created)
 
     def test_child_room_bot_replaces_cached_inventory_and_reuses_only_exact_chat(self):
         fed = tmux_web.federation

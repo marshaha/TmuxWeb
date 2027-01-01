@@ -59,6 +59,7 @@ export function mountHarnessMaintenance(api) {
           const link = element('a','打开原对话');
           link.href = '/?pane='+encodeURIComponent(response.target);
           notice.append(link);
+          if (response.room_warning) notice.append(' · '+response.room_warning);
         }
       }
     } catch (error) {
@@ -68,12 +69,19 @@ export function mountHarnessMaintenance(api) {
       if (id === visible) await load();
     }
   }
-  function batch(name, panes) {
+  function restartOptions(control) {
+    const mode = control.access.value;
+    return {body: mode ? {full_access:mode === 'yolo'} : {},
+      warning: mode === 'yolo' ? '将开启 YOLO 完整授权，工具可直接执行命令。' :
+        mode === 'normal' ? '启动时不附加 YOLO 参数。' : ''};
+  }
+  function batch(name, panes, control) {
+    const {body, warning} = restartOptions(control);
     const current = host();
     if (!panes.length || !confirm('在 '+(current.name||current.id)+' 重启 '+panes.length+' 个 '+name+
-      ' 会话并接回原对话？终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。')) return;
+      ' 会话并接回原对话？'+warning+'终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。')) return;
     const targets = panes.map(p => ({pane:p.id.split('~').pop(),provider:p.provider,pid:String(p.pane_pid||'')}));
-    action(() => api(url(current.id)+'/restart-batch',post({panes:targets})), name);
+    action(() => api(url(current.id)+'/restart-batch',post({panes:targets,...body})), name);
   }
   function makeRow(item) {
     const row = element('div'), version = element('span'), upgrade = button('升级');
@@ -83,10 +91,15 @@ export function mountHarnessMaintenance(api) {
     row.setAttribute('role','group');
     row.setAttribute('aria-label',item.name+' 会话管理');
     select.setAttribute('aria-label',item.name+' 对话');
-    row.append(element('strong',item.name),version,upgrade,select,restart,restartAll);
+    const access = element('select');
+    access.setAttribute('aria-label', item.name+' 重启权限');
+    access.append(new Option('默认续聊',''),new Option('YOLO 完整授权','yolo'),new Option('不加 YOLO 参数','normal'));
+    // A choice belongs to this selection, never to another host or CLI.
+    select.onchange = () => { access.value = ''; };
+    row.append(element('strong',item.name),version,upgrade,select,access,restart,restartAll);
     rows.append(row);
-    const control = {row,version,upgrade,select,restart,restartAll,panes:[],item};
-    restartAll.onclick = () => batch(item.name, control.panes);
+    const control = {row,version,upgrade,select,access,restart,restartAll,panes:[],item};
+    restartAll.onclick = () => batch(item.name, control.panes, control);
     upgrade.onclick = () => {
       const current = host(), cli = control.item;
       if (cli.probe_error) return load(true);
@@ -95,8 +108,9 @@ export function mountHarnessMaintenance(api) {
     };
     restart.onclick = () => {
       const pane = control.panes.find(p => p.id === select.value);
-      if (!pane || !confirm('重启 '+label(pane)+' 并接回原对话？终端滚动记录会清空。')) return;
-      action(async () => ({...await api('/api/panes/'+encodeURIComponent(pane.id)+'/restart-resume',post({})),target:pane.id}), item.name+' · '+label(pane));
+      const {body, warning} = restartOptions(control);
+      if (!pane || !confirm('重启 '+label(pane)+' 并接回原对话？'+warning+'终端滚动记录会清空。')) return;
+      action(async () => ({...await api('/api/panes/'+encodeURIComponent(pane.id)+'/restart-resume',post(body)),target:pane.id}), item.name+' · '+label(pane));
     };
     return control;
   }
@@ -140,7 +154,12 @@ export function mountHarnessMaintenance(api) {
       c.upgrade.disabled = Boolean(item.probe_error ? detecting || job.running : locked || upToDate || !item.upgrade);
       const entries = c.panes.map(p => [p.id,label(p)]);
       text(c.restartAll,'全部重启续聊（'+entries.length+'）');
+      const previous = c.select.value;
       options(c.select,entries);
+      if (previous !== c.select.value || c.host !== visible) c.access.value = '';
+      c.host = visible;
+      c.access.hidden = !entries.length;
+      c.access.disabled = Boolean(locked);
       c.restartAll.hidden = c.restart.hidden = c.select.hidden = !entries.length;
       c.restartAll.disabled = c.restart.disabled = c.select.disabled = Boolean(locked);
     }
@@ -174,7 +193,7 @@ export function mountHarnessMaintenance(api) {
     text(batchStatus,task.total ? (task.provider ? task.provider+' · ' : '')+'已处理 '+done+'/'+task.total+' · 已续聊 '+counts('resumed')+
       ' · 跳过 '+counts('skipped')+' · 失败 '+counts('failed')+
       (task.active?' · 正在处理 '+(paneNames.get(task.active)||task.active):'') : '');
-    text(results,outcomes.filter(r => r.status !== 'resumed').map(r =>
+    text(results,outcomes.filter(r => r.status !== 'resumed' || r.detail).map(r =>
       (paneNames.get(r.pane)||r.pane)+' · '+r.detail).join('\n'));
     results.hidden = !results.textContent;
   }

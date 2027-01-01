@@ -1092,6 +1092,17 @@ class TmuxWebTests(unittest.TestCase):
         self.assertTrue(payload["verified"])
         self.assertEqual(self.tmux.respawned, ["codex", "resume", "abc12345"])
 
+    def test_restart_resume_yolo_is_explicit_and_strict(self):
+        self.login()
+        self._stub_restart()
+        path = "/api/panes/%254/restart-resume"
+        for value in ("false", 1):
+            self.assertEqual(self.client.post(path, json={"full_access":value}).status_code,422)
+        result = self.client.post(path, json={"full_access":True})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.tmux.respawned, ["codex", "--no-daemon",
+            "--dangerously-bypass-approvals-and-sandbox", "resume", "abc12345"])
+
     def test_restart_resume_refuses_a_busy_pane(self):
         self.login()
         self._stub_restart(busy=True)

@@ -192,7 +192,7 @@ class HostMaintenanceTests(unittest.TestCase):
             self.assertEqual(client.post("/api/fed/harnesses/restart-batch", json=mixed,
                                          headers={"Authorization":"Bearer "+grant["token"]}).status_code, 422)
             restart.assert_not_called()
-            response = client.post(path+"/restart-batch",json=targets).json()
+            response = client.post(path+"/restart-batch",json=dict(targets, full_access=True)).json()
             self.assertEqual((response["provider"], response["total"]), ("codex",2))
             self.assertTrue(entered.wait(4))
             try:
@@ -208,6 +208,7 @@ class HostMaintenanceTests(unittest.TestCase):
             self.assertEqual([r["status"] for r in batch["results"]],["resumed","skipped"])
             self.assertEqual(batch["done"],2)
             restart.assert_called_once()
+            self.assertIs(restart.call_args.kwargs["full_access"], True)
             view = grants.issue("viewer",["view"],"all",600)
             headers = {"Authorization":"Bearer "+view["token"]}
             self.assertEqual(client.get("/api/fed/harnesses",headers=headers).json()["batch"],{})

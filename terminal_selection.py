@@ -65,9 +65,14 @@ def provider_hint(pane, declared):
                 "runtime" if runtime_identity.RUNTIME.fullmatch(command) else "")
 
 
-def possible(text):
+def possible(text, provider=""):
     if not text:
         return False
+    # The cursor parser can only use the foreground adapter or a generic
+    # menu. Keep the broad check for wrappers and sleep/adoption guards.
+    adapter = SCREEN_ADAPTERS.get(provider)
+    if adapter:
+        return adapter.possible(text) or agent_prompts.possible_cursor_menu(text)
     return any(adapter.possible(text) for adapter in SCREEN_ADAPTERS.values()) or agent_prompts.possible_cursor_menu(text)
 
 

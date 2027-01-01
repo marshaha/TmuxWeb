@@ -671,6 +671,8 @@ def codex_followup_notice(text):
 
 
 def codex_native_notice(text):
+    if not text or "esc to cancel" not in text.rstrip()[-256:].lower():
+        return codex_followup_notice(text)
     choices = agent_prompts.codex_tool_menu(text)
     if choices:
         return {"kind": "notice", "source": "codex_tool_permission", "read_only": True,
@@ -1902,7 +1904,13 @@ class SnapshotRequest(BaseModel):
         return self
 
 
-class HarnessBatch(BaseModel):
+class RestartOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # None keeps the existing launch behavior for API clients without this field.
+    full_access: bool | None = Field(default=None, strict=True)
+
+
+class HarnessBatch(RestartOptions):
     panes: list[BatchPane] = Field(min_length=1, max_length=1024)
 
 
@@ -2333,7 +2341,7 @@ class PaneNameRequest(BaseModel):
 
 
 class RoomRequest(BaseModel):
-    # Unknown fields (agent_args/full_access/...) are refused, never
+    # Unknown fields (agent_args/...) are refused, never
     # silently dropped, on every room surface.
     model_config = ConfigDict(extra="forbid")
 
@@ -2358,6 +2366,8 @@ class RoomMemberRequest(RoomRequest):
 
 
 class RoomJoinRequest(RoomMemberRequest):
+    full_access: bool = Field(default=False, strict=True)
+    child_once: bool = Field(default=False, strict=True)
     expected_bot_id: str | None = Field(default=None, max_length=24)
     role_prompt: str = Field(default="", max_length=800)
 
@@ -2400,6 +2410,8 @@ class RoomResolveRequest(RoomRequest):
 
 
 class RoomHarnessRequest(RoomRequest):
+    full_access: bool = Field(default=False, strict=True)
+    child_once: bool = Field(default=False, strict=True)
     role_prompt: str = Field(default="", max_length=800)
     # Human-owner REST only.  Coordinators use create_session (grant
     # header) + room_invite; there is no room_create_harness MCP tool.
@@ -3815,7 +3827,8 @@ def create_app(
         return evidence
 
     def cursor_notice(transport, actual, pane, text, owner_ref):
-        if not terminal_selection.possible(text):
+        foreground = terminal_selection.provider_hint(pane, "")
+        if not terminal_selection.possible(text, foreground):
             return None
         try:
             # Preserve SGR: in some TUIs only the selected row's color changes.
@@ -5012,9 +5025,9 @@ def create_app(
                     # Keep downstream Bot identity visible so a parent
                     # cannot mistake its private chat for an ordinary pane.
                     found[-1]["bot_chat"] = pane["bot_chat"]
-                    if (host_id == "localhost" and "admin" in grants["scopes"]
-                            and policy.get("admin") and grants.get("panes", "all") == "all"):
-                        found[-1]["pane_pid"] = pane.get("pane_pid")
+                if (host_id == "localhost" and "admin" in grants["scopes"]
+                        and policy.get("admin") and grants.get("panes", "all") == "all"):
+                    found[-1]["pane_pid"] = pane.get("pane_pid")
                 if script_report(pane.get("script_signal"), pane.get("pane_pid")):
                     found[-1].update(script_signal=pane["script_signal"], turn_owner=str(pane["pane_pid"]))
                 turn = turns.get(pane_id)
@@ -7938,7 +7951,7 @@ def create_app(
             raise HTTPException(422, "此工具不支持重启续聊")
         if isinstance(transport, federation.FedTransport):
             try:
-                return await asyncio.to_thread(transport.client.harness_restart_batch, payload.model_dump())
+                return await asyncio.to_thread(transport.client.harness_restart_batch, payload.model_dump(exclude_none=True))
             except federation.FederationAccessError as exc:
                 raise HTTPException(403, "子节点未授予全主机管理权限") from exc
             except federation.FederationConflict as exc:
@@ -7957,8 +7970,10 @@ def create_app(
                     batch["active"] = item.pane
                     try:
                         async with restart_slots:
-                            await restart_one(ref, expected=item)
+                            resumed = await restart_one(ref, expected=item, full_access=payload.full_access)
                         result = {"status":"resumed"}
+                        if resumed.get("room_warning"):
+                            result["detail"] = resumed["room_warning"]
                     except HTTPException as exc:
                         status = "skipped" if exc.status_code in (404, 409, 422) else "failed"
                         result = {"status":status, "detail":str(exc.detail)[:240]}
@@ -7978,6 +7993,7 @@ def create_app(
         require_auth(request)
         return await start_restart_batch(host, payload)
 
+    @app.post("/api/fed/harnesses/restart-batch/access")
     @app.post("/api/fed/harnesses/restart-batch")
     async def fed_restart_batch(request: Request, payload: HarnessBatch):
         full_fed_grant(request, "admin")
@@ -8593,7 +8609,10 @@ def create_app(
             try:
                 if payload.full_access or payload.trust_workspace or (payload.agent and not window_anchor and not bot_request):
                     raw = transport.raw_pane(window_anchor) if window_anchor else ""
-                    child = await asyncio.to_thread(transport.client.harness_session, args, raw)
+                    try:
+                        child = await asyncio.to_thread(transport.client.harness_session, args, raw)
+                    finally:
+                        federation.FedTransport._panes_shared.pop(host_id, None)
                 elif bot_request:
                     raw_anchor = transport.raw_pane(window_anchor) if window_anchor else ""
                     try:
@@ -8667,7 +8686,7 @@ def create_app(
         if (payload.agent or "").strip():
             if fed_node(host_id):
                 raise HTTPException(status_code=422,
-                                    detail="子节点上还不能直接选 agent：先建空会话，再在对端里启动")
+                                    detail="子节点连接已变化，请刷新主机列表")
             installed = {item["name"]: item for item in await agents_for(host_id)}
             wanted = (payload.agent or "").strip().lower()
             if wanted not in installed:
@@ -11009,11 +11028,18 @@ def create_app(
     mode_ledger = interface_modes.LEDGER
 
     @app.post("/api/panes/{pane_id}/restart-resume")
-    async def restart_resume_pane(request: Request, pane_id: str):
+    async def restart_resume_pane(request: Request, pane_id: str, payload: RestartOptions | None = None):
         require_auth(request)
         if request.headers.get("sec-fetch-site") == "cross-site":
             raise HTTPException(403, "需要在本机控制台发起重启")
-        return await restart_one(resolve_pane_ref(pane_id))
+        return await restart_one(resolve_pane_ref(pane_id), full_access=payload.full_access if payload else None)
+
+    @app.post("/api/fed/panes/{pane_id}/restart-resume/access")
+    async def fed_restart_access(request: Request, pane_id: str, payload: RestartOptions):
+        full_fed_grant(request, "admin")
+        if not PANE_RE.fullmatch(pane_id) or payload.full_access is None:
+            raise HTTPException(422, "请选择子节点本机窗格和启动权限")
+        return await restart_one(pane_id, full_access=payload.full_access)
 
     @app.post("/api/fed/panes/{pane_id}/restart-resume")
     async def fed_restart_resume(request: Request, pane_id: str):
@@ -11226,7 +11252,7 @@ def create_app(
         finally:
             restarting_panes.discard(ref)
 
-    async def restart_one(pane_id, expected=None):
+    async def restart_one(pane_id, expected=None, *, full_access=None):
         try:
             key = split_pane_ref(pane_id)[0]
         except ValueError as exc:
@@ -11237,11 +11263,27 @@ def create_app(
             raise HTTPException(409, "正在重启这个窗格")
         restarting_panes.add(pane_id)
         try:
-            return await do_restart(pane_id, expected)
+            result = await do_restart(pane_id, expected, full_access)
+            if result.get("verified"):
+                federation.FedTransport._panes_shared.pop(key, None)
+                # No extra transcript requests for non-room sessions. Never
+                # retry a completed restart if room reconciliation fails.
+                try:
+                    if await room_op(room_store.has_live_member, pane_id):
+                        live = await room_descriptor(pane_id, with_conversation=True)
+                        if live["member_ref"] == pane_id:
+                            result["rooms_resumed"] = await room_op(
+                                room_store.resume_member, pane_id, result, live["binding"])
+                        if not result.get("rooms_resumed"):
+                            result["room_warning"] = "请核对聊天室成员身份和授权"
+                except Exception:
+                    LOGGER.warning("Could not reconcile room access after restart of %s", pane_id)
+                    result["room_warning"] = "请核对聊天室成员身份和授权"
+            return result
         finally:
             restarting_panes.discard(pane_id)
 
-    async def do_restart(pane_id, expected):
+    async def do_restart(pane_id, expected, full_access):
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         provider = pane_provider(pane)
         if expected and (expected.provider != provider or
@@ -11254,7 +11296,8 @@ def create_app(
         transport, actual = pane_transport(pane_id)
         if isinstance(transport, federation.FedTransport):
             try:
-                return await asyncio.to_thread(transport.client.restart_resume, actual)
+                return await asyncio.to_thread(transport.client.restart_resume, actual,
+                                               **({"full_access": full_access} if full_access is not None else {}))
             except federation.FederationAccessError as exc:
                 raise HTTPException(403, "子节点没有授予此窗格的管理权限") from exc
             except federation.FederationConflict as exc:
@@ -11268,6 +11311,7 @@ def create_app(
         try:
             result = await asyncio.to_thread(
                 pane_restart.restart_and_resume, transport, actual, pane, provider,
+                **({"full_access": full_access} if full_access is not None else {}),
                 **({"expected_pid":expected.pid} if expected and expected.pid else {}))
         except pane_restart.ResumeUnverified as exc:
             raise HTTPException(502, str(exc)) from exc
@@ -14257,7 +14301,7 @@ def create_app(
                                         window_anchor: str = "", *,
                                         bot_instance: str = "",
                                         grant: dict | None = None,
-                                        human_room_id: str = "") -> dict:
+                                        human_room_id: str = "", child_once: bool = False) -> dict:
         """create_session with scoped, durable idempotency.
 
         Room-scoped creation (grant or human create-harness) rechecks
@@ -14302,7 +14346,7 @@ def create_app(
                     seat = await room_op(room_store.bot_chat, room_id, payload.host, profile)
                 quota_key = seat["request_key"] if seat and seat["scope"] == scope else key
                 agent, profile_name = await validate_room_creation(
-                    payload, grant, room_id,
+                    payload, grant, room_id, child_once=child_once,
                     exclude_scope_key=scope + "\x1f" + quota_key)
             bot_info = {"room_bot_name": profile_name, "room_bot_agent": agent} if scoped and profile else {}
             fingerprint = session_fingerprint(payload)
@@ -14410,7 +14454,7 @@ def create_app(
             return {**result, **bot_info, "duplicate": False, "idempotency_key": key}
 
     async def validate_room_creation(payload, grant, room_id, *,
-                                     exclude_scope_key="") -> tuple[str, str]:
+                                     child_once=False, exclude_scope_key="") -> tuple[str, str]:
         """Recheck grant/role/binding and validate the effective Bot,
         host and workspace on the execution host. Returns the
         effective harness and Bot name.  Runs before replay and execution."""
@@ -14499,21 +14543,16 @@ def create_app(
             raise HTTPException(
                 422, "harness creation requires an agent or bot_id; "
                      "bare shells are not room members")
-        if node is not None and not payload.bot_id and not payload.bot_name:
-            raise HTTPException(
-                422, "子节点上还不能直接选 agent：先建 Bot chat，"
-                     "或在对端里启动")
-        if node is None:
-            installed = {item["name"] for item in await agents_for(host_id)}
-            if agent not in installed:
-                raise HTTPException(
-                    422, f"agent not installed on host {host_id}: {agent}")
         detail = await room_op(room_store.get_room, room_id,
                                room_mod.HUMAN)
         settings = detail["room"]["settings"]
         limits = dict(settings["harness_limits"])
         limits["hosts"] = [resolve_mcp_host(host)
                            for host in limits["hosts"]]
+        # Explicit owner approval for just this child launch. Never edit
+        # room settings or extend a coordinator's grant as a side effect.
+        if child_once and grant is None and node is not None:
+            limits["hosts"].append(host_id)
         settings = {**settings, "harness_limits": limits}
         creations = await room_op(
             room_store.harness_creations, room_id,
@@ -14528,6 +14567,28 @@ def create_app(
                 workspace_lexical=host_id != "localhost")
         except room_mod.RoomError as exc:
             raise HTTPException(exc.status, exc.detail) from exc
+        if node is None:
+            installed = await agents_for(host_id)
+        elif not payload.bot_id:
+            # Check the execution node, never the parent's local binaries.
+            # Its admin-only create endpoint validates again at launch.
+            if grant and payload.path:
+                raise HTTPException(403, "子节点的协调员只能使用默认目录")
+            try:
+                catalog = await asyncio.to_thread(
+                    federation.FedTransport(node).client.bot_catalog, False)
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "子节点未授予整机管理权限") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, "无法读取子节点 harness 列表") from exc
+            installed = catalog.get("agents") or []
+        else:
+            installed = None  # The Bot catalog above supplied the agent.
+        if installed is not None and not any(item.get("name") == agent for item in installed):
+            raise HTTPException(422, f"agent not installed on host {host_id}: {agent}")
+        if payload.full_access and (agent not in agent_catalog.FULL_ACCESS_FLAGS or
+                (node is not None and agent not in (catalog.get("launch_permissions") or []))):
+            raise HTTPException(422, "该主机不支持此工具的完整授权，请更新主机或取消 YOLO")
         return agent, (str(bot.get("name") or "") if payload.bot_id else payload.bot_name)
 
     def room_profile(target):
@@ -14541,12 +14602,13 @@ def create_app(
             raise HTTPException(409, "无法核对 Bot 身份，不能将私聊直接加入聊天室")
         return binding.get("machine") or "localhost", token.split("/")[0]
 
-    async def room_bot_from_pane(room_id, target, role=None):
+    async def room_bot_from_pane(room_id, target, role=None, *, full_access=False, child_once=False):
         host, bot_id = room_profile(target)
         return await room_create_harness(room_id, {
             "host": host, "bot_id": bot_id, "role": role,
+            "full_access": full_access, "child_once": child_once,
             "idempotency_key": "join-" + hashlib.sha256(
-                f"{host}:{target['binding']['bot_chat']}".encode()).hexdigest()[:32]})
+                f"{host}:{target['binding']['bot_chat']}:{full_access}".encode()).hexdigest()[:32]})
 
     async def room_create_harness(room_id: str, args: dict) -> dict:
         """Human-owner REST create-harness: create via the same
@@ -14587,12 +14649,13 @@ def create_app(
             payload = SessionCreateRequest(
                 host=host, name=name, path=str(args.get("path") or ""),
                 agent=agent, bot_name=bot_name, bot_id=bot_id,
+                full_access=args.get("full_access", False),
                 interface_mode=str(args.get("interface_mode") or ""),
                 idempotency_key=str(args.get("idempotency_key") or ""))
         except ValidationError as exc:
             raise HTTPException(422, str(exc)) from exc
         result = await create_session_idempotent(
-            payload, human_room_id=room_id)
+            payload, human_room_id=room_id, child_once=args.get("child_once", False))
         panes = result.get("panes") or []
         if not panes:
             raise HTTPException(503, "harness session created but no pane was reported")
@@ -14838,6 +14901,8 @@ def create_app(
         provider/conversation) all defer or fail explicitly -- the
         paste only happens into a verified idle harness conversation."""
         ref, kind = member["member_ref"], member["kind"]
+        if ref in restarting_panes:
+            raise room_mod.DeliveryDefer(5.0, "harness restart in progress")
         if kind in room_mod.DEFERRED_KINDS or chat_ref(ref) \
                 or bot_mailbox.name_of(ref):
             raise room_mod.DeliveryFailed(room_mod.DEFERRED_DETAIL)
@@ -15146,8 +15211,11 @@ def create_app(
         if payload.expected_bot_id is not None and payload.expected_bot_id != (profile[1] if profile else ""):
             raise HTTPException(409, "所选窗格所属 Bot 已变化，请刷新后重试")
         if profile:
-            result = await room_bot_from_pane(room_id, target, payload.role)
+            result = await room_bot_from_pane(
+                room_id, target, payload.role, full_access=payload.full_access, child_once=payload.child_once)
         else:
+            if payload.full_access or payload.child_once:
+                raise HTTPException(422, "加入已有窗格不会更改启动权限，请使用重启续聊")
             result = await room_op(room_store.add_member, room_id,
                                    dict(room_mod.HUMAN), target, state="joined",
                                    role=payload.role)
