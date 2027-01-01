@@ -3974,7 +3974,7 @@ struct RoomCreateHarnessView: View {
             guard generation == agentsGeneration,
                   requested == hostId, scope == scopeKey
             else { return }
-            error = "无法加载该主机的 harness 列表："
+            self.error = "无法加载该主机的 harness 列表："
                 + error.localizedDescription
         }
     }
