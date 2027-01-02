@@ -285,6 +285,10 @@ async def run(binary, *launch_args, owner=None, child_env=None):
             owner.append("user", text)
         turn = asyncio.create_task(prompt(text))
 
+    def owner_busy():
+        return (not owner.session or bool(owner.pending) or turn is not None and not turn.done()
+                or bool(readline.get_line_buffer()) or not lines.empty() or typing.is_set())
+
     async def serve(reader,writer):
         nonlocal switching_until
         try:
@@ -293,8 +297,7 @@ async def run(binary, *launch_args, owner=None, child_env=None):
             if msg.get("pane") == pane and foreground_owner(pid,os.getpid()):
                 action = msg.get("action")
                 if action == {"mode_status":True} or isinstance(action, dict) and "reserve_switch" in action:
-                    busy = (not owner.session or bool(owner.pending) or turn is not None and not turn.done()
-                            or bool(readline.get_line_buffer()) or not lines.empty() or typing.is_set())
+                    busy = owner_busy()
                     result = {"session":owner.session, "status":"busy" if busy else "idle", "completed":completed_at}
                     if "reserve_switch" in action:
                         if action["reserve_switch"] != owner.session:
@@ -321,7 +324,12 @@ async def run(binary, *launch_args, owner=None, child_env=None):
                     result = {"status":"cancelled"}
                 elif isinstance(action,dict) and "prompt" in action:
                     text = string(action["prompt"],100000)
-                    if text.strip() == "/model":
+                    if "room_session" in action and (owner.provider != "agy" or not owner.session
+                                                     or action["room_session"] != owner.session):
+                        result = {"status": "stale"}
+                    elif "room_session" in action and owner_busy():
+                        result = {"status": "busy"}
+                    elif text.strip() == "/model":
                         result = {"status":"unsupported","detail":"此 ACP 会话使用 "+owner.label+" 配置的模型。交互式 /model 需要终端模式。"}
                     else:
                         result = start_prompt(text, action.get("source") or "web",

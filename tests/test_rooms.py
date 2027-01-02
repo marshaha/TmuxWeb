@@ -2107,6 +2107,74 @@ class Room413AppTests(unittest.TestCase):
         self.wait_delivery(rid, "%5", {"submitted"})
         self.assertEqual(len(self.tmux.sent), 1)
 
+    def test_aged_native_agy_room_requires_lock_grant_and_empty_composer(self):
+        from tmuxweb import agy_room
+        self.tmux.panes[1].update(command="zsh", provider="")
+        self.tmux.cursor_frame = lambda pid: agy_frame()
+        with mock.patch.object(agy_room, "native_session", return_value="agy-conversation") as locked, \
+                mock.patch.object(agy_room, "send", return_value=True) as submit:
+            rid = self.make_room(members=["%5"])
+            member = self.app.state.rooms.find_member(rid, "%5")
+            self.assertEqual(member["binding"]["provider"], "agy")
+            self.assertEqual(member["binding"]["conversation_id"], "agy-conversation")
+            path = f"/api/rooms/{rid}"
+            msg = self.client.post(path+"/messages", json={
+                "text": "room question", "mentions": ["%5"]}).json()["message"]
+            url = path+f"/deliveries/{msg['seq']}/%255/resolve"
+            row = self.wait_delivery(rid, "%5", {"pending"})
+            self.assertIn("read grant", row["error"])
+            submit.assert_not_called()
+            self.issue(rid, "%5")
+            self.assertEqual(self.client.post(url, json={"action":"recheck"}).status_code, 200)
+            self.wait_delivery(rid, "%5", {"submitted"})
+            def questions():
+                return [c for c in submit.call_args_list if f"seq={msg['seq']} " in c.args[4]]
+            self.assertEqual(len(questions()), 1)
+            self.assertEqual(submit.call_args.args[1:4], ("%5", "222", "agy-conversation"))
+            self.assertNotIn("room question", submit.call_args.args[4])
+            locked.return_value = "different"
+            self.client.post(path+"/messages", json={"text": "blocked", "mentions":["%5"]})
+            row = self.wait_delivery(rid, "%5", {"failed"})
+            self.assertIn("conversation changed", row["error"])
+            self.assertEqual(len(questions()), 1)
+            self.assertFalse(self.tmux.sent)
+
+    def test_agy_acp_room_uses_bound_idle_owner_even_without_tui_prompt(self):
+        self.tmux.panes[1].update(command="python3", provider="agy")
+        self.tmux.capture = lambda *a, **kw: "prior response without a terminal prompt"
+        writes = []
+        def ipc(pid, pane, action=None, provider="kimi"):
+            if provider == "agy" and action and "mode_status" in action:
+                return {"session":"acp1","status":"idle"}
+            if action and "prompt" in action:
+                writes.append(action)
+                return {"status":"submitted"}
+            return {"status":"closed"}
+        with mock.patch("chat_ipc.available", side_effect=lambda p,k="kimi": k=="agy" and p=="222"), \
+                mock.patch("chat_ipc.query", side_effect=ipc):
+            rid = self.make_room(members=["%5"])
+            self.issue(rid, "%5")
+            msg = self.client.post(f"/api/rooms/{rid}/messages", json={
+                "text":"hello","mentions":["%5"]}).json()["message"]
+            self.wait_delivery(rid, "%5", {"submitted"})
+            self.assertEqual([w["room_session"] for w in writes if f"seq={msg['seq']} " in w["prompt"]], ["acp1"])
+            self.assertIn("room_read", writes[0]["prompt"])
+            self.assertFalse(self.tmux.sent)
+
+    def test_room_new_agy_prefers_structured_only_when_unspecified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rid = self.make_room(members=[], settings={"harness_limits":{
+                "workspaces":[directory],"agents":["agy"],"max_creations":3}})
+            installed = [{"name":"agy","label":"Antigravity","path":"/bin/agy"}]
+            with mock.patch.object(tmux_web.agent_catalog, "probe_local", return_value=installed):
+                for mode in ("", "native"):
+                    response = self.client.post(f"/api/rooms/{rid}/create-harness", json={
+                        "agent":"agy", "path":directory, "interface_mode":mode,
+                        "idempotency_key":"new-agy-"+(mode or "default")})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    command = self.tmux.created_commands[-1][1]
+                    self.assertEqual(tmux_web.agy_acp.__file__ in command, not mode)
+
     def test_unbound_harness_without_native_session_never_pastes(self):
         self.tmux.transcript = lambda *a, **kw: {"messages": []}
         rid = self.make_room(members=["%5"])
@@ -2324,3 +2392,57 @@ class Room413AppTests(unittest.TestCase):
             self.assertNotIn("Authorization", captured["headers"])
             with self.assertRaises(relay_client.RelayError):
                 relay_client.request("/api/panes")
+
+def agy_frame(draft="", mode=0):
+    meta = f"%5 222 80 6 {2+len(draft)} 2 1 {mode} zsh 111"
+    return "\n".join([meta, "Hello!", "─"*80, ("> "+draft).rstrip(), "─"*80,
+                     "? for shortcuts       auto · Gemini", "", meta, ""])
+
+
+class NativeAgyRoomTests(unittest.TestCase):
+    def test_wrapped_agy_requires_exclusive_foreground_presence(self):
+        from tmuxweb import agy_room
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shell, child, presence = root/"222", root/"333", root/"presence"
+            session = "11111111-1111-1111-1111-111111111111"
+            for folder in (shell/"task/222", child/"fd", child/"fdinfo", presence):
+                folder.mkdir(parents=True)
+            (shell/"task/222/children").write_text("333 ")
+            (shell/"exe").symlink_to("/bin/zsh")
+            (child/"exe").symlink_to("/bin/agy.123.old")
+            (shell/"stat").write_text("222 (zsh) S 1 222 222 100 222"+" 0"*16)
+            (child/"stat").write_text("333 (agy) S 222 222 222 100 222"+" 0"*16)
+            lock = presence/(session+".lock")
+            lock.touch()
+            (child/"fd/4").symlink_to(lock)
+            def probe():
+                return agy_room.native_session("222", proc_root=root, presence=presence)
+            info = child/"fdinfo/4"
+            info.write_text("")
+            self.assertEqual(probe(), "")
+            info.write_text(f"lock: 1: FLOCK ADVISORY WRITE 333 fc:00:{lock.stat().st_ino} 0 EOF")
+            self.assertEqual(probe(), session)
+            (child/"stat").write_text("333 (agy) S 222 333 222 100 222"+" 0"*16)
+            self.assertEqual(probe(), "")
+
+    def test_native_guard_and_single_submission(self):
+        from tmuxweb import agy_room
+        self.assertTrue(agy_room.empty_composer(agy_frame(), "%5", "222"))
+        for frame in [agy_frame("draft"), agy_frame(mode=1), agy_frame(mode=2),
+                      agy_frame().replace("shortcuts","permission"), agy_frame().replace("222","333"),
+                      agy_frame().replace("Hello!", "Esc to interrupt"), ">"]:
+            self.assertFalse(agy_room.empty_composer(frame, "%5", "222"))
+        fake = mock.Mock()
+        fake.pane_pid.return_value = "222"
+        text = "[TMUXWEB_ROOM room=test] wake"
+        fake.cursor_frame.side_effect = [agy_frame(), agy_frame(text), agy_frame()]
+        with mock.patch.object(agy_room, "native_session", return_value="id"):
+            self.assertTrue(agy_room.send(fake, "%5", "222", "id", text))
+        keys = [c.args for c in fake._run.call_args_list if c.args[0]=="send-keys"]
+        self.assertEqual(keys, [("send-keys","-t","%5","C-m")])
+        fake.reset_mock()
+        fake.cursor_frame.side_effect = [agy_frame(), agy_frame(text)]
+        with mock.patch.object(agy_room, "native_session", side_effect=["id", "changed"]):
+            self.assertFalse(agy_room.send(fake, "%5", "222", "id", text))
+        self.assertFalse(any(c.args[0]=="send-keys" for c in fake._run.call_args_list))

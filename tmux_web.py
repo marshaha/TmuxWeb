@@ -37,6 +37,7 @@ import claude_chat
 import codex_shared
 import kimi_acp
 import agy_acp
+from tmuxweb import agy_room
 from tmuxweb import kimi_presence
 from tmuxweb import bot_home, bot_workspace, share_console, shell_prompt
 from tmuxweb import agent_calls, relay_jobs, pane_aliases
@@ -14138,6 +14139,11 @@ def create_app(
         number = home.ensure_numbers([ref]).get(ref)
         handle = f"#{number}" if number else ref
         provider = pane_provider(pane) or pane.get("command") or "pane"
+        native_agy = ""
+        if transport is tmux and provider in room_mod.SHELL_PROVIDERS | {"agy"} and not chat_ipc.available(pane.get("pane_pid"), "agy"):
+            native_agy = agy_room.native_session(pane.get("pane_pid"))
+            if native_agy:
+                provider = "agy"
         try:
             machine = split_pane_ref(ref)[0]
         except ValueError:
@@ -14150,7 +14156,13 @@ def create_app(
                    "path": pane.get("path") or ""}
         if pane.get("bot_chat"):
             binding["bot_chat"] = str(pane["bot_chat"])
-        if with_conversation and not (skip_bot_history and binding.get("bot_chat")):
+        if native_agy:
+            binding["conversation_id"] = native_agy
+        elif provider == "agy" and transport is tmux and chat_ipc.available(pane.get("pane_pid"), "agy"):
+            current = chat_ipc.query(pane["pane_pid"], actual, {"mode_status": True}, "agy")
+            if current.get("session"):
+                binding["conversation_id"] = current["session"]
+        elif with_conversation and not (skip_bot_history and binding.get("bot_chat")):
             try:
                 data = transport.transcript(actual, 1, pane=pane)
                 conversation = str(data.get("session_id") or "")
@@ -14206,7 +14218,7 @@ def create_app(
             raise HTTPException(
                 403, "room grant's pane is no longer live; the owner must "
                      "re-invite and re-issue the grant") from exc
-        if grant.get("managed"):
+        if grant.get("managed") or bound.get("provider") == "agy":
             await room_op(room_store.verify_live, bound, live["binding"])
         for key in ("pane_pid", "session", "bot_chat", "machine",
                     "conversation_id"):
@@ -14437,6 +14449,17 @@ def create_app(
                         "idempotency_key": key}
             payload = payload.model_copy(
                 update={"name": reservation["name"] or payload.name})
+            # A room needs a stable session ID and verifiable readiness.
+            # Do not change ordinary launches, explicit modes or the request fingerprint.
+            if (scoped and agent == "agy" and payload.host == "localhost"
+                    and sys.platform.startswith("linux") and not payload.interface_mode
+                    and not payload.agent_args):
+                try:
+                    explicit = json.loads(home.get_prefs().get("interface_defaults") or "{}")
+                except (TypeError, ValueError):
+                    explicit = {}
+                if not isinstance(explicit, dict) or explicit.get("agy") != "native":
+                    payload = payload.model_copy(update={"interface_mode": "structured"})
             try:
                 result = await create_session_impl(
                     payload, window_anchor, bot_instance=bot_instance)
@@ -14669,7 +14692,7 @@ def create_app(
         try:
             descriptor = await room_descriptor(pane["id"],
                                                with_conversation=True)
-            if profile:
+            if profile or (agent == "agy" and host == "localhost"):
                 # A new tmux window can briefly report its startup shell.
                 # Do not install a grant or bind that shell as the Bot.
                 for delay in ((0.15, 0.35, 0.7, 1.2) if host == "localhost" else ()):
@@ -14677,6 +14700,7 @@ def create_app(
                         break
                     await asyncio.sleep(delay)
                     descriptor = await room_descriptor(pane["id"], with_conversation=True)
+            if profile:
                 binding = descriptor["binding"]
                 if binding.get("provider") in room_mod.SHELL_PROVIDERS:
                     raise HTTPException(409, "独立 Chat 正在启动，请稍后重新添加同一 Bot")
@@ -14693,6 +14717,7 @@ def create_app(
             if descriptor["binding"].get("provider") in room_mod.SHELL_PROVIDERS \
                     and agent:
                 descriptor["binding"]["provider"] = agent
+                descriptor["display_name"] = f"{descriptor['binding']['handle']} {agent}"
         except HTTPException:
             if profile:
                 raise
@@ -14949,6 +14974,16 @@ def create_app(
                 f"({bound_machine} -> {live_machine})")
         provider = pane_provider(pane)
         bound_provider = str(binding.get("provider") or "")
+        native_agy = ""
+        agy_owner = False
+        if bound_provider == "agy" and transport is tmux and live_pid and bound_pid:
+            agy_owner = chat_ipc.available(live_pid, "agy")
+            if not agy_owner and provider in room_mod.SHELL_PROVIDERS | {"agy"}:
+                native_agy = await asyncio.to_thread(agy_room.native_session, live_pid)
+                if native_agy:
+                    provider = "agy"
+                elif provider == "agy":
+                    raise room_mod.DeliveryDefer(5.0, "Antigravity session unavailable")
         if provider in room_mod.SHELL_PROVIDERS:
             # Never paste into a shell.  A just-created harness may not
             # be recognized yet: defer inside the ready grace, then fail
@@ -14975,8 +15010,17 @@ def create_app(
         setup = len(messages) == 1 and messages[0].get("setup")
         first_turn = False
         try:
-            transcript = await read_pane_transcript(
-                ref, pane, 1, True, target=(transport, actual))
+            if native_agy:
+                transcript = {"provider": "agy", "session_id": native_agy}
+            elif agy_owner:
+                # The ACP terminal is a mirror. Its last line may be output,
+                # while the actual owner knows about drafts, pending forms and busy turns.
+                status = await asyncio.to_thread(chat_ipc.query, live_pid, actual, {"mode_status": True}, "agy")
+                transcript = {"provider": "agy", "session_id": status.get("session"),
+                              "waiting": status.get("status") != "idle"}
+            else:
+                transcript = await read_pane_transcript(
+                    ref, pane, 1, True, target=(transport, actual))
         except Exception as exc:
             # Both local TmuxError and SSH RuntimeError use the exact empty
             # session sentinel. Distinguish first-run setup from binding drift.
@@ -15023,12 +15067,20 @@ def create_app(
         # Readiness: an unavailable or ambiguous screen defers.  The
         # old best-effort "" screen classified unknown and still sent.
         try:
-            screen = await asyncio.to_thread(transport.capture, actual, 60)
+            if native_agy:
+                screen = await asyncio.to_thread(transport.cursor_frame, actual)
+            elif not agy_owner:
+                screen = await asyncio.to_thread(transport.capture, actual, 60)
         except Exception as exc:  # noqa: BLE001 - readiness unknown
             raise room_mod.DeliveryDefer(
                 5.0, f"pane capture unavailable ({type(exc).__name__}); "
                      "not injecting blind") from exc
-        state = relay.classify(screen)
+        if native_agy:
+            if not agy_room.empty_composer(screen, actual, live_pid):
+                raise room_mod.DeliveryDefer(5.0, "waiting for an empty Antigravity input")
+            state = "idle"
+        else:
+            state = "idle" if agy_owner else relay.classify(screen)
         if state == "busy":
             raise room_mod.DeliveryDefer(5.0, "pane is busy")
         if state == "unknown" and provider == "codex" and live_pid and "› Ask Codex to do anything" in screen:
@@ -15075,8 +15127,23 @@ def create_app(
             text += room_access.hint(managed, [m["seq"] for m in messages],
                                      member.get("state") == "invited", direct=bool(direct))
         try:
-            sent = await asyncio.to_thread(transport.send, actual, text, True,
-                                           pane=pane)
+            if native_agy:
+                sent = await asyncio.to_thread(agy_room.send, transport, actual, live_pid, native_agy, text)
+            elif agy_owner:
+                status = await asyncio.to_thread(chat_ipc.query, live_pid, actual, {"mode_status": True}, "agy")
+                if status.get("status") != "idle" or status.get("session") != live_conversation:
+                    raise room_mod.DeliveryDefer(5.0, "Antigravity owner no longer idle")
+                else:
+                    result = await asyncio.to_thread(chat_ipc.query, live_pid, actual, {
+                        "prompt": text, "source": "room", "client_id": claim_id,
+                        "room_session": live_conversation}, "agy")
+                    if result.get("status") in ("busy", "stale", "absent"):
+                        raise room_mod.DeliveryDefer(5.0, "Antigravity owner not ready")
+                    sent = result.get("status") in ("submitted", "queued", "duplicate")
+            else:
+                sent = await asyncio.to_thread(transport.send, actual, text, True, pane=pane)
+        except room_mod.DeliveryDefer:
+            raise
         except HTTPException as exc:
             reason = f"Bot submission HTTP {exc.status_code}" if direct else str(exc.detail)
             if exc.status_code == 409:

@@ -83,11 +83,14 @@ class ProjectionTests(unittest.IsolatedAsyncioTestCase):
                 until(lambda:query({"binding":True}).get("session"))
                 self.assertFalse(chat_ipc.available(pid,"kimi"))
                 self.assertEqual(chat_ipc.query(pid,"%999",None,"agy")["status"], "closed")
+                session = query({"mode_status": True})["session"]
+                self.assertEqual(query({"room_session": "wrong", "prompt": "blocked"})["status"], "stale")
                 backend = tmux_web.TmuxBackend()
                 info = dict(id=pane, pane_pid=pid,provider="agy")
                 self.assertTrue(backend.send(pane,"hello\nworld",pane=info))
                 form = until(lambda:query().get("form"))
                 self.assertEqual(form["provider"],"Antigravity")
+                self.assertEqual(query({"room_session": session, "prompt": "blocked"})["status"], "busy")
                 action = {"revision":form["revision"],"answers":{"permission":{"indices":[1]}}}
                 self.assertEqual(query(dict(action,revision="stale"))["status"],"closed")
                 for _ in range(2):

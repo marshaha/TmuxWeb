@@ -2121,12 +2121,13 @@ class RoomStore:
             bot = binding.get("bot_chat")
             direct = None
             setup = len(messages) == 1 and messages[0].get("setup")
-            if live is not None and (setup or bot or live.get("bot_chat")):
+            agy = binding.get("provider") == "agy"
+            if live is not None and (setup or bot or live.get("bot_chat") or agy):
                 try:
                     self.verify_live(binding, live)
                 except RoomError as exc:
                     raise DeliveryFailed("Bot identity changed before submission") from exc
-                if not setup and (not bot or not live.get("conversation_id")):
+                if not setup and (not (bot or agy) or not live.get("conversation_id")):
                     raise DeliveryDefer(5.0, "waiting for verified Bot conversation")
                 verified = []
                 for grant in readers:
@@ -2136,7 +2137,7 @@ class RoomStore:
                         continue
                     verified.append(grant)
                 readers = verified
-            if not readers and (bot or setup):
+            if not readers and (bot or setup or agy):
                 raise DeliveryDefer(10.0, "waiting for room read grant")
             if room["agent_paused"] and any(m["kind"] == "agent" for m in messages):
                 raise DeliveryDefer(5.0, "agent delivery paused")
