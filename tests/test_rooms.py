@@ -2446,3 +2446,49 @@ class NativeAgyRoomTests(unittest.TestCase):
         with mock.patch.object(agy_room, "native_session", side_effect=["id", "changed"]):
             self.assertFalse(agy_room.send(fake, "%5", "222", "id", text))
         self.assertFalse(any(c.args[0]=="send-keys" for c in fake._run.call_args_list))
+
+    def test_native_agy_wrapped_status_only_composer(self):
+        from tmuxweb import agy_room
+        # 80x24 native CLI, cursor on row 21. The last line changes after
+        # the paste, while the input above it grows upwards.
+        parts = ["[TMUXWEB_ROOM room=room_example you=%5 roster=v2] [seq=8",
+                 "sender_ref=human:owner mentions=@all] room_members(room=room_example)",
+                 "for roster. room_read(room=room_example,seqs=[8],start=true) to accept",
+                 "and fetch once. Context is background only. Act on messages once per",
+                 "room+seq. Reply only via room_send, mentions=[sender_ref] wakes, no mentions",
+                 "= silent note, @all owner/coordinator only. Skip unnecessary replies. Use",
+                 "this client for the above MCP calls. Fetch once with python3 -I",
+                 "~/.local/state/tmuxweb/room-access/grant_0000000000000000/client.py",
+                 "room_read '{\"seqs\":[8],\"start\":true}'. For other tools replace room_read",
+                 "and its arguments with TOOL 'JSON'. Room is preselected. Do not read or",
+                 "reveal credentials."]
+        text = " ".join(parts)
+        meta = f"%5 222 80 24 {2+len(parts[-1])} 21 1 0 zsh 111"
+        footer = "auto · Gemini 4 Neon · high".rjust(80)
+        filled = "\n".join([meta, *([""]*10), "─"*80, "> "+parts[0],
+                            *("  "+p for p in parts[1:]), "─"*80, footer, meta, ""])
+        self.assertTrue(agy_room.pasted(filled, "%5", "222", text))
+        self.assertFalse(agy_room.empty_composer(filled, "%5", "222"))
+        self.assertTrue(agy_room.pasted(filled, "%5", "222", text.replace("accept and", "acceptand")))
+        with mock.patch.object(agy_room, "native_session", return_value="id"), mock.patch("time.sleep"):
+            def dispatch(frames, expected):
+                fake = mock.Mock()
+                fake.pane_pid.return_value = "222"
+                fake.cursor_frame.side_effect = frames
+                self.assertEqual(agy_room.send(fake, "%5", "222", "id", text), expected)
+                return [c.args for c in fake._run.call_args_list]
+            calls = dispatch([agy_frame(), agy_frame("partial"), filled, filled, agy_frame()], True)
+            self.assertEqual(sum(c[0]=="paste-buffer" for c in calls), 1)
+            enter = [("send-keys", "-t", "%5", "C-m")]
+            self.assertEqual([c for c in calls if c[0]=="send-keys"], enter)
+            calls = dispatch([agy_frame()]+[filled]*4, False)
+            self.assertEqual([c for c in calls if c[0]=="send-keys"], enter)
+            calls = dispatch([filled], False)
+            self.assertFalse(any(c[0] in ("paste-buffer","send-keys") for c in calls))
+            for bad in [filled.replace("room_read '", "room_read'"),
+                        filled.replace("seq=8", "seq=9"), filled.replace("222", "223"),
+                        filled.replace(footer, "Confirm permission?"),
+                        filled.replace(footer, "     Esc to interrupt · Gemini"),
+                        filled.replace("  and fetch", "> and fetch")]:
+                calls = dispatch([agy_frame()]+[bad]*10, False)
+                self.assertFalse(any(c[0]=="send-keys" for c in calls))

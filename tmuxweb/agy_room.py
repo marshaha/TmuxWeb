@@ -116,14 +116,21 @@ def send(transport, pane, pid, session, text):
         time.sleep(.1)
         frame = transport.cursor_frame(pane)
         if pasted(frame, pane, pid, text):
-            if not same():
+            if not same() or relay.classify(frame.splitlines()[-2]) == "busy":
                 return False
             transport._run("send-keys", "-t", pane, "C-m")
-            time.sleep(.35)
-            after = transport.cursor_frame(pane)
-            return same() and (empty_composer(after, pane, pid) or (
-                bool(_frame(after, pane, pid)) and relay.classify(after) == "busy"
-                and not pasted(after, pane, pid, text)))
+            # Slow redraws may still show the paste after Enter. Observe
+            # without sending more keys, even if the outcome stays unclear.
+            for delay in (.35, .2, .3):
+                time.sleep(delay)
+                after = transport.cursor_frame(pane)
+                if not same():
+                    return False
+                if empty_composer(after, pane, pid) or (
+                        _frame(after, pane, pid) and relay.classify(after) == "busy"
+                        and not pasted(after, pane, pid, text)):
+                    return True
+            return False
     return False
 
 
@@ -132,9 +139,27 @@ def pasted(frame, pane, pid, text):
     if not data:
         return False
     width, y, _, rows = data
-    if rows[y+1] != "─"*width or not rows[y+2].startswith("? for shortcuts"):
+    # Agy 1.6 hides the shortcut hint once input is present. The right
+    # aligned mode/model status stays below the bottom separator.
+    footer = rows[y+2]
+    if (rows[y+1] != "─"*width or any(rows[y+3:])
+            or not (footer.startswith("? for shortcuts")
+                    or re.fullmatch(r" +\S.* · \S.*", footer))):
         return False
     start = next((i for i in range(y-1, -1, -1) if rows[i] == "─"*width), None)
     if start is None or not rows[start+1].startswith("> "):
         return False
-    return "".join("".join(rows[start+1:y+1])[1:].split()) == "".join(text.split())
+    # Match the actual text, allowing whitespace to vanish only at physical
+    # wraps. A long path can wrap mid-word without a separator.
+    offset = 0
+    for i in range(start+1, y+1):
+        line = rows[i]
+        if i > start+1 and not line.startswith("  "):
+            return False
+        part = line[2:]
+        if not part or not text.startswith(part, offset):
+            return False
+        offset += len(part)
+        while offset < len(text) and text[offset].isspace():
+            offset += 1
+    return offset == len(text)
