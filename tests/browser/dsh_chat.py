@@ -130,7 +130,7 @@ def main():
             writes, invalid, errors = [], [], []
             page.on("pageerror", lambda e: errors.append(str(e)))
             chats = [dict(id="dsh:"+key, session="dsh", provider="dsh", command="dsh", target="Robo",
-                          title=title, path="", workspace="jailbreak",workspace_id="work1",capabilities={"terminal":False}) for key,title in
+                          title=title, path="", workspace="jailbreak",workspace_id="work1",capabilities={"terminal":False,"transcript":True,"attachments":True}) for key,title in
                      (("s1","设计说明"),("s2","第二个会话 "+"Long Title "*24))]
             previews = []
             uploads = []
@@ -145,7 +145,7 @@ def main():
                     return r.fulfill(body=res.content, status=res.status_code, content_type=res.headers["content-type"])
                 if path == "/api/hosts":
                     return r.fulfill(json={"hosts":[{"id":"localhost","name":"Robo","kind":"local",
-                        "panes":[dict(id="%1",session="real",window=1,command="codex",provider="codex",title="Codex",path="/tmp")],
+                        "panes":[dict(id="%1",session="real",window=1,command="codex",provider="codex",title="Codex",path="/tmp",capabilities={"terminal":True,"transcript":True})],
                         "chat_sessions":chats,"dsh_drafts":["dsh:draft"]}]})
                 if "/deliveries/" in path:
                     previews.append(path)
@@ -301,13 +301,18 @@ def main():
             if width==390: page.locator("#send").tap()
             else: draft.press("Enter")
             expect(page.locator("#send-state")).to_contain_text("尚未确认")
-            page.locator("#send").click()
-            expect(page.locator("#send-state")).to_contain_text("已接收")
+            # The draft is now an optimistic bubble. Retry that same attempt.
+            page.locator(".message-delivery.failed [data-resend]").click()
+            expect(page.locator("#send-state")).to_contain_text("已发送")
             expect(draft).to_have_value("")
             assert len(writes)==2 and writes[0]==writes[1]
+            if width == 390: page.locator("#composer-plus").click()
             expect(page.locator("#attach")).to_be_visible()
-            page.locator("#upload-input").set_input_files({"name":"报告.bin","mimeType":"application/octet-stream","buffer":b"abc"})
+            with page.expect_file_chooser() as picker:
+                page.locator("#attach").click()
+            picker.value.set_files({"name":"报告.bin","mimeType":"application/octet-stream","buffer":b"abc"})
             expect(page.locator("#uploads")).to_contain_text("报告.bin")
+            expect(page.locator("#send")).to_have_attribute("data-mode","send")
             expect(page.locator("#send")).to_be_enabled()
             page.locator("#send").click()
             expect(page.locator("#uploads")).to_be_hidden()

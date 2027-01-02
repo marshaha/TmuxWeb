@@ -97,6 +97,7 @@ def manual_inspection(page):
     expect(button).to_be_hidden()
     expect(page.locator("#prompt-card")).to_be_hidden()
     expect(placement).to_have_value("inline")
+    if page.viewport_size["width"] == 390: page.locator("#composer-plus").click()
     page.locator("#model-toggle").click()
     page.get_by_role("button", name="打开原生模型菜单").click()
     expect(page.locator("#chat-reply-panel iframe")).to_be_visible()
@@ -136,17 +137,59 @@ def composer(page, width):
     toast.get_by_role("button", name="稍后").click()
     expect(toast).to_be_hidden()
     model = page.locator("#model-toggle")
+    plus = page.locator("#composer-plus")
+    if width == 390:
+        expect(model).to_be_hidden()
+        expect(page.locator("#attach")).to_be_hidden()
+        assert plus.bounding_box()["width"] == plus.bounding_box()["height"] == 44
+        page.locator("#input").fill("keep my draft")
+        plus.tap()
+        expect(plus).to_have_attribute("aria-expanded","true")
+        expect(page.locator("#attach")).to_be_visible()
+        page.locator("#input").tap()
+        expect(plus).to_have_attribute("aria-expanded","false")
+        plus.press("ArrowDown")
+        expect(page.locator("#attach")).to_be_focused()
+        page.keyboard.press("End")
+        expect(model).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(plus).to_be_focused()
+        expect(model).to_be_hidden()
+        plus.tap()
+        page.set_viewport_size({"width":844,"height":390})
+        expect(plus).to_be_hidden()
+        expect(model).to_be_visible()
+        page.set_viewport_size({"width":390,"height":844})
+        expect(model).to_be_hidden()
+        expect(page.locator("#input")).to_have_value("keep my draft")
+        page.locator("#input").fill("")
+        plus.tap()
+    else:
+        expect(plus).to_be_hidden()
     model.click()
     expect(model).to_contain_text(MODEL)
     first_menu = page.locator("#model-menu").bounding_box()
     assert first_menu["x"] >= 0 and first_menu["x"] + first_menu["width"] <= width
     page.locator("#model-filter").press("Escape")
-    assert model.bounding_box()["height"] <= (44 if width == 390 else 36)
+    if width == 390:
+        expect(plus).to_be_focused()
+        plus.tap()
+        assert page.locator("#composer-tools").evaluate("""e=>{
+          const r=e.getBoundingClientRect();
+          return r.x>=0 && r.right<=innerWidth && r.y>0 && e.scrollWidth<=e.clientWidth+1 &&
+            r.bottom<=document.querySelector('.composer-card').getBoundingClientRect().top;
+        }""")
+    else:
+        assert model.bounding_box()["height"] <= 36
     bar = page.locator(".cf-bar").bounding_box()
     expect(page.locator("#live-tail-head #inspect-interaction")).to_be_hidden()
     for selector in ("#attach", "#model-toggle"):
         ctl = page.locator(selector)
         box = ctl.bounding_box()
+        if width == 390:
+            assert box["height"]>=44 and box["x"]>=0 and box["x"]+box["width"]<=width
+            assert ctl.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            continue
         assert box["x"] >= bar["x"] - 1 and box["x"] + box["width"] <= bar["x"] + bar["width"] + 1, selector
         assert abs(box["y"] + box["height"]/2 - bar["y"] - bar["height"]/2) <= 2, selector
         assert ctl.evaluate("el => el.scrollWidth <= el.clientWidth + 1"), selector
@@ -157,6 +200,7 @@ def composer(page, width):
     box = menu.bounding_box()
     assert box["x"] >= 0 and box["x"] + box["width"] <= width
     page.locator("#model-filter").press("Escape")
+    if width == 390: page.locator("#composer-plus").click()
     with page.expect_file_chooser():
         page.get_by_role("button", name="添加附件", exact=True).click()
     field = page.locator("#input")
@@ -167,7 +211,7 @@ def composer(page, width):
           const r=b.getBoundingClientRect();
           return [r.left-5,r.right+5].every(x=>document.elementFromPoint(x,r.y+r.height/2)===b);
         }""")
-    assert field.bounding_box()["width"] >= 130, (width,field.bounding_box())
+    assert field.bounding_box()["width"] >= (260 if width==390 else 130), (width,field.bounding_box())
     assert field.evaluate("el=>el.rows===1 && el.scrollHeight<=el.clientHeight+1")
     field.fill("line one\nline two\nline three\nline four\nline five")
     assert compact["height"] < page.locator(".composer-card").bounding_box()["height"] <= 94

@@ -428,7 +428,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
           harnessEndpoint(pane)+'/uploads/'+item.token+'?'+new URLSearchParams({name:item.name,offset,total})};
       }:null,
       onError:message=>showError(message),
-      onBusy:busy=>{if(harnessPane(state.selected)){syncSendButton();return;}const send=$('send');if(send)send.disabled=!state.selected||busy;},
+      onBusy:busy=>{
+        if(!harnessPane(state.selected))$('send').disabled=!state.selected||busy;
+        syncSendButton();
+      },
     });
   }
   function attachmentsPrompt(){return composerFiles?composerFiles.prompt():'';}
@@ -3794,6 +3797,45 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(interfaceSwitch===sw&&$('interface-mode-dialog').open)renderInterfaceSwitch();
     }
   }
+  // Reuse the live actions so file selection keeps its user gesture and
+  // permission changes take effect even while the panel is open.
+  const composerPlus=$('composer-plus'),composerTools=$('composer-tools');
+  function toolsOpen(){return composerPlus.getAttribute('aria-expanded')==='true';}
+  function closeComposerTools(restore=false){
+    if(!toolsOpen())return;
+    composerPlus.setAttribute('aria-expanded','false');
+    if(restore)composerPlus.focus({preventScroll:true});
+  }
+  function toolButtons(){
+    return [...composerTools.querySelectorAll('button:not(:disabled)')].filter(b=>b.getClientRects().length);
+  }
+  composerPlus.onclick=e=>{
+    if(toolsOpen()){closeComposerTools(true);return;}
+    if(!$('model-menu').hidden)openModelMenu(false);
+    composerPlus.setAttribute('aria-expanded','true');
+    if(!e.detail)toolButtons()[0]?.focus({preventScroll:true});
+  };
+  composerPlus.parentElement.addEventListener('keydown',e=>{
+    if(!toolsOpen() && e.target!==composerPlus)return;
+    if(e.key==='Escape'){e.preventDefault();closeComposerTools(true);return;}
+    if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key))return;
+    e.preventDefault();
+    if(!toolsOpen())composerPlus.click();
+    const buttons=toolButtons(),i=buttons.indexOf(e.target),n=buttons.length;
+    const index=e.key==='Home'?0:e.key==='End'?n-1:e.key==='ArrowDown'?(i+1)%n:i<=0?n-1:i-1;
+    buttons[index]?.focus();
+  });
+  // Close before dispatch so the model picker can measure its own anchor.
+  composerTools.addEventListener('click',e=>{
+    if(e.target.closest('#attach,#tr-chat-options,#model-toggle'))closeComposerTools(true);
+  },true);
+  function dismissComposerTools(e){
+    if(toolsOpen()&&!composerPlus.contains(e.target)&&!composerTools.contains(e.target))closeComposerTools();
+  }
+  document.addEventListener('pointerdown',dismissComposerTools,true);
+  document.addEventListener('focusin',dismissComposerTools,true);
+  matchMedia('(max-width:760px)').addEventListener('change',()=>closeComposerTools());
+
   function openModelMenu(open){
     void showInterfaceMode(open);
     const menu=$('model-menu'),toggle=$('model-toggle');
@@ -4593,7 +4635,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       chip.firstElementChild.textContent = recipient.label;
       chip.setAttribute('aria-label',recipient.label+'，取消委派');
     }
-    const stop=working&&!text&&!recipient&&selectedCaps().interrupt;
+    const stop=working&&!text&&!recipient&&!composerFiles?.count()&&selectedCaps().interrupt;
     if(harnessPane(state.selected))button.disabled=!stop&&((!harnessReady&&!musePane(state.selected))
       ||(!text&&!composerFiles?.count())
       ||!!composerFiles?.blocked()||!!harnessAttempts.get(state.selected)?.busy);
@@ -4961,6 +5003,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if (isMobile()) closeSidebar();
   });
   function selectPane(id,{remember=true,mode,fromTab=false}={}){
+    closeComposerTools();
     window.TmuxPanePreview?.hide();
     manualCopyDialog?.close();
     if (id !== state.selected) {restoreChatNavigation();closeMarkdownViewer(false);}
@@ -6777,6 +6820,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     setInterval(sync,700);
   }
   function applyViewMode(mode){
+    closeComposerTools();
     if(state.mode===mode)return;
     restoreChatNavigation();
     window.TmuxTranslation?.cancelPreview();
@@ -7618,7 +7662,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         ?(sourcePane.path||''):'';
       openSessionDialog(hostId,path);}
   });
-  $('model-toggle').onclick=()=>{if(harnessPane(state.selected)&&!selectedCaps().model_switch)return;const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
+  $('model-toggle').onclick=()=>{if(harnessPane(state.selected)&&!selectedCaps().model_switch)return;const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden){openModelMenu(false);if(composerPlus.offsetWidth)composerPlus.focus({preventScroll:true});}});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
     clearTimeout(state.hiddenTimer);
     if(state.mode!=='terminal' || !state.selected)return;
     if(document.hidden){
@@ -7626,7 +7670,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(document.hidden && state.mode==='terminal')closeConnections(true);
       },15000);
     } else if(!state.termWs)connectTerminal(state.selected,true);
-  });window.addEventListener('beforeunload',closeConnections);document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('sidebar').classList.contains('open'))closeSidebar();else if(fullscreenApp().classList.contains('page-full'))toggleFullscreen();}});send.onclick=()=>{if(state.mode==='chat'&&state.selected&&!taskRecipients.has(state.selected)&&agentWorking()&&!input.value.trim()){stopAgent();return;}sendInput();};input.addEventListener('focus',()=>{setComposing(true);refreshInputComplete(false);});input.addEventListener('blur',()=>setTimeout(()=>setComposing(keyboardWanted()),120));input.oninput=()=>{syncSendButton();sizeChatInput();if(state.selected)state.drafts.set(state.selected,input.value);refreshInputComplete(true);};input.onkeydown=e=>{
+  });window.addEventListener('beforeunload',closeConnections);document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('sidebar').classList.contains('open'))closeSidebar();else if(fullscreenApp().classList.contains('page-full'))toggleFullscreen();}});
+  send.onclick=()=>{
+    // Dispatch the displayed action. A file-only message still has content.
+    if(send.dataset.mode==='stop'){
+      if(agentWorking()&&!input.value.trim()&&!composerFiles?.count())stopAgent();
+      return;
+    }
+    sendInput();
+  };
+  input.addEventListener('focus',()=>{setComposing(true);refreshInputComplete(false);});input.addEventListener('blur',()=>setTimeout(()=>setComposing(keyboardWanted()),120));input.oninput=()=>{syncSendButton();sizeChatInput();if(state.selected)state.drafts.set(state.selected,input.value);refreshInputComplete(true);};input.onkeydown=e=>{
     // 补全弹窗打开时，方向键/Enter/Tab/Esc 归补全；Esc 只关弹窗，不停 agent。
     if(!completeOpen && completeMatch && e.key==='Escape'){e.preventDefault();completeSuppressed=true;closeInputComplete();return;}
     if(e.isComposing || e.keyCode===229)return;

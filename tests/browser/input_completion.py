@@ -25,6 +25,7 @@ def main():
                 manifest.write_text("---\nname: panel-review\ndescription: Review the layout\n---\nprivate body")
             fixture.login()
             panes = [dict(fixture.tmux.panes[0], id=f"%{i}", number=i, provider=providers[(i-1)%4],
+                          capabilities={"model_label":True, "model_switch":True, "transcript":True},
                           title=f"pane-{i}-" + "x" * 90) for i in range(1, 9)]
             panes[1]['title'] = '後臺處理'
             panes[7]['prefix'] = 'robo'
@@ -111,6 +112,7 @@ def main():
                         models = []
                         page.route("**/models", lambda r: models.append(r))
                         toggle = page.locator("#model-toggle")
+                        if width == 390: page.locator("#composer-plus").click()
                         toggle.click()
                         expect(page.locator("#model-groups")).to_contain_text("正在读取模型")
                         page.wait_for_timeout(100)
@@ -119,6 +121,7 @@ def main():
                         models.pop().fulfill(json=first)
                         expect(page.locator(".model-item[data-model=beta]")).to_be_visible()
                         page.keyboard.press("Escape")
+                        if width == 390: page.locator("#composer-plus").click()
                         toggle.click()
                         expect(page.locator(".model-item[data-model=beta]")).to_be_visible()
                         page.wait_for_timeout(100)

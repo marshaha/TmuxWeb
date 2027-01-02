@@ -112,6 +112,7 @@ def check_progress_and_model(page, chosen):
 
     # The model menu lists the harness's catalog and records the choice through it.
     toggle = page.locator("#model-toggle")
+    if page.viewport_size["width"] == 390: page.locator("#composer-plus").click()
     expect(toggle).to_be_visible()
     toggle.click()
     menu = page.locator("#model-menu")

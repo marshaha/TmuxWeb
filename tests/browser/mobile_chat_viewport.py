@@ -129,6 +129,7 @@ def main():
                     page.wait_for_timeout(240)
                     assert hit()==["menu","input"], hit()
                 attach = page.locator("#attach")
+                if width == 390: page.locator("#composer-plus").tap()
                 expect(attach).to_be_visible()
                 expect(attach).to_be_enabled()
                 with page.expect_file_chooser() as picker:

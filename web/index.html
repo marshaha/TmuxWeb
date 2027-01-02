@@ -666,6 +666,44 @@
     .composer .send{margin:6px}
     .composer .send::after{content:"";position:absolute;inset:-6px}
   }
+  #composer-plus{display:none}
+  #composer-tools{display:contents}
+  @media(max-width:760px){
+    /* Shared pages already expose only their permitted controls. Keep the model
+       picker in the layout while its trigger is folded into the tools panel. */
+    html:not([data-share]){
+      #composer-plus{display:grid;place-items:center;position:relative;flex:none;
+        width:44px;height:44px;padding:0;border:0;background:transparent;color:var(--ink);border-radius:50%;cursor:pointer}
+      #main:not([data-cap-attachments],[data-cap-model-label]) .cf-bar:not(:has(#tr-chat-options:not([hidden]))) :is(#composer-plus,#composer-tools){display:none}
+      #composer-plus::before{content:"";position:absolute;inset:6px;border-radius:50%;background:var(--card-hover)}
+      #composer-plus .ico{position:relative;width:23px;height:23px}
+      #composer-plus[aria-expanded=true]{color:var(--accent)}
+      #composer-plus[aria-expanded=true] .ico{transform:rotate(45deg)}
+      .cf-bar:has(.tr-active:not([hidden])) #composer-plus::after{content:"";position:absolute;right:6px;top:6px;
+        width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--card)}
+      #composer-plus[aria-expanded=false] + #composer-tools :is(#attach,#tr-chat-options,.model-toggle){display:none}
+      #composer-plus[aria-expanded=true] + #composer-tools{
+        display:flex;flex-direction:column;position:absolute;z-index:32;bottom:calc(100% + 6px);left:0;
+        width:min(260px,100%);max-height:calc(var(--visual-height,100dvh) * .48);overflow:auto;overscroll-behavior:contain;
+        padding:6px;border:1px solid var(--line);border-radius:18px;background:var(--card);box-shadow:var(--shadow)}
+      #composer-tools :is(#attach,#tr-chat-options,.model-toggle){
+        width:100%;height:auto;min-height:44px;gap:12px;justify-content:start;border:0;border-radius:12px;
+        padding:9px 12px;font-size:15px;line-height:1.35;color:var(--ink);text-align:left;overflow-wrap:anywhere}
+      #composer-tools :is(#attach,#tr-chat-options,.model-toggle):is(:hover,:focus-visible){background:var(--card-hover)}
+      #composer-tools #attach span{display:block}
+      #composer-tools .ico{width:20px;height:20px;flex:none}
+      #composer-tools #tr-chat-options{padding-left:14px;gap:15px;font-size:16px}
+      #composer-tools #tr-chat-options::before{display:none}
+      #composer-tools #tr-chat-options::after{content:attr(aria-label);font-size:15px;font-weight:400;color:var(--ink)}
+      #composer-tools #tr-chat-options.tr-active{color:var(--accent)}
+      #composer-tools .model-pick{max-width:none;position:static;flex:none}
+      #composer-tools .model-toggle{display:grid;grid-template-columns:20px minmax(0,1fr);gap:0 12px}
+      #composer-tools .model-toggle .ico{grid-area:1/1}
+      #composer-tools .model-caret{display:none}
+      #composer-tools #model-current{grid-column:2;position:static;clip-path:none;width:auto;height:auto;
+        font-size:15px;line-height:1.35}
+    }
+  }
   #chat-reply-panel{z-index:8;height:min(52dvh,420px);max-height:52vh}
   #chat-reply-panel iframe{flex:1;min-height:0;width:100%;border:0;margin-top:5px}
   .prompt-card:focus{outline:none}
@@ -750,7 +788,11 @@
 <button type="button" id="task-recipient" title="取消委派，保留正文" hidden><span></span><span aria-hidden="true">×</span></button>
 <div class="queue-strip" id="queue-strip" hidden aria-label="排队中的消息"></div>
 <div class="cf-bar"><button class="cf-attach" id="inspect-interaction" hidden type="button" disabled>查看交互</button><label class="placement-control" hidden title="交互卡片显示方式"><span class="placement-caption" aria-hidden="true"><span id="placement-short">内嵌</span><svg class="ico"><use href="#i-chevron"/></svg></span><select id="interaction-placement" aria-label="交互卡片显示方式" title="交互卡片显示方式（本浏览器）">
-  <option value="inline">聊天内显示</option><option value="popup">浮窗显示</option><option value="manual" hidden disabled>仅手动查看</option></select></label><button class="cf-attach" id="attach" type="button" title="添加附件（存到 pane 目录下的 upload_files）" aria-label="添加附件" disabled><svg class="ico"><use href="#i-paperclip"/></svg><span>附件</span></button><div class="model-pick" id="model-pick-wrap" hidden><button type="button" class="model-toggle" id="model-toggle" aria-haspopup="true" aria-expanded="false" title="切换这个 agent 使用的模型"><svg class="ico"><use href="#i-gear"/></svg><span id="model-current">模型</span><svg class="ico model-caret"><use href="#i-chevron"/></svg></button><div class="model-menu" id="model-menu" hidden><input class="model-filter" id="model-filter" type="search" placeholder="筛选模型…" autocomplete="off" spellcheck="false"><div class="model-groups" id="model-groups"></div></div></div><span class="cf-hint">存到当前目录的 upload_files</span></div><div class="cf-strip" id="uploads" hidden></div><div class="input-complete" id="input-complete" role="listbox" hidden></div><textarea id="input" rows="1" aria-label="输入消息，@ 委派，/ 命令" aria-autocomplete="list" aria-controls="input-complete" disabled placeholder="输入消息…"></textarea><button class="send" id="send" disabled title="发送" aria-label="发送"><svg class="ico"><use href="#i-arrow-up"/></svg></button></div><div class="composer-foot"><span>Enter 发送 · Shift + Enter 换行 · 开头 @ 选人委派 · / 技能和提示词</span><span class="send-state" id="send-state" role="status"></span></div></div></section>
+  <option value="inline">聊天内显示</option><option value="popup">浮窗显示</option><option value="manual" hidden disabled>仅手动查看</option></select></label>
+<button id="composer-plus" type="button" aria-label="更多聊天工具" aria-expanded="false" aria-controls="composer-tools"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>
+<div id="composer-tools" role="group" aria-label="聊天工具">
+<button class="cf-attach" id="attach" type="button" title="添加附件（存到 pane 目录下的 upload_files）" aria-label="添加附件" disabled><svg class="ico"><use href="#i-paperclip"/></svg><span>添加附件</span></button>
+<div class="model-pick" id="model-pick-wrap" hidden><button type="button" class="model-toggle" id="model-toggle" aria-haspopup="true" aria-expanded="false" title="切换这个 agent 使用的模型"><svg class="ico"><use href="#i-gear"/></svg><span id="model-current">模型</span><svg class="ico model-caret"><use href="#i-chevron"/></svg></button><div class="model-menu" id="model-menu" hidden><input class="model-filter" id="model-filter" type="search" placeholder="筛选模型…" autocomplete="off" spellcheck="false"><div class="model-groups" id="model-groups"></div></div></div></div><span class="cf-hint">存到当前目录的 upload_files</span></div><div class="cf-strip" id="uploads" hidden></div><div class="input-complete" id="input-complete" role="listbox" hidden></div><textarea id="input" rows="1" aria-label="输入消息，@ 委派，/ 命令" aria-autocomplete="list" aria-controls="input-complete" disabled placeholder="输入消息…"></textarea><button class="send" id="send" disabled title="发送" aria-label="发送"><svg class="ico"><use href="#i-arrow-up"/></svg></button></div><div class="composer-foot"><span>Enter 发送 · Shift + Enter 换行 · 开头 @ 选人委派 · / 技能和提示词</span><span class="send-state" id="send-state" role="status"></span></div></div></section>
   </main>
   <aside id="workspace-files" aria-label="工作区文件" hidden><header>文件</header></aside>
 <!-- 待办角标只统计待答问题和文件申请 -->

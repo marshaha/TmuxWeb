@@ -52,6 +52,7 @@ def main():
             toast = page.locator("#toast")
 
             def pick(model=None, effort=None):
+                if width == 390: page.locator("#composer-plus").click()
                 toggle.click()
                 expect(menu).to_be_visible()
                 target = menu.locator(f'.model-effort[data-effort="{effort}"]') if effort else menu.locator(f'.model-item[data-model="{model}"]')
@@ -61,6 +62,7 @@ def main():
                 assert menu.evaluate("e=>e.getBoundingClientRect().right<=innerWidth+1&&e.getBoundingClientRect().left>=-1")
                 target.click()
 
+            if width == 390: page.locator("#composer-plus").click()
             toggle.click()
             menu.locator(".model-group-head").first.click()
             expect(menu.locator(".model-item.is-current")).to_have_text("gpt-a")

@@ -227,17 +227,30 @@ def main():
                 expect(field).to_have_value("")
                 assert len(calls)==count and writes[-1]["text"]=="/help"
             control=page.locator('#tr-chat-options')
+            plus=page.locator("#composer-plus")
+            def reveal_translation():
+                if width==390:
+                    plus.click()
+                expect(control).to_be_visible()
+            if width==390:
+                expect(control).to_be_hidden()
+                reveal_translation()
+                assert control.evaluate('''b=>getComputedStyle(b,'::after').content.includes("聊天翻译设置")''')
             expect(control).to_be_visible()
-            assert control.evaluate("""b=>{
-                const pill=getComputedStyle(b,'::before');
-                return parseFloat(pill.height)<=b.clientHeight*2/3+0.1 &&
-                       parseFloat(pill.borderRadius)>b.clientHeight/2 && b.clientHeight>=24;
-            }""")
-            assert control.evaluate("b=>b.offsetHeight<=document.getElementById('attach').offsetHeight")
+            if width!=390:
+                assert control.evaluate("""b=>{
+                    const pill=getComputedStyle(b,'::before');
+                    return parseFloat(pill.height)<=b.clientHeight*2/3+0.1 &&
+                           parseFloat(pill.borderRadius)>b.clientHeight/2 && b.clientHeight>=24;
+                }""")
+                assert control.evaluate("b=>b.offsetHeight<=document.getElementById('attach').offsetHeight")
             assert control.evaluate("""b=>b.scrollWidth<=b.clientWidth+1 && b.parentElement.scrollWidth<=b.parentElement.clientWidth+1""")
+            if width==390:
+                assert control.evaluate("b=>b.clientWidth>=44 && b.clientHeight>=44")
+                plus.tap()
             metrics = page.evaluate("""() => {
               const card = document.querySelector('.composer-card');
-              const rects = ['attach','tr-chat-options','model-toggle','input','send']
+              const rects = ['composer-plus','attach','tr-chat-options','model-toggle','input','send']
                 .map(id=>document.getElementById(id)).filter(el=>el.offsetWidth)
                 .map(el=>el.getBoundingClientRect());
               return {height:card.offsetHeight, input:document.querySelector('#input').clientWidth,
@@ -248,7 +261,8 @@ def main():
             print(width, "composer", metrics, flush=True)
             assert metrics["height"]<=54 and metrics["input"]>=130 and metrics["fits"],metrics
             if width==390:
-                assert control.evaluate("b=>b.clientWidth>=44 && b.clientHeight>=44")
+                assert metrics["input"]>=260
+            reveal_translation()
             control.click()
             chat=page.locator('.tr-chat')
             expect(chat).to_be_visible()
@@ -285,6 +299,7 @@ def main():
                 page.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
                 expect(page.locator('[data-id="6"]')).to_be_visible()
                 expect(page.locator(".tr-original").first).to_be_hidden()
+            reveal_translation()
             control.click()
             expect(chat.locator('[name=incoming]')).to_have_value("off")
             chat.locator('[name=incoming]').select_option('manual')
@@ -292,6 +307,7 @@ def main():
             chat.locator('[type=submit]').click()
             expect(btn).to_be_visible()
             expect(page.locator(".tr-original").first).to_be_visible()
+            reveal_translation()
             control.click()
             chat.locator('[name=outgoing]').select_option('')
             chat.get_by_role("button",name="全局默认").click()
@@ -357,6 +373,7 @@ def main():
                 failed.locator("[data-tr-dismiss]").click()
                 expect(failed).to_have_count(0)
                 assert sum(c["text"]=="禁止翻译" for c in calls)==1 and len(writes)==before+1
+            reveal_translation()
             control.click()
             chat.locator('[name=review]').select_option('preview')
             chat.locator('[type=submit]').click()
@@ -371,7 +388,8 @@ def main():
             assert len(writes)==before+1
             if width in (1440,390):
                 page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
-                expect(control).to_be_visible()
+                reveal_translation()
+                if width==390: plus.click()
                 field.fill("其他对话默认直接发送")
                 with page.expect_response(sent):
                     page.locator("#send").click()
@@ -384,11 +402,13 @@ def main():
                 other.route_web_socket("**/*",lambda _:None)
                 other.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
                 expect(other.locator('[data-id="6"]')).to_be_visible()
+                other.locator("#composer-plus").click()
                 other.locator("#tr-chat-options").click()
                 dialog=other.locator(".tr-chat")
                 expect(dialog.locator('[name=review]')).to_have_value("preview")
                 dialog.get_by_role("button",name="全局默认").click()
                 expect(dialog.locator('[name=review]')).to_have_value("direct")
+                reveal_translation()
                 control.click()
                 chat.locator('[name=outgoing]').select_option('off')
                 dialog.locator('[name=review]').select_option('preview')
@@ -396,13 +416,15 @@ def main():
                 expect(dialog).to_have_count(0)
                 chat.locator('[type=submit]').click()
                 expect(chat).to_have_count(0)
+                reveal_translation()
                 control.click()
                 expect(chat.locator('[name=outgoing]')).to_have_value('')
                 chat.get_by_role("button",name="全局默认").click()
                 expect(chat.locator('[name=review]')).to_have_value("preview")
                 other.close()
             page.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
-            expect(control).to_be_visible()
+            reveal_translation()
+            if width==390: plus.click()
             page.evaluate("window.TmuxSettings.open()")
             page.locator("#ts-plugin-toggle").click()
             gear.click()
@@ -439,6 +461,7 @@ def main():
             page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
             expect(page.locator("#selected-title")).to_be_visible()
             expect(page.locator("html")).to_have_class(re.compile("tr-replies-off"))
+            if width == 390: page.locator("#composer-plus").click()
             expect(control).to_be_hidden()
             assert not owner.sent
             page.close()
