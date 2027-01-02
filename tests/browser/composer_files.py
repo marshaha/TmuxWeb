@@ -106,6 +106,30 @@ def main():
                 assert page.evaluate("files.snapshot()[0].name") == "two.png"
                 page.locator(".failed .cf-x").press("Enter")
                 assert page.evaluate("files.count()") == 3 and not page.locator(".failed").count()
+                if host == "index":
+                    # Constrain the strip in the actual Chat card. A long list must
+                    # stay in one track and the last remove button must scroll into view.
+                    page.add_style_tag(content=html.split('<section class="composer"><style>')[1].split('</style>')[0])
+                    page.evaluate("""() => {
+                      const card=document.createElement('div'), strip=document.querySelector('.cf-strip');
+                      card.className='composer-card';
+                      document.body.append(card);
+                      card.append(strip);
+                      files.clear();
+                      files.restore(Array.from({length:18},(_,n)=>({name:'attachment-'+n+'.pdf',size:123})));
+                      strip.scrollLeft=strip.scrollWidth;
+                    }""")
+                    strip=page.locator(".cf-strip")
+                    assert strip.evaluate("""s=>s.scrollWidth>s.clientWidth && s.offsetHeight<=65 &&
+                        s.lastElementChild.offsetTop===s.firstElementChild.offsetTop &&
+                        s.getBoundingClientRect().right<=innerWidth+1"""),width
+                    last=strip.locator('.cf-x').last
+                    expect_last=last.evaluate("""b=>{const r=b.getBoundingClientRect();
+                        return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}""")
+                    assert expect_last,width
+                    last.tap() if width==390 else last.click()
+                    assert page.evaluate("files.count()") == 17
+                    assert page.evaluate("files.snapshot().at(-1).name") == "attachment-16.pdf"
                 page.close()
             print(f"{width}px pass", flush=True)
         browser.close()

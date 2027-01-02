@@ -141,14 +141,14 @@ def composer(page, width):
     first_menu = page.locator("#model-menu").bounding_box()
     assert first_menu["x"] >= 0 and first_menu["x"] + first_menu["width"] <= width
     page.locator("#model-filter").press("Escape")
-    assert model.bounding_box()["height"] <= 40
+    assert model.bounding_box()["height"] <= (44 if width == 390 else 36)
     bar = page.locator(".cf-bar").bounding_box()
     expect(page.locator("#live-tail-head #inspect-interaction")).to_be_hidden()
     for selector in ("#attach", "#model-toggle"):
         ctl = page.locator(selector)
         box = ctl.bounding_box()
         assert box["x"] >= bar["x"] - 1 and box["x"] + box["width"] <= bar["x"] + bar["width"] + 1, selector
-        assert abs(box["y"] + box["height"]/2 - bar["y"] - (bar["height"]-7)/2) <= 2, selector
+        assert abs(box["y"] + box["height"]/2 - bar["y"] - bar["height"]/2) <= 2, selector
         assert ctl.evaluate("el => el.scrollWidth <= el.clientWidth + 1"), selector
     model.click()
     menu = page.locator("#model-menu")
@@ -160,7 +160,19 @@ def composer(page, width):
     with page.expect_file_chooser():
         page.get_by_role("button", name="添加附件", exact=True).click()
     field = page.locator("#input")
+    compact = page.locator(".composer-card").bounding_box()
+    assert compact["height"] <= 54, (width, compact)
+    if width == 390:
+        assert page.locator("#send").evaluate("""b=>{
+          const r=b.getBoundingClientRect();
+          return [r.left-5,r.right+5].every(x=>document.elementFromPoint(x,r.y+r.height/2)===b);
+        }""")
+    assert field.bounding_box()["width"] >= 130, (width,field.bounding_box())
+    assert field.evaluate("el=>el.rows===1 && el.scrollHeight<=el.clientHeight+1")
+    field.fill("line one\nline two\nline three\nline four\nline five")
+    assert compact["height"] < page.locator(".composer-card").bounding_box()["height"] <= 94
     field.fill("first")
+    assert page.locator(".composer-card").bounding_box()["height"] <= 54
     card = page.locator(".composer-card")
     for theme in ("night", "warm"):
         page.evaluate("(theme) => window.TmuxTheme.set(theme)", theme)

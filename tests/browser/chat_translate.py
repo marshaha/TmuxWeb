@@ -235,6 +235,20 @@ def main():
             }""")
             assert control.evaluate("b=>b.offsetHeight<=document.getElementById('attach').offsetHeight")
             assert control.evaluate("""b=>b.scrollWidth<=b.clientWidth+1 && b.parentElement.scrollWidth<=b.parentElement.clientWidth+1""")
+            metrics = page.evaluate("""() => {
+              const card = document.querySelector('.composer-card');
+              const rects = ['attach','tr-chat-options','model-toggle','input','send']
+                .map(id=>document.getElementById(id)).filter(el=>el.offsetWidth)
+                .map(el=>el.getBoundingClientRect());
+              return {height:card.offsetHeight, input:document.querySelector('#input').clientWidth,
+                fits:card.scrollWidth<=card.clientWidth+1 && rects.every((r,i)=>
+                  Math.abs(r.y+r.height/2-rects[0].y-rects[0].height/2)<2 &&
+                  (!i || r.x>=rects[i-1].right-1))};
+            }""")
+            print(width, "composer", metrics, flush=True)
+            assert metrics["height"]<=54 and metrics["input"]>=130 and metrics["fits"],metrics
+            if width==390:
+                assert control.evaluate("b=>b.clientWidth>=44 && b.clientHeight>=44")
             control.click()
             chat=page.locator('.tr-chat')
             expect(chat).to_be_visible()
